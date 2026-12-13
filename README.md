@@ -1,0 +1,38 @@
+# MkFx
+
+The MealKit particle effect editor (C++20, SDL3 + SDL_Renderer + Dear ImGui, on MkKit). It edits a project's
+`assets/effects/*.fx` (engine module-feedback `feedback::Effect`, `@format effect 1`) with a live preview that runs the
+engine's particle update, so the preview is what the game shows. Saving writes the file; the editor and a running dev
+build reread it on their own, so a save shows in the game at once.
+
+- **Effects** list: every `.fx` of the project, search (Ctrl+F), new (Ctrl+N), duplicate (Ctrl+D); `*` marks unsaved edits.
+  Files changed on disk are reread (edits you haven't saved are kept, with a notice).
+- **Preview**: play a burst (F5 / Space), repeat every N seconds, the feedback row's strength, slow motion, pause (P),
+  clear (Esc); drag to turn the camera, wheel to zoom, Home resets it. Guides show the start sphere and the main direction.
+- **Effect** inspector: every field in the engine's groups (Emission, Motion, Look), with the color ramp and size over life.
+  Lines the engine would ignore are listed; saving drops them. Undo/redo (Ctrl+Z / Ctrl+Y), save (Ctrl+S), save all (Ctrl+Shift+S).
+
+```sh
+MkFx [--project <project folder>] [--file <name or path/to/assets/effects/x.fx>] [--lang ko|en]
+MkFx --check <file.fx>...      # read like the engine, print problems, exit 1 if any (no window)
+```
+
+`mkfx` (`include/mkfx/`) is the library under it: `Effect.h` reads and writes `.fx` exactly like the engine's
+`reflect::saveTextFile`/`loadTextFile` (field order, shortest floats, `#RRGGBB[AA]`), `Sim.h` is `feedback::Player`'s
+spawn/step/draw with the same PCG32 and seed. **When the engine's `Effect` gains a field or its update changes, change
+`src/Effect.cpp` (kFields) and `src/Sim.cpp` the same way**; `tests/EffectTests.cpp` reads files the engine wrote.
+
+Preview limits: blending is done in sRGB in the window (the game blends in linear HDR, then tone maps), and there is no
+scene, depth or fog, so colors and soft-particle fades can look a little different in the game.
+
+## Build
+
+```sh
+pwsh -NoProfile -File <workspace>/.claude/scripts/mk-build.ps1 -Repo MkFx   # build/linux, or build.bat on Windows
+ctest --test-dir build/linux
+```
+
+## Third-party
+
+SDL3 (zlib), Dear ImGui (MIT), Fluent UI System Icons (MIT), mkcontract (MIT) and MkKit (MIT) in `third_party/`. Change MkKit
+in its own repository, tag, and copy the tag in with its `tools/vendor.ps1 -To third_party/mkkit`; don't edit the copy.

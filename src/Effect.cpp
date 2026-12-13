@@ -1,0 +1,190 @@
+#include "mkfx/Effect.h"
+
+#include <charconv>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <system_error>
+
+namespace mkfx {
+namespace {
+
+#define MKFX_FIELD(key, kind, label, tip, group, lo, hi, log) {#key, Kind::kind, label, tip, group, lo, hi, log, offsetof(Effect, key)}
+
+std::string_view trim(std::string_view t) {
+    while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.remove_prefix(1);
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\t' || t.back() == '\r')) t.remove_suffix(1);
+    return t;
+}
+
+// The engine's parseFloats: values separated by spaces, nothing else after them
+bool parseFloats(std::string_view text, float* out, int count) {
+    const char* p = text.data();
+    const char* const end = p + text.size();
+    for (int i = 0; i < count; ++i) {
+        while (p < end && (*p == ' ' || *p == '\t')) ++p;
+        if (p < end && *p == '+') ++p;
+        const std::from_chars_result r = std::from_chars(p, end, out[i]);
+        if (r.ec != std::errc{}) return false;
+        p = r.ptr;
+    }
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    return p == end;
+}
+
+void writeFloats(std::string& out, const float* values, int count) {
+    for (int i = 0; i < count; ++i) {
+        if (i) out += ' ';
+        char text[32];
+        const float v = values[i] == 0.0f ? 0.0f : values[i]; // -0 becomes 0
+        const std::to_chars_result r = std::to_chars(text, text + sizeof(text), v);
+        out.append(text, r.ptr);
+    }
+}
+
+} // namespace
+
+const std::vector<Field>& fields() {
+    // Same order, keys and defaults as module-feedback Feedback.h MEALKIT_STRUCT(Effect)
+    static const std::vector<Field> list = {
+        MKFX_FIELD(count, UInt, "Count", "Particles at full strength", "Emission", 1, 512, true),
+        MKFX_FIELD(lifetime, Float, "Lifetime", "Lifetime (s)", "Emission", 0.02f, 5.0f, true),
+        MKFX_FIELD(lifetimeRandom, Float, "Lifetime random", "Lifetime random part (0 to 1)", "Emission", 0, 1, false),
+        MKFX_FIELD(radius, Float, "Radius", "Start inside this sphere (m)", "Emission", 0, 5, false),
+        MKFX_FIELD(direction, Vec3, "Direction", "Main direction", "Emission", -1, 1, false),
+        MKFX_FIELD(spread, Float, "Spread", "Spread (0 straight, 1 every way)", "Emission", 0, 1, false),
+        MKFX_FIELD(speed, Float, "Speed", "Speed (m/s)", "Motion", 0, 30, false),
+        MKFX_FIELD(speedRandom, Float, "Speed random", "Speed random part (0 to 1)", "Motion", 0, 1, false),
+        MKFX_FIELD(gravity, Float, "Gravity", "Gravity (m/s2, down)", "Motion", -20, 30, false),
+        MKFX_FIELD(drag, Float, "Drag", "Drag (1/s)", "Motion", 0, 10, false),
+        MKFX_FIELD(sizeStart, Float, "Size at start", "Size at start (m)", "Look", 0, 3, false),
+        MKFX_FIELD(sizeEnd, Float, "Size at end", "Size at end (m)", "Look", 0, 3, false),
+        MKFX_FIELD(colorStart, Color, "Color at start", "Color at start", "Look", 0, 1, false),
+        MKFX_FIELD(colorEnd, Color, "Color at end", "Color at end", "Look", 0, 1, false),
+        MKFX_FIELD(softness, Float, "Softness", "Edge softness (0 to 1)", "Look", 0, 1, false),
+        MKFX_FIELD(spin, Float, "Spin", "Spin (turns per second, random sign)", "Look", 0, 5, false),
+        MKFX_FIELD(additive, Bool, "Additive", "Additive (glow)", "Look", 0, 1, false),
+    };
+    return list;
+}
+
+const Field* findField(std::string_view key) {
+    for (const Field& f : fields())
+        if (key == f.key) return &f;
+    return nullptr;
+}
+
+std::string formatValue(const Effect& effect, const Field& field) {
+    const void* p = at(effect, field);
+    std::string out;
+    switch (field.kind) {
+    case Kind::UInt: out = std::to_string(*static_cast<const uint32_t*>(p)); break;
+    case Kind::Float: writeFloats(out, static_cast<const float*>(p), 1); break;
+    case Kind::Vec3: writeFloats(out, &static_cast<const Vec3*>(p)->x, 3); break;
+    case Kind::Bool: out = *static_cast<const bool*>(p) ? "true" : "false"; break;
+    case Kind::Color: {
+        const Color c = *static_cast<const Color*>(p);
+        char text[16];
+        if (c.a() == 0xFF) std::snprintf(text, sizeof(text), "#%02X%02X%02X", c.r(), c.g(), c.b());
+        else std::snprintf(text, sizeof(text), "#%02X%02X%02X%02X", c.r(), c.g(), c.b(), c.a());
+        out = text;
+        break;
+    }
+    }
+    return out;
+}
+
+bool parseValue(Effect& effect, const Field& field, std::string_view text) {
+    void* p = at(effect, field);
+    switch (field.kind) {
+    case Kind::UInt: {
+        unsigned long long x = 0;
+        const std::from_chars_result r = std::from_chars(text.data(), text.data() + text.size(), x);
+        if (r.ec != std::errc{} || r.ptr != text.data() + text.size()) return false;
+        *static_cast<uint32_t*>(p) = static_cast<uint32_t>(x);
+        return true;
+    }
+    case Kind::Float: return parseFloats(text, static_cast<float*>(p), 1);
+    case Kind::Vec3: {
+        float v[3];
+        if (!parseFloats(text, v, 3)) return false;
+        *static_cast<Vec3*>(p) = Vec3{v[0], v[1], v[2]};
+        return true;
+    }
+    case Kind::Bool:
+        if (text == "true" || text == "1") *static_cast<bool*>(p) = true;
+        else if (text == "false" || text == "0") *static_cast<bool*>(p) = false;
+        else return false;
+        return true;
+    case Kind::Color: {
+        if ((text.size() != 7 && text.size() != 9) || text[0] != '#') return false;
+        uint32_t h = 0;
+        const std::from_chars_result r = std::from_chars(text.data() + 1, text.data() + text.size(), h, 16);
+        if (r.ec != std::errc{} || r.ptr != text.data() + text.size()) return false;
+        const bool alpha = text.size() == 9;
+        const uint32_t cr = alpha ? h >> 24 : h >> 16, cg = (alpha ? h >> 16 : h >> 8) & 0xFF, cb = (alpha ? h >> 8 : h) & 0xFF;
+        const uint32_t ca = alpha ? h & 0xFF : 0xFF;
+        *static_cast<Color*>(p) = Color::rgb(static_cast<uint8_t>(cr & 0xFF), static_cast<uint8_t>(cg), static_cast<uint8_t>(cb), static_cast<uint8_t>(ca));
+        return true;
+    }
+    }
+    return false;
+}
+
+bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems) {
+    const auto report = [&](int line, std::string message) {
+        if (problems) problems->push_back({line, std::move(message)});
+    };
+    size_t start = 0;
+    int lineNo = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string_view::npos) end = text.size();
+        const std::string_view line = trim(text.substr(start, end - start));
+        start = end + 1;
+        ++lineNo;
+        if (line.empty() || line[0] == '#') continue;
+        if (line[0] == '@') { // "@format effect 1" (core/TextFormat.h readFormatLine)
+            const std::string_view rest = trim(line.substr(1));
+            if (rest.substr(0, 7) != "format ") {
+                report(lineNo, "unknown line '" + std::string(line) + "'");
+                continue;
+            }
+            const std::string_view value = trim(rest.substr(7));
+            const size_t space = value.find(' ');
+            const std::string_view kind = value.substr(0, space);
+            if (kind != kFormatKind) {
+                report(lineNo, "this is a '" + std::string(kind) + "' file, not an effect");
+                return false;
+            }
+            const unsigned long version = space == std::string_view::npos ? 1 : std::strtoul(std::string(value.substr(space + 1)).c_str(), nullptr, 10);
+            if (version > kFormatVersion) report(lineNo, "format version " + std::to_string(version) + " is newer than this tool reads; only known keys are read");
+            continue;
+        }
+        const size_t space = line.find(' ');
+        const std::string_view key = line.substr(0, space);
+        const std::string_view value = space == std::string_view::npos ? std::string_view() : trim(line.substr(space + 1));
+        const Field* field = findField(key);
+        if (!field) {
+            report(lineNo, "unknown field '" + std::string(key) + "' (line ignored)");
+            continue;
+        }
+        if (!parseValue(effect, *field, value)) report(lineNo, "bad value '" + std::string(value) + "' for " + field->key + " (line ignored)");
+    }
+    return true;
+}
+
+std::string write(const Effect& effect) {
+    std::string out = std::string("# ") + kHeader + "\n@format " + kFormatKind + " " + std::to_string(kFormatVersion) + "\n";
+    for (const Field& f : fields()) out += std::string(f.key) + " " + formatValue(effect, f) + "\n";
+    return out;
+}
+
+bool validName(std::string_view name) {
+    if (name.empty() || name.size() > 64) return false;
+    for (const char c : name)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+    return true;
+}
+
+} // namespace mkfx

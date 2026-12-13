@@ -1,0 +1,85 @@
+# MkFx: a MealKit suite tool on MkKit (SDL3 + SDL_Renderer + Dear ImGui).
+#   build.bat                 (Windows: vcvars64 + Ninja, build\windows\bin\MkFx.exe, including tests)
+#   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
+#   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
+cmake_minimum_required(VERSION 3.25)
+project(mkfx VERSION 0.1.0 LANGUAGES C CXX)
+
+# Tool contract (MealKit-Contract, copied into third_party/mkcontract with that repo's tools/vendor.ps1)
+set(MKCONTRACT_BUILD_TESTS OFF)
+add_subdirectory(third_party/mkcontract)
+
+# SDL3 (static, without tests/examples)
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/SDL EXCLUDE_FROM_ALL)
+
+set(imgui_dir ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
+add_library(mkfx_imgui STATIC
+    ${imgui_dir}/imgui.cpp ${imgui_dir}/imgui_draw.cpp ${imgui_dir}/imgui_tables.cpp ${imgui_dir}/imgui_widgets.cpp
+    ${imgui_dir}/backends/imgui_impl_sdl3.cpp ${imgui_dir}/backends/imgui_impl_sdlrenderer3.cpp)
+target_include_directories(mkfx_imgui PUBLIC ${imgui_dir} ${imgui_dir}/backends)
+target_link_libraries(mkfx_imgui PUBLIC SDL3::SDL3-static)
+if(MSVC)
+    target_compile_options(mkfx_imgui PRIVATE /utf-8)
+endif()
+
+# Tool kit (MkKit, copied into third_party/mkkit with that repo's tools/vendor.ps1): look, widgets, commands, window shell
+set(MKKIT_IMGUI_TARGET mkfx_imgui)
+set(MKKIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mkkit" CACHE PATH "MkKit sources (a checkout while working on both)")
+add_subdirectory(${MKKIT_DIR} ${CMAKE_CURRENT_BINARY_DIR}/mkkit)
+
+# Effect files and the engine's particle update, without the engine (also for other hosts: add_subdirectory + mkfx)
+add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Sim.h src/Effect.cpp src/Sim.cpp)
+target_include_directories(mkfx PUBLIC include)
+target_compile_features(mkfx PUBLIC cxx_std_20)
+
+add_executable(MkFx WIN32 tool/main.cpp tool/App.h tool/App.cpp tool/Strings.h tool/Strings.cpp)
+target_link_libraries(MkFx PRIVATE mkfx mkfx_imgui mkkit_sdl_app mkcontract SDL3::SDL3-static)
+target_compile_definitions(MkFx PRIVATE MKFX_VERSION="${PROJECT_VERSION}")
+set_target_properties(MkFx PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+foreach(config Debug Release RelWithDebInfo MinSizeRel)
+    string(TOUPPER ${config} upper)
+    set_target_properties(MkFx PROPERTIES RUNTIME_OUTPUT_DIRECTORY_${upper} ${CMAKE_BINARY_DIR}/bin)
+endforeach()
+
+# Manifest next to the program (MealKit tool contract). exe is written without an extension, .exe is appended on Windows
+set(MKFX_VERSION ${PROJECT_VERSION})
+configure_file(tool/mealkit-tool.txt ${CMAKE_BINARY_DIR}/bin/mealkit-tool.txt @ONLY)
+if(WIN32)
+    file(READ ${CMAKE_BINARY_DIR}/bin/mealkit-tool.txt manifest)
+    string(REPLACE "exe MkFx\n" "exe MkFx.exe\n" manifest "${manifest}")
+    file(WRITE ${CMAKE_BINARY_DIR}/bin/mealkit-tool.txt "${manifest}")
+endif()
+install(TARGETS MkFx RUNTIME DESTINATION .)
+# Icon font (engine docs/TOOL_DESIGN.md section 2): read from beside the executable, so it is copied there and installed with it
+add_custom_command(TARGET MkFx POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fluent-icons/FluentSystemIcons-Regular.ttf $<TARGET_FILE_DIR:MkFx>)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fluent-icons/FluentSystemIcons-Regular.ttf DESTINATION .)
+install(FILES ${CMAKE_BINARY_DIR}/bin/mealkit-tool.txt DESTINATION .)
+
+# Every tr() text of the app has its Korean line (engine docs/TOOL_DESIGN.md section 4)
+enable_testing()
+add_executable(mkfx_strings_test tests/StringsTest.cpp tool/Strings.cpp)
+target_include_directories(mkfx_strings_test PRIVATE tool)
+target_link_libraries(mkfx_strings_test PRIVATE mkkit_strings)
+target_compile_definitions(mkfx_strings_test PRIVATE TOOL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tool")
+add_test(NAME mkfx_strings_test COMMAND mkfx_strings_test)
+# .fx read/write against the engine's files, and the particle update
+add_executable(mkfx_tests tests/EffectTests.cpp)
+target_link_libraries(mkfx_tests PRIVATE mkfx)
+target_compile_definitions(mkfx_tests PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+add_test(NAME mkfx_tests COMMAND mkfx_tests)
+
+foreach(target mkfx MkFx mkfx_strings_test mkfx_tests)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+    endif()
+endforeach()
