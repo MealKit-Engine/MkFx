@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#include "kAppIconPng.h" // the app icon PNG (CMakeLists.txt mkkit_embed_file)
 
 namespace {
 
@@ -82,5 +83,5 @@ int main(int argc, char** argv) {
     hooks.frame = [&](double dt) { app.frame(dt); };
     hooks.title = [&] { return app.title(); };
     hooks.stop = [&] { app.shutdown(); };
-    return mkkit::runSdlApp({.title = "MkFx", .width = 1400, .height = 860, .docking = true, .layoutName = "MkFx"}, common, hooks);
+    return mkkit::runSdlApp({.title = "MkFx", .width = 1400, .height = 860, .docking = true, .layoutName = "MkFx", .iconPng = kAppIconPng, .iconPngSize = sizeof(kAppIconPng)}, common, hooks);
 }
