@@ -29,10 +29,10 @@ scene, depth or fog, so colors and soft-particle fades can look a little differe
 
 ```sh
 pwsh -NoProfile -File <workspace>/.claude/scripts/mk-build.ps1 -Repo MkFx   # build/linux, or build.bat on Windows
-ctest --test-dir build/linux
+ctest --test-dir build/linux   # mkfx_tests (reads files the engine wrote), mkfx_strings_test
 ```
 
 ## Third-party
 
-SDL3 (zlib), Dear ImGui (MIT), Fluent UI System Icons (MIT), mkcontract (MIT) and MkKit (MIT) in `third_party/`. Change MkKit
+SDL3 (zlib), Dear ImGui (MIT), Fluent UI System Icons (MIT), Pretendard (OFL-1.1), mkcontract (MIT) and MkKit (MIT) in `third_party/`. Change MkKit
 in its own repository, tag, and copy the tag in with its `tools/vendor.ps1 -To third_party/mkkit`; don't edit the copy.
