@@ -440,10 +440,19 @@ void App::drawList() {
         const int shown = static_cast<int>(std::count_if(m_docs.begin(), m_docs.end(), matches));
         mkkit::searchField("##search", trf("Search (%s)", m_shell.commands.shortcutOf("Search").c_str()).c_str(), m_search, sizeof(m_search),
                            {.shown = shown, .total = static_cast<int>(m_docs.size()), .focus = std::exchange(m_focusSearch, false)});
+        mkkit::Commands& c = m_shell.commands;
+        // Every icon action has a second way in: a right-click item with its name (TOOL_DESIGN section 1)
+        const auto context = [&c](const char* id, const char* command, const char* glyph) {
+            if (!ImGui::BeginPopupContextItem(id)) return;
+            c.menuItem(command, false, glyph);
+            ImGui::EndPopup();
+        };
         if (mkkit::iconButton(kIconAdd, tr("New effect"), {.iconFont = iconFont, .detail = nullptr})) newEffect(false);
+        context("##newctx", "New effect", kIconAdd);
         ImGui::SameLine();
         ImGui::BeginDisabled(!current());
         if (mkkit::iconButton(kIconCopy, tr("Duplicate effect"), {.iconFont = iconFont})) newEffect(true);
+        context("##dupctx", "Duplicate effect", kIconCopy);
         ImGui::EndDisabled();
         if (m_docs.empty())
             mkkit::emptyState(tr("No effects in assets/effects yet."), [this] {
@@ -461,9 +470,22 @@ void App::drawList() {
                 play();
             }
             if (i == m_selected) mkkit::selectionBar(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+            if (ImGui::BeginPopupContextItem("##effectctx")) {
+                m_selected = i; // the commands act on the selected effect
+                c.menuItem("Play", false, kIconPlay);
+                c.menuItem("Duplicate effect", false, kIconCopy);
+                ImGui::Separator();
+                c.menuItem("Save");
+                c.menuItem("Reload from disk");
+                ImGui::EndPopup();
+            }
             if (!d.problems.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
                 ImGui::SetTooltip("%s", trf("%d line(s) the game ignores", static_cast<int>(d.problems.size())).c_str());
             ImGui::PopID();
+        }
+        if (ImGui::BeginPopupContextWindow("##effectsctx", ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
+            c.menuItem("New effect", false, kIconAdd);
+            ImGui::EndPopup();
         }
     }
     ImGui::End();
@@ -527,8 +549,16 @@ void App::drawPreview(double dt) {
     ImGui::SetCursorPos(ImVec2(pad, ImGui::GetCursorPosY() + pad * 0.5f));
     ImGui::BeginDisabled(!d);
     if (mkkit::iconButton(kIconPlay, tr("Play"), {.iconFont = iconFont, .detail = m_shell.commands.shortcutOf("Play").c_str()})) play();
+    if (ImGui::BeginPopupContextItem("##playctx")) {
+        m_shell.commands.menuItem("Play", false, kIconPlay);
+        ImGui::EndPopup();
+    }
     ImGui::SameLine();
     if (mkkit::iconButton(kIconStop, tr("Clear particles"), {.iconFont = iconFont})) m_emitter.clear();
+    if (ImGui::BeginPopupContextItem("##clearctx")) {
+        m_shell.commands.menuItem("Clear particles", false, kIconStop);
+        ImGui::EndPopup();
+    }
     ImGui::EndDisabled();
     ImGui::SameLine();
     mkkit::checkbox(tr("Repeat"), &m_loop);
