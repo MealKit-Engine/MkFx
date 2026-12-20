@@ -2,6 +2,7 @@
 #include "Strings.h"
 
 #include <mkcontract/Files.h>
+#include <mkkit/Style.h>
 #include <mkkit/ColorPicker.h>
 #include <mkkit/Controls.h>
 #include <mkkit/Form.h>
@@ -694,7 +695,7 @@ void App::drawInspector() {
             ImGui::TextDisabled("%s", tr("(not saved yet)"));
         }
         if (!d->problems.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.35f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
             for (const Problem& p : d->problems) ImGui::TextWrapped("%s", trf("Line %d: %s", p.line, p.message.c_str()).c_str());
             ImGui::PopStyleColor();
             ImGui::TextDisabled("%s", tr("Saving rewrites the file without these lines."));
