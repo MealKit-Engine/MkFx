@@ -27,6 +27,9 @@ namespace {
 constexpr const char* kIconAdd = "\xEF\x84\x89";        // add
 constexpr const char* kIconCopy = "\xEF\x8C\xAB";       // copy: duplicate
 constexpr const char* kIconPlay = "\xEF\x98\x85";       // play
+constexpr const char* kIconSave = "\xEF\x99\xBF"; // save
+constexpr const char* kIconCancel = "\xEF\x8D\xA9"; // dismiss
+constexpr const char* kIconDiscard = "\xEF\x86\x99"; // arrow_undo don't save
 constexpr const char* kIconStop = "\xEF\x9C\xAA";       // stop: clear the particles
 constexpr const char* kIconFolder = "\xEF\x90\x98";     // folder: open a project folder
 constexpr const char* kIconEffects = "\xEF\x9E\xAE";    // text_bullet_list_tree: Effects (list)
@@ -810,10 +813,10 @@ void App::drawNameDialog() {
         if (taken) ImGui::TextDisabled("%s", tr("An effect has this name."));
         else if (!validName(name)) ImGui::TextDisabled("%s", tr("Use letters, digits, _ and - only."));
         ImGui::BeginDisabled(!ok);
-        const bool create = ImGui::Button(tr("Create")) || (ok && mkkit::confirmPressed());
+        const bool create = mkkit::actionButton(kIconAdd, tr("Create"), {.primary = true, .iconFont = iconFont}) || (ok && mkkit::confirmPressed());
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (ImGui::Button(tr("Cancel")) || mkkit::cancelPressed()) {
+        if (mkkit::actionButton(kIconCancel, tr("Cancel"), {.iconFont = iconFont}) || mkkit::cancelPressed()) {
             m_nameOpen = false;
             ImGui::CloseCurrentPopup();
         } else if (create) {
@@ -845,13 +848,13 @@ void App::drawQuitDialog() {
         ImGui::TextUnformatted(tr("Save the changed effects?"));
         for (const Doc& d : m_docs)
             if (d.dirty()) ImGui::BulletText("%s", (d.name + kExtension).c_str());
-        if (ImGui::Button(tr("Save"))) {
+        if (mkkit::actionButton(kIconSave, tr("Save"), {.primary = true, .iconFont = iconFont})) {
             if (saveAll()) m_quitConfirmed = true;
         }
         ImGui::SameLine();
-        if (ImGui::Button(tr("Don't save"))) m_quitConfirmed = true;
+        if (mkkit::actionButton(kIconDiscard, tr("Don't save"), {.iconFont = iconFont})) m_quitConfirmed = true;
         ImGui::SameLine();
-        if (ImGui::Button(tr("Cancel")) || mkkit::cancelPressed()) {
+        if (mkkit::actionButton(kIconCancel, tr("Cancel"), {.iconFont = iconFont}) || mkkit::cancelPressed()) {
             m_quitAsked = false;
             ImGui::CloseCurrentPopup();
         }
