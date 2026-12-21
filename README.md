@@ -5,9 +5,12 @@ The MealKit particle effect editor (C++20, SDL3 + SDL_Renderer + Dear ImGui, on 
 engine's particle update, so the preview is what the game shows. Saving writes the file; the editor and a running dev
 build reread it on their own, so a save shows in the game at once.
 
-- **Effects** list: every `.fx` of the project, search (Ctrl+F), new (Ctrl+N), duplicate (Ctrl+D); `*` marks unsaved edits.
+- **Start screen** without a project: the suite's recent projects and [Open folder...]. The project menu at the right of the menu bar
+  switches projects (unsaved effects are asked about first) and opens this one in the editor or another tool.
+- **Effects** list: every `.fx` of the project with its colors and size, search (Ctrl+F), new (Ctrl+N), duplicate (Ctrl+D), rename (F2),
+  delete (Delete); a dot marks unsaved edits. Rename and delete say how many `.feedback` lines use the effect; they don't change those lines.
   Files changed on disk are reread (edits you haven't saved are kept, with a notice).
-- **Preview**: play a burst (F5 / Space), repeat every N seconds, the feedback row's strength, slow motion, pause (P),
+- **Preview**: play a burst (F5 / Space), repeat (L), pause (P); how often, strength, speed and background are behind the `...` button,
   clear (Esc); drag to turn the camera, wheel to zoom, Home resets it. Guides show the start sphere and the main direction.
 - **Effect** inspector: every field in the engine's groups (Emission, Motion, Look), with the color ramp and size over life.
   Lines the engine would ignore are listed; saving drops them. Undo/redo (Ctrl+Z / Ctrl+Y), save (Ctrl+S), save all (Ctrl+Shift+S).

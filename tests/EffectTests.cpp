@@ -69,6 +69,13 @@ void problems() {
     CHECK(mkfx::validName("spark_2-big") && !mkfx::validName("a b") && !mkfx::validName("") && !mkfx::validName("../x"));
 }
 
+void uses() {
+    const char* text = "@format feedback 1\n\nreaction Hit\n  sound spark\n  effect spark\r\n  effect  spark \n  effect sparkle\n# effect spark\n  effectspark\n effect spark";
+    CHECK(mkfx::countUses(text, "spark") == 3);
+    CHECK(mkfx::countUses(text, "sparkle") == 1);
+    CHECK(mkfx::countUses(text, "dust") == 0 && mkfx::countUses("", "spark") == 0);
+}
+
 void pcg() {
     // The reference PCG32 (pcg32_srandom_r(42, 54)): the engine's Pcg32 is the same generator
     mkfx::Pcg32 rng(42u, 54u);
@@ -109,6 +116,7 @@ void particles() {
 int main() {
     engineFiles();
     problems();
+    uses();
     pcg();
     particles();
     std::printf(g_failed ? "mkfx_tests: %d failed\n" : "mkfx_tests: ok\n", g_failed);

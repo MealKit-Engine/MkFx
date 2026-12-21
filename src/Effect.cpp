@@ -1,5 +1,7 @@
 #include "mkfx/Effect.h"
 
+#include <algorithm>
+
 #include <charconv>
 #include <cstddef>
 #include <cstdio>
@@ -185,6 +187,25 @@ bool validName(std::string_view name) {
     for (const char c : name)
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
     return true;
+}
+
+int countUses(std::string_view feedback, std::string_view name) {
+    constexpr std::string_view kSpace = " \t\r";
+    int uses = 0;
+    while (!feedback.empty()) {
+        const size_t end = feedback.find('\n');
+        std::string_view line = feedback.substr(0, end);
+        feedback = end == std::string_view::npos ? std::string_view{} : feedback.substr(end + 1);
+        const size_t first = line.find_first_not_of(kSpace);
+        if (first == std::string_view::npos) continue;
+        line = line.substr(first, line.find_last_not_of(kSpace) - first + 1);
+        constexpr std::string_view kKey = "effect";
+        if (line.substr(0, kKey.size()) != kKey || line.size() <= kKey.size() || kSpace.find(line[kKey.size()]) == std::string_view::npos) continue;
+        line.remove_prefix(kKey.size());
+        line.remove_prefix(std::min(line.find_first_not_of(kSpace), line.size()));
+        if (line == name) ++uses;
+    }
+    return uses;
 }
 
 } // namespace mkfx

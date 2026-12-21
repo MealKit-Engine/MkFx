@@ -6,6 +6,8 @@
 #include "mkfx/Effect.h"
 #include "mkfx/Sim.h"
 
+#include <mkkit/ProjectIcons.h>
+#include <mkkit/Projects.h>
 #include <mkkit/Shell.h>
 #include <mkkit/Status.h>
 #include <mkkit/UndoStack.h>
@@ -57,16 +59,29 @@ private:
     void drawList();
     void drawPreview(double dt);
     void drawInspector();
-    void drawQuitDialog();
+    void drawStart();
+    void drawToasts();
+    void drawStatusBar();
+    void drawUnsavedDialog();
     void drawNameDialog();
+    void drawDeleteDialog();
+    void drawPreviewOptions();
 
-    bool openProject(const std::string& folder, bool remember);
+    void browse();                                // the folder dialog
+    void takePick(mkkit::ProjectPick pick);       // from the start screen or the project menu
+    void requestProject(const std::string& folder); // asks about unsaved work first
+    bool openProject(const std::string& folder);
     void scan();             // reads every .fx of the folder (keeps docs with unsaved edits)
     void pollFiles(double dt); // rereads files changed on disk
     void readDoc(Doc& doc);
     bool save(Doc& doc);
     bool saveAll();
-    void newEffect(bool duplicate);
+    enum class NameFor { New, Duplicate, Rename };
+    void askName(NameFor what);
+    void applyName(const std::string& name);
+    void deleteEffect();
+    int uses(const std::string& name) const; // lines of the project's .feedback files that name the effect
+    void selectName(const std::string& name);
     void undo(bool redo);
     void play();
     std::string effectPath(const std::string& name) const;
@@ -79,17 +94,25 @@ private:
     mkkit::Notices m_notices;
     mkkit::History<std::vector<Doc>> m_history;
     std::string m_userDir, m_project, m_folder;
+    mkcontract::ProjectInfo m_info; // of m_project
+    mkkit::ProjectPicker m_picker;
+    mkkit::ProjectIcons m_icons;
     std::vector<Doc> m_docs;
     int m_selected = -1;
     char m_search[64] = {};
     bool m_focusSearch = false, m_listFocused = false;
     bool m_layoutDone = false;
+    bool m_resetLayout = false;
     bool m_quitAsked = false, m_quitConfirmed = false;
+    std::string m_nextProject; // waits for the answer about unsaved work
     double m_pollTimer = 0.0;
     bool m_editOpen = false; // an undo step is open for the edit in progress
 
-    // New / duplicate: the name dialog
-    bool m_nameOpen = false, m_nameDuplicate = false, m_nameFocus = false;
+    // New, duplicate, rename: the name dialog
+    bool m_nameOpen = false, m_nameFocus = false;
+    NameFor m_nameFor = NameFor::New;
+    int m_uses = 0; // of the effect the name or delete dialog is about
+    bool m_deleteOpen = false;
     char m_name[65] = {};
 
     // Open project folder dialog (SDL calls back on any thread)

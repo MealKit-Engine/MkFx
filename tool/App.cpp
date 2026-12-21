@@ -2,9 +2,12 @@
 #include "Strings.h"
 
 #include <mkcontract/Files.h>
+#include <mkcontract/User.h>
 #include <mkkit/Style.h>
 #include <mkkit/ColorPicker.h>
 #include <mkkit/Controls.h>
+#include <mkkit/Dialogs.h>
+#include <mkkit/StatusBar.h>
 #include <mkkit/Form.h>
 #include <mkkit/FuzzyMatch.h>
 #include <mkkit/Language.h>
@@ -27,11 +30,15 @@ namespace {
 constexpr const char* kIconAdd = "\xEF\x84\x89";        // add
 constexpr const char* kIconCopy = "\xEF\x8C\xAB";       // copy: duplicate
 constexpr const char* kIconPlay = "\xEF\x98\x85";       // play
-constexpr const char* kIconSave = "\xEF\x99\xBF"; // save
 constexpr const char* kIconCancel = "\xEF\x8D\xA9"; // dismiss
-constexpr const char* kIconDiscard = "\xEF\x86\x99"; // arrow_undo don't save
+constexpr const char* kIconRename = "\xEF\x8F\x9D"; // edit
+constexpr const char* kIconDelete = "\xEF\x8D\x8C"; // delete
+constexpr const char* kIconPause = "\xEF\x96\xA1"; // pause
+constexpr const char* kIconRepeat = "\xEF\x85\xB1"; // arrow_repeat_all
+constexpr const char* kIconGuides = "\xEF\x9E\x81"; // target: start sphere and direction
+constexpr const char* kIconGrid = "\xEF\x91\xA2"; // grid
+constexpr const char* kIconMore = "\xEE\xA0\xA4"; // more_horizontal
 constexpr const char* kIconStop = "\xEF\x9C\xAA";       // stop: clear the particles
-constexpr const char* kIconFolder = "\xEF\x90\x98";     // folder: open a project folder
 constexpr const char* kIconEffects = "\xEF\x9E\xAE";    // text_bullet_list_tree: Effects (list)
 constexpr const char* kIconPreview = "\xEF\x8D\x99";    // desktop: Preview
 constexpr const char* kIconInspector = "\xEE\xA2\xBD";  // panel_right: Effect (inspector)
@@ -65,6 +72,18 @@ struct View {
     }
 };
 
+// The row's picture: the effect's colors from start to end as three dots that shrink or grow like the particles, on the preview's dark
+void effectPicture(ImDrawList& draw, ImVec2 min, float size, const Effect& fx) {
+    draw.AddRectFilled(min, ImVec2(min.x + size, min.y + size), IM_COL32(18, 20, 26, 255), size * 0.14f);
+    const float top = std::max({fx.sizeStart, fx.sizeEnd, 1e-3f});
+    constexpr float kLife[3] = {0.0f, 0.4f, 0.75f}; // the end itself is usually clear
+    constexpr float kAt[3][2] = {{0.34f, 0.66f}, {0.60f, 0.42f}, {0.78f, 0.22f}};
+    for (int i = 2; i >= 0; --i) {
+        const float life = kLife[i], scale = std::max((fx.sizeStart + (fx.sizeEnd - fx.sizeStart) * life) / top, 0.3f);
+        draw.AddCircleFilled(ImVec2(min.x + size * kAt[i][0], min.y + size * kAt[i][1]), size * 0.24f * scale, imColor(Color{mixColor(fx.colorStart, fx.colorEnd, life)}));
+    }
+}
+
 View makeView(float yaw, float pitch, float distance, ImVec2 a, ImVec2 b) {
     View v;
     const float cp = std::cos(pitch);
@@ -89,13 +108,21 @@ void App::init(const std::string& project, const std::string& userDir) {
     if (!languageOverride.empty()) setLanguage(languageOverride);
     m_userDir = userDir;
     buildCommands();
+    m_icons.setRenderer(renderer);
+    m_picker.icon = [this](const mkcontract::ProjectInfo& p) { return m_icons.get(p); };
+    m_picker.iconFont = iconFont;
+    m_picker.self = "MkFx";
+    m_picker.launch = [this](const std::string& name, const std::vector<std::string>& args) {
+        std::string error;
+        if (!mkkit::launch(args, error)) m_notices.add(trf("Cannot start %s: %s", name.c_str(), error.c_str()), true);
+    };
     std::string folder = project;
     if (folder.empty() && !userDir.empty()) folder = mkcontract::readKey(userDir + "MkFx.txt", "project");
     if (folder.empty()) { // started inside a project
         std::error_code ec;
         if (fs::is_directory(fs::current_path(ec) / "assets" / "effects", ec)) folder = mkcontract::utf8Of(fs::current_path(ec));
     }
-    if (!folder.empty()) openProject(folder, !project.empty());
+    if (!folder.empty()) openProject(folder);
 }
 
 void App::buildCommands() {
@@ -104,17 +131,7 @@ void App::buildCommands() {
     using namespace mkkit::keys;
     m_shell.setup(&tr, m_userDir, iconFont, {
         {.name = trn("Open project folder"), .chord = kOpen,
-         .run = [this] {
-             m_dialogDone = false;
-             SDL_ShowOpenFolderDialog(
-                 [](void* user, const char* const* list, int) {
-                     App* app = static_cast<App*>(user);
-                     std::lock_guard<std::mutex> lock(app->m_dialogMutex);
-                     app->m_dialogResult = list && list[0] ? list[0] : "";
-                     app->m_dialogDone = true;
-                 },
-                 this, window, m_project.empty() ? nullptr : m_project.c_str(), false);
-         },
+         .run = [this] { browse(); },
          .section = trn("File")},
         {.name = trn("Save"), .chord = kSave, .enabled = [this] { return current() && current()->dirty(); },
          .run = [this] { save(*current()); }, .flags = mkkit::kWhileTyping},
@@ -133,8 +150,16 @@ void App::buildCommands() {
          .section = trn("Edit"), .flags = mkkit::kRepeat},
         {.name = trn("Redo"), .chord = kRedo, .chord2 = kRedoAlt, .enabled = [this] { return m_history.canStep(false); },
          .run = [this] { undo(true); }, .flags = mkkit::kRepeat},
-        {.name = trn("New effect"), .chord = kNew, .enabled = open, .run = [this] { newEffect(false); }},
-        {.name = trn("Duplicate effect"), .chord = kDuplicate, .enabled = has, .run = [this] { newEffect(true); }},
+        {.name = trn("New effect"), .chord = kNew, .enabled = open, .run = [this] { askName(NameFor::New); }},
+        {.name = trn("Duplicate effect"), .chord = kDuplicate, .enabled = has, .run = [this] { askName(NameFor::Duplicate); }},
+        {.name = trn("Rename effect"), .chord = kRename, .enabled = has, .run = [this] { askName(NameFor::Rename); },
+         .keysApply = [this] { return m_listFocused; }},
+        {.name = trn("Delete effect"), .chord = kDelete, .enabled = has,
+         .run = [this] {
+             m_uses = uses(current()->name);
+             m_deleteOpen = true;
+         },
+         .keysApply = [this] { return m_listFocused; }},
         {.name = trn("Search"), .chord = kFind,
          .run = [this] {
              ImGui::SetWindowFocus("###Effects");
@@ -146,6 +171,8 @@ void App::buildCommands() {
          .keysApply = [] { return !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId); }},
         {.name = trn("Pause"), .chord = ImGuiKey_P, .run = [this] { m_paused = !m_paused; }},
         {.name = trn("Repeat bursts"), .chord = ImGuiKey_L, .run = [this] { m_loop = !m_loop; }},
+        {.name = trn("Guides"), .run = [this] { m_guides = !m_guides; }},
+        {.name = trn("Grid"), .chord = ImGuiKey_G, .run = [this] { m_grid = !m_grid; }},
         {.name = trn("Reset camera"), .chord = ImGuiKey_Home,
          .run = [this] {
              m_yaw = 0.6f;
@@ -155,6 +182,7 @@ void App::buildCommands() {
         {.name = trn("Effects"), .run = [] { ImGui::SetWindowFocus("###Effects"); }, .section = trn("View")},
         {.name = trn("Preview"), .run = [] { ImGui::SetWindowFocus("###Preview"); }},
         {.name = trn("Effect"), .run = [] { ImGui::SetWindowFocus("###Effect"); }},
+        {.name = trn("Reset layout"), .run = [this] { m_resetLayout = true; }},
     });
     m_shell.shortcuts.fixedTitle = trn("Preview");
     m_shell.shortcuts.fixed = {{trn("Turn the camera"), trn("Left or right drag")}, {trn("Zoom"), trn("Mouse wheel")}};
@@ -164,15 +192,37 @@ void App::buildCommands() {
 
 std::string App::effectPath(const std::string& name) const { return mkcontract::joinPath(m_folder, name + kExtension); }
 
-bool App::openProject(const std::string& folder, bool remember) {
+void App::browse() {
+    m_dialogDone = false;
+    SDL_ShowOpenFolderDialog(
+        [](void* user, const char* const* list, int) {
+            App* app = static_cast<App*>(user);
+            std::lock_guard<std::mutex> lock(app->m_dialogMutex);
+            app->m_dialogResult = list && list[0] ? list[0] : "";
+            app->m_dialogDone = true;
+        },
+        this, window, m_project.empty() ? nullptr : m_project.c_str(), false);
+}
+
+void App::takePick(mkkit::ProjectPick pick) {
+    if (pick == mkkit::ProjectPick::Browse) browse();
+    if (pick == mkkit::ProjectPick::Open) requestProject(m_picker.directory());
+}
+
+void App::requestProject(const std::string& folder) {
+    if (anyDirty()) m_nextProject = folder; // drawUnsavedDialog
+    else openProject(folder);
+}
+
+bool App::openProject(const std::string& folder) {
     std::error_code ec;
     const fs::path root = mkcontract::pathOf(folder);
     if (!fs::is_directory(root / "assets", ec)) {
         m_notices.add(trf("%s has no assets folder (not a MealKit project)", folder.c_str()), true);
         return false;
     }
-    if (anyDirty() && !saveAll()) return false;
-    m_project = mkcontract::utf8Of(root);
+    m_project = mkcontract::normalizeDirectory(folder);
+    mkcontract::readProject(m_project, m_info); // without mealkit.project the folder's name is shown
     m_folder = mkcontract::utf8Of(root / "assets" / kFolder);
     m_docs.clear();
     m_history.clear();
@@ -180,8 +230,10 @@ bool App::openProject(const std::string& folder, bool remember) {
     m_emitter.clear();
     scan();
     if (!m_docs.empty()) m_selected = 0;
-    (void)remember; // every project opened becomes the next start's
-    if (!m_userDir.empty()) mkcontract::writeKey(m_userDir + "MkFx.txt", "project", m_project);
+    if (!m_userDir.empty()) { // not in a --frames run
+        mkcontract::writeKey(m_userDir + "MkFx.txt", "project", m_project); // the next start's
+        if (m_info.valid) mkcontract::addRecentProject(m_project);          // the suite's list: the editor and the Manager show it too
+    }
     return true;
 }
 
@@ -253,7 +305,7 @@ void App::pollFiles(double dt) {
         if (t == d.time) continue;
         if (d.dirty()) {
             d.time = t; // say it once
-            m_notices.add(trf("%s changed on disk; your unsaved edits are kept (Reload from disk to take the file)", d.name.c_str()), true);
+            m_notices.warn(trf("%s changed on disk; your unsaved edits are kept (Reload from disk to take the file)", d.name.c_str()));
         } else {
             readDoc(d);
             m_notices.add(trf("%s changed on disk and was reloaded", d.name.c_str()));
@@ -301,22 +353,105 @@ void App::select(const std::string& name) {
     m_notices.add(trf("No effect named %s", n.c_str()), true);
 }
 
-void App::newEffect(bool duplicate) {
+void App::selectName(const std::string& name) {
+    for (int i = 0; i < static_cast<int>(m_docs.size()); ++i)
+        if (m_docs[static_cast<size_t>(i)].name == name) m_selected = i;
+}
+
+int App::uses(const std::string& name) const {
+    int count = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(mkcontract::pathOf(m_project) / "assets", ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() != ".feedback") continue;
+        std::string text;
+        if (mkcontract::readFile(mkcontract::utf8Of(it->path()), text)) count += countUses(text, name);
+    }
+    return count;
+}
+
+void App::askName(NameFor what) {
+    if (what != NameFor::New && !current()) return;
     m_nameOpen = true;
     m_nameFocus = true;
-    m_nameDuplicate = duplicate && current();
-    std::string base = m_nameDuplicate ? current()->name : "effect";
-    std::string name = base;
-    for (int i = 2; std::any_of(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name; }); ++i) name = base + std::to_string(i);
+    m_nameFor = what;
+    m_uses = what == NameFor::Rename ? uses(current()->name) : 0;
+    std::string name = what == NameFor::New ? std::string("effect") : current()->name;
+    if (what != NameFor::Rename) {
+        const std::string base = name;
+        for (int i = 2; std::any_of(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name; }); ++i) name = base + std::to_string(i);
+    }
     std::snprintf(m_name, sizeof(m_name), "%s", name.c_str());
 }
 
+void App::applyName(const std::string& name) {
+    const auto sortDocs = [this] { std::sort(m_docs.begin(), m_docs.end(), [](const Doc& x, const Doc& y) { return x.name < y.name; }); };
+    if (m_nameFor == NameFor::Rename) {
+        Doc* d = current();
+        if (!d || d->name == name) return;
+        const std::string from = d->name;
+        if (d->onDisk) {
+            std::error_code ec;
+            const fs::path target = mkcontract::pathOf(effectPath(name));
+            // fs::rename replaces a file that is there; the same file under another case is fine (Windows, macOS)
+            if (fs::exists(target, ec) && !fs::equivalent(mkcontract::pathOf(effectPath(from)), target, ec)) {
+                m_notices.add(tr("An effect has this name."), true);
+                return;
+            }
+            fs::rename(mkcontract::pathOf(effectPath(from)), target, ec);
+            if (ec) {
+                m_notices.add(trf("Cannot rename %s: %s", from.c_str(), ec.message().c_str()), true);
+                return;
+            }
+        }
+        d->name = name;
+        m_history.clear(); // the steps before know the file by its old name
+        sortDocs();
+        selectName(name);
+        m_previewOf = m_selected; // the same effect: its particles go on
+        m_notices.add(trf("Renamed %s to %s", from.c_str(), name.c_str()));
+        return;
+    }
+    beforeEdit();
+    Doc doc;
+    doc.name = name;
+    if (m_nameFor == NameFor::Duplicate && current()) doc.fx = current()->fx;
+    m_docs.push_back(doc);
+    sortDocs();
+    selectName(name);
+    m_notices.add(trf("Added %s (save to write the file)", name.c_str()));
+    play();
+}
+
+void App::deleteEffect() {
+    Doc* d = current();
+    if (!d) return;
+    const std::string name = d->name;
+    if (d->onDisk) {
+        std::error_code ec;
+        if (!fs::remove(mkcontract::pathOf(effectPath(name)), ec) && ec) {
+            m_notices.add(trf("Cannot delete %s: %s", name.c_str(), ec.message().c_str()), true);
+            return;
+        }
+    }
+    beforeEdit(); // undo brings it back as an effect that isn't saved (App::undo)
+    m_docs.erase(m_docs.begin() + m_selected);
+    m_selected = std::min(m_selected, static_cast<int>(m_docs.size()) - 1);
+    m_previewOf = -1;
+    m_emitter.clear();
+    m_notices.add(trf("Deleted %s (Undo brings it back)", name.c_str()));
+}
+
 void App::undo(bool redo) {
-    const std::string name = current() ? current()->name : std::string();
+    std::string name = current() ? current()->name : std::string();
+    const std::vector<Doc> before = m_docs;
     if (!m_history.step(!redo, m_docs)) return;
+    for (const Doc& d : m_docs) // an effect that came back is what the step was about
+        if (std::none_of(before.begin(), before.end(), [&](const Doc& b) { return b.name == d.name; })) name = d.name;
+    // A step can cross a delete or a save: what is on disk is asked, not remembered
+    std::error_code ec;
+    for (Doc& d : m_docs) d.onDisk = fs::is_regular_file(mkcontract::pathOf(effectPath(d.name)), ec);
     m_selected = -1;
-    for (int i = 0; i < static_cast<int>(m_docs.size()); ++i)
-        if (m_docs[static_cast<size_t>(i)].name == name) m_selected = i;
+    selectName(name);
     if (m_selected < 0 && !m_docs.empty()) m_selected = 0;
 }
 
@@ -332,13 +467,14 @@ std::string App::title() const {
     std::string t = "MkFx";
     const Doc* d = m_selected >= 0 && m_selected < static_cast<int>(m_docs.size()) ? &m_docs[static_cast<size_t>(m_selected)] : nullptr;
     if (d) t = d->name + (d->dirty() ? " *" : "") + " - " + t;
-    if (!m_project.empty()) t += " - " + mkcontract::utf8Of(mkcontract::pathOf(m_project).filename());
+    if (!m_project.empty()) t += " - " + (m_info.valid ? m_info.name : mkcontract::utf8Of(mkcontract::pathOf(m_project).filename()));
     return t;
 }
 
 void App::shutdown() {
     for (auto& [step, texture] : m_discs) SDL_DestroyTexture(texture);
     m_discs.clear();
+    m_icons.clear();
 }
 
 // ---------------------------------------------------------------- Screen
@@ -351,7 +487,7 @@ void App::frame(double dt) {
             std::lock_guard<std::mutex> lock(m_dialogMutex);
             folder = m_dialogResult;
         }
-        if (!folder.empty()) openProject(folder, true);
+        if (!folder.empty()) requestProject(folder);
     }
     pollFiles(dt);
     m_shell.frame(
@@ -364,15 +500,27 @@ void App::frame(double dt) {
                 }, mkkit::fuzzyScore(name, query));
             }
         },
-        m_nameOpen);
+        m_nameOpen || m_deleteOpen);
     drawMenu();
+    if (m_project.empty()) {
+        drawStart();
+        drawUnsavedDialog(); // a quit
+        drawToasts();
+        return;
+    }
+    drawStatusBar();
     const ImGuiID dockspace = ImGui::DockSpaceOverViewport(0, nullptr, ImGuiDockNodeFlags_PassthruCentralNode);
-    if (!m_layoutDone) layoutDocks(dockspace);
+    if (!m_layoutDone || m_resetLayout) layoutDocks(dockspace);
     drawList();
     drawPreview(dt);
     drawInspector();
     drawNameDialog();
-    drawQuitDialog();
+    drawDeleteDialog();
+    drawUnsavedDialog();
+    drawToasts();
+}
+
+void App::drawToasts() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float gap = 12.0f * form::dpi();
     m_notices.drawToast(ImVec2(vp->WorkPos.x + vp->WorkSize.x - gap, vp->WorkPos.y + vp->WorkSize.y - gap), iconFont);
@@ -380,7 +528,7 @@ void App::frame(double dt) {
 
 void App::layoutDocks(unsigned dockspace) {
     m_layoutDone = true;
-    if (ImGui::DockBuilderGetNode(dockspace) && ImGui::DockBuilderGetNode(dockspace)->IsSplitNode() &&
+    if (!std::exchange(m_resetLayout, false) && ImGui::DockBuilderGetNode(dockspace) && ImGui::DockBuilderGetNode(dockspace)->IsSplitNode() &&
         ImGui::FindWindowSettingsByID(ImHashStr("###Effects")))
         return; // imgui.ini has a layout
     ImGui::DockBuilderRemoveNode(dockspace);
@@ -407,7 +555,7 @@ void App::drawMenu() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Edit"))) {
-        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Search"}) c.menuItem(name);
+        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Rename effect", "Delete effect", "Search"}) c.menuItem(name);
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Preview"))) {
@@ -415,31 +563,60 @@ void App::drawMenu() {
         c.menuItem("Clear particles");
         c.menuItem("Pause", m_paused);
         c.menuItem("Repeat bursts", m_loop);
+        ImGui::Separator();
+        c.menuItem("Guides", m_guides);
+        c.menuItem("Grid", m_grid);
         c.menuItem("Reset camera");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("View"))) {
-        for (const char* name : {"Command Palette", "Keyboard Shortcuts", "Effects", "Preview", "Effect"}) c.menuItem(name);
+        for (const char* name : {"Command Palette", "Keyboard Shortcuts", "Effects", "Preview", "Effect", "Reset layout"}) c.menuItem(name);
         ImGui::EndMenu();
     }
+    if (!m_project.empty()) takePick(m_picker.menu(m_info, ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x));
     const mkkit::LanguagePick pick = mkkit::languageButton(iconFont, tr("Language"));
     if (pick != mkkit::LanguagePick::None) languageOverride.clear();
     if (pick == mkkit::LanguagePick::NotSaved) m_notices.add(tr("Cannot save the language"), true);
     ImGui::EndMainMenuBar();
 }
 
+void App::drawStart() {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(vp->WorkSize);
+    if (ImGui::Begin("##startscreen", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove |
+                                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus))
+        takePick(m_picker.startScreen("MkFx", tr("Make particle effects and see them the way the game draws them. Open a project to start.")));
+    ImGui::End();
+}
+
+void App::drawStatusBar() {
+    int dirty = 0, problems = 0;
+    for (const Doc& d : m_docs) {
+        dirty += d.dirty() ? 1 : 0;
+        problems += static_cast<int>(d.problems.size());
+    }
+    const Doc* d = current();
+    mkkit::StatusItem bad = mkkit::problemsStatus(problems, [this] { // the next effect with lines the game ignores
+        const int count = static_cast<int>(m_docs.size());
+        for (int i = 1; i <= count; ++i) {
+            const int at = (m_selected + i + count) % count;
+            if (m_docs[static_cast<size_t>(at)].problems.empty()) continue;
+            m_selected = at;
+            play();
+            return;
+        }
+    });
+    bad.tooltip = tr("Lines the game ignores. Click for the next effect that has some.");
+    mkkit::statusBar({mkkit::unsavedStatus(dirty, [this] { saveAll(); }), std::move(bad),
+                      {.text = d ? std::string("assets/effects/") + d->name + kExtension : std::string()}},
+                     {{.text = trf("%d particles", static_cast<int>(m_emitter.sparks().size()))}});
+}
+
 void App::drawList() {
     m_listFocused = false;
     if (ImGui::Begin(panelTitle(kIconEffects, "Effects").c_str())) {
         m_listFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
-        if (m_project.empty()) {
-            mkkit::emptyState(tr("Open a MealKit project folder to edit its effects (assets/effects/*.fx)."), [this] {
-                if (mkkit::actionButton(kIconFolder, tr("Open project folder"), {.primary = true, .iconFont = iconFont}))
-                    m_shell.commands.run("Open project folder");
-            });
-            ImGui::End();
-            return;
-        }
         const auto matches = [this](const Doc& d) { return !m_search[0] || mkkit::fuzzyScore(d.name, m_search) > 0; };
         const int shown = static_cast<int>(std::count_if(m_docs.begin(), m_docs.end(), matches));
         mkkit::searchField("##search", trf("Search (%s)", m_shell.commands.shortcutOf("Search").c_str()).c_str(), m_search, sizeof(m_search),
@@ -451,16 +628,19 @@ void App::drawList() {
             c.menuItem(command, false, glyph);
             ImGui::EndPopup();
         };
-        if (mkkit::iconButton(kIconAdd, tr("New effect"), {.iconFont = iconFont, .detail = nullptr})) newEffect(false);
+        if (mkkit::iconButton(kIconAdd, tr("New effect"), {.iconFont = iconFont, .detail = c.shortcutOf("New effect").c_str()})) askName(NameFor::New);
         context("##newctx", "New effect", kIconAdd);
         ImGui::SameLine();
         ImGui::BeginDisabled(!current());
-        if (mkkit::iconButton(kIconCopy, tr("Duplicate effect"), {.iconFont = iconFont})) newEffect(true);
+        if (mkkit::iconButton(kIconCopy, tr("Duplicate effect"), {.iconFont = iconFont, .detail = c.shortcutOf("Duplicate effect").c_str()})) askName(NameFor::Duplicate);
         context("##dupctx", "Duplicate effect", kIconCopy);
+        ImGui::SameLine();
+        if (mkkit::iconButton(kIconDelete, tr("Delete effect"), {.iconFont = iconFont, .detail = c.shortcutOf("Delete effect").c_str()})) c.run("Delete effect");
+        context("##delctx", "Delete effect", kIconDelete);
         ImGui::EndDisabled();
         if (m_docs.empty())
             mkkit::emptyState(tr("No effects in assets/effects yet."), [this] {
-                if (mkkit::actionButton(kIconAdd, tr("New effect"), {.primary = true, .iconFont = iconFont})) newEffect(false);
+                if (mkkit::actionButton(kIconAdd, tr("New effect"), {.primary = true, .iconFont = iconFont})) askName(NameFor::New);
             });
         else if (shown == 0)
             mkkit::noMatches();
@@ -468,23 +648,27 @@ void App::drawList() {
             const Doc& d = m_docs[static_cast<size_t>(i)];
             if (!matches(d)) continue;
             ImGui::PushID(i);
-            const std::string label = d.name + (d.dirty() ? " *" : "");
-            if (ImGui::Selectable(label.c_str(), i == m_selected)) {
+            const int ignored = static_cast<int>(d.problems.size());
+            const std::string tooltip = ignored ? trf("%d line(s) the game ignores", ignored) : std::string();
+            if (mkkit::listRow({.id = "effect", .name = d.name,
+                                .detail = trf("%d particles, %.2g s", static_cast<int>(d.fx.count), d.fx.lifetime),
+                                .state = ignored ? trf("%d ignored", ignored) : std::string(), .stateColor = mkkit::warning(),
+                                .picture = [&d](ImDrawList& draw, ImVec2 min, float size) { effectPicture(draw, min, size, d.fx); },
+                                .selected = i == m_selected, .unsaved = d.dirty(), .tooltip = tooltip.c_str()})) {
                 m_selected = i;
                 play();
             }
-            if (i == m_selected) mkkit::selectionBar(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
             if (ImGui::BeginPopupContextItem("##effectctx")) {
                 m_selected = i; // the commands act on the selected effect
                 c.menuItem("Play", false, kIconPlay);
                 c.menuItem("Duplicate effect", false, kIconCopy);
+                c.menuItem("Rename effect", false, kIconRename);
+                c.menuItem("Delete effect", false, kIconDelete);
                 ImGui::Separator();
                 c.menuItem("Save");
                 c.menuItem("Reload from disk");
                 ImGui::EndPopup();
             }
-            if (!d.problems.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-                ImGui::SetTooltip("%s", trf("%d line(s) the game ignores", static_cast<int>(d.problems.size())).c_str());
             ImGui::PopID();
         }
         if (ImGui::BeginPopupContextWindow("##effectsctx", ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
@@ -527,6 +711,30 @@ SDL_Texture* App::discTexture(float softness, bool additive) {
     return t;
 }
 
+void App::drawPreviewOptions() {
+    const auto row = [](const char* name) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(name);
+        ImGui::SameLine(110.0f * form::dpi());
+        ImGui::SetNextItemWidth(180.0f * form::dpi());
+    };
+    row(tr("Repeat every"));
+    form::slider("##interval", &m_interval, 0.1f, 5.0f, "%.2f s");
+    row(tr("Strength"));
+    form::slider("##strength", &m_strength, 0.0f, 1.0f, "%.2f");
+    ImGui::SetItemTooltip("%s", tr("The feedback row's strength: scales the particle count"));
+    row(tr("Speed"));
+    form::slider("##speed", &m_timeScale, 0.05f, 2.0f, "%.2fx");
+    row(tr("Background"));
+    form::beginSegments();
+    const char* backgrounds[] = {trn("Dark"), trn("Gray"), trn("Light")};
+    for (int i = 0; i < 3; ++i)
+        if (form::segment(tr(backgrounds[i]), m_background == i)) m_background = i;
+    form::endSegments();
+    ImGui::Separator();
+    m_shell.commands.menuItem("Reset camera");
+}
+
 void App::drawPreview(double dt) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     const bool visible = ImGui::Begin(panelTitle(kIconPreview, "Preview").c_str());
@@ -564,38 +772,29 @@ void App::drawPreview(double dt) {
         ImGui::EndPopup();
     }
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    mkkit::checkbox(tr("Repeat"), &m_loop);
-    ImGui::SameLine();
-    mkkit::checkbox(tr("Pause"), &m_paused);
-    ImGui::SameLine();
-    mkkit::checkbox(tr("Guides"), &m_guides);
-    ImGui::SameLine();
-    mkkit::checkbox(tr("Grid"), &m_grid);
-    const float d1 = form::dpi();
-    ImGui::SetCursorPosX(pad);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("%s", tr("Every"));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(90.0f * d1);
-    form::slider("##interval", &m_interval, 0.1f, 5.0f, "%.2f s");
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("Strength"));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(90.0f * d1);
-    form::slider("##strength", &m_strength, 0.0f, 1.0f, "%.2f");
-    ImGui::SetItemTooltip("%s", tr("The feedback row's strength: scales the particle count"));
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("Speed"));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(90.0f * d1);
-    form::slider("##speed", &m_timeScale, 0.05f, 2.0f, "%.2fx");
-    ImGui::SameLine();
-    form::beginSegments();
-    const char* backgrounds[] = {trn("Dark"), trn("Gray"), trn("Light")};
-    for (int i = 0; i < 3; ++i)
-        if (form::segment(tr(backgrounds[i]), m_background == i)) m_background = i;
-    form::endSegments();
+    const auto toggle = [this](const char* glyph, const char* command, const char* name, bool on) {
+        ImGui::SameLine();
+        if (mkkit::iconButton(glyph, name, {.iconFont = iconFont, .detail = m_shell.commands.shortcutOf(command).c_str(), .active = on})) m_shell.commands.run(command);
+        ImGui::PushID(command);
+        if (ImGui::BeginPopupContextItem("##ctx")) {
+            m_shell.commands.menuItem(command, on, glyph);
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+    };
+    toggle(kIconPause, "Pause", tr("Pause"), m_paused);
+    toggle(kIconRepeat, "Repeat bursts", tr("Repeat bursts"), m_loop);
+    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f);
+    ImGui::Dummy(ImVec2(0.0f, 0.0f));
+    toggle(kIconGuides, "Guides", tr("Guides"), m_guides);
+    toggle(kIconGrid, "Grid", tr("Grid"), m_grid);
+    // What is set now and then waits behind one button at the right end
+    ImGui::SameLine(ImGui::GetWindowWidth() - pad - ImGui::GetFrameHeight());
+    if (mkkit::iconButton(kIconMore, tr("Preview options"), {.iconFont = iconFont})) ImGui::OpenPopup("##options");
+    if (ImGui::BeginPopup("##options")) {
+        drawPreviewOptions();
+        ImGui::EndPopup();
+    }
 
     // Viewport
     const ImVec2 a = ImGui::GetCursorScreenPos();
@@ -670,13 +869,9 @@ void App::drawPreview(double dt) {
                                    static_cast<int>(p.color.b() * alpha + 0.5f), p.color.a());
         draw->AddImageQuad(ImTextureRef(static_cast<void*>(tex)), q[0], q[1], q[2], q[3], ImVec2(0, 1), ImVec2(1, 1), ImVec2(1, 0), ImVec2(0, 0), col);
     }
-    // Stats
-    char stats[96];
-    std::snprintf(stats, sizeof(stats), "%s", trf("%d particles", static_cast<int>(m_emitter.sparks().size())).c_str());
     const ImU32 textColor = m_background == 2 ? IM_COL32(0, 0, 0, 160) : IM_COL32(255, 255, 255, 150);
-    draw->AddText(ImVec2(a.x + pad, b.y - ImGui::GetTextLineHeight() - pad), textColor, stats);
     if (!d) {
-        const char* hint = m_project.empty() ? tr("No project open.") : tr("Select or add an effect.");
+        const char* hint = tr("Select or add an effect.");
         const ImVec2 ts = ImGui::CalcTextSize(hint);
         draw->AddText(ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), textColor, hint);
     }
@@ -801,64 +996,91 @@ void App::drawInspector() {
 
 void App::drawNameDialog() {
     if (m_nameOpen) ImGui::OpenPopup("###name");
-    const char* heading = m_nameDuplicate ? tr("Duplicate effect") : tr("New effect");
+    const bool renaming = m_nameFor == NameFor::Rename;
+    const char* heading = renaming ? tr("Rename effect") : m_nameFor == NameFor::Duplicate ? tr("Duplicate effect") : tr("New effect");
     if (ImGui::BeginPopupModal((std::string(heading) + "###name").c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted(tr("Name (letters, digits, _ and -):"));
         if (std::exchange(m_nameFocus, false)) ImGui::SetKeyboardFocusHere();
         ImGui::SetNextItemWidth(260.0f * form::dpi());
         ImGui::InputText("##name", m_name, sizeof(m_name));
         const std::string name = m_name;
-        const bool taken = std::any_of(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name; });
+        const bool taken = std::any_of(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name && !(renaming && &d == current()); });
         const bool ok = validName(name) && !taken;
         if (taken) ImGui::TextDisabled("%s", tr("An effect has this name."));
         else if (!validName(name)) ImGui::TextDisabled("%s", tr("Use letters, digits, _ and - only."));
+        if (m_uses > 0) {
+            ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
+            ImGui::TextUnformatted(trf("%d feedback line(s) use the old name. Change them in the editor too.", m_uses).c_str());
+            ImGui::PopStyleColor();
+        }
         ImGui::BeginDisabled(!ok);
-        const bool create = mkkit::actionButton(kIconAdd, tr("Create"), {.primary = true, .iconFont = iconFont}) || (ok && mkkit::confirmPressed());
+        const bool create = mkkit::actionButton(renaming ? kIconRename : kIconAdd, renaming ? tr("Rename") : tr("Create"), {.primary = true, .iconFont = iconFont}) || (ok && mkkit::confirmPressed());
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (mkkit::actionButton(kIconCancel, tr("Cancel"), {.iconFont = iconFont}) || mkkit::cancelPressed()) {
             m_nameOpen = false;
             ImGui::CloseCurrentPopup();
         } else if (create) {
-            beforeEdit();
-            Doc doc;
-            doc.name = name;
-            if (m_nameDuplicate && current()) doc.fx = current()->fx;
-            m_docs.push_back(doc);
-            std::sort(m_docs.begin(), m_docs.end(), [](const Doc& x, const Doc& y) { return x.name < y.name; });
-            for (int i = 0; i < static_cast<int>(m_docs.size()); ++i)
-                if (m_docs[static_cast<size_t>(i)].name == name) m_selected = i;
-            m_notices.add(trf("Added %s (save to write the file)", name.c_str()));
             m_nameOpen = false;
-            play();
+            applyName(name);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
 }
 
-void App::drawQuitDialog() {
-    if (!m_quitAsked) return;
-    if (!anyDirty()) {
-        m_quitConfirmed = true;
+void App::drawDeleteDialog() {
+    if (!m_deleteOpen) return;
+    const Doc* d = current();
+    if (!d) {
+        m_deleteOpen = false;
         return;
     }
-    ImGui::OpenPopup("###unsaved");
-    if (ImGui::BeginPopupModal((std::string(tr("Unsaved changes")) + "###unsaved").c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextUnformatted(tr("Save the changed effects?"));
-        for (const Doc& d : m_docs)
-            if (d.dirty()) ImGui::BulletText("%s", (d.name + kExtension).c_str());
-        if (mkkit::actionButton(kIconSave, tr("Save"), {.primary = true, .iconFont = iconFont})) {
-            if (saveAll()) m_quitConfirmed = true;
-        }
-        ImGui::SameLine();
-        if (mkkit::actionButton(kIconDiscard, tr("Don't save"), {.iconFont = iconFont})) m_quitConfirmed = true;
-        ImGui::SameLine();
-        if (mkkit::actionButton(kIconCancel, tr("Cancel"), {.iconFont = iconFont}) || mkkit::cancelPressed()) {
-            m_quitAsked = false;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
+    ImGui::OpenPopup("###delete");
+    if (!ImGui::BeginPopupModal((std::string(tr("Delete effect")) + "###delete").c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextUnformatted(trf("Delete %s?", (std::string("assets/effects/") + d->name + kExtension).c_str()).c_str());
+    if (m_uses > 0) {
+        ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
+        ImGui::TextUnformatted(trf("%d feedback line(s) use it and will show nothing.", m_uses).c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::TextDisabled("%s", tr("Undo brings it back until you close MkFx or open another project."));
+    ImGui::Spacing();
+    const bool yes = mkkit::actionButton(kIconDelete, tr("Delete"), {.primary = true, .iconFont = iconFont}) || mkkit::confirmPressed();
+    ImGui::SameLine();
+    const bool no = mkkit::actionButton(kIconCancel, tr("Cancel"), {.iconFont = iconFont}) || mkkit::cancelPressed();
+    if (yes || no) {
+        m_deleteOpen = false;
+        ImGui::CloseCurrentPopup();
+        if (yes && !no) deleteEffect();
+    }
+    ImGui::EndPopup();
+}
+
+// Before a quit or another project: nothing is saved or dropped without the answer
+void App::drawUnsavedDialog() {
+    if (!m_quitAsked && m_nextProject.empty()) return;
+    const auto proceed = [this] {
+        if (m_quitAsked) m_quitConfirmed = true;
+        else openProject(std::exchange(m_nextProject, std::string()));
+    };
+    if (!anyDirty()) {
+        proceed();
+        return;
+    }
+    std::vector<std::string> files;
+    for (const Doc& d : m_docs)
+        if (d.dirty()) files.push_back(d.name + kExtension);
+    switch (mkkit::unsavedDialog(files, iconFont)) {
+    case mkkit::UnsavedAnswer::Save:
+        if (saveAll()) proceed(); // else the notice says why, and the question stays
+        break;
+    case mkkit::UnsavedAnswer::Discard: proceed(); break;
+    case mkkit::UnsavedAnswer::Cancel:
+        m_quitAsked = false;
+        m_nextProject.clear();
+        break;
+    case mkkit::UnsavedAnswer::None: break;
     }
 }
 

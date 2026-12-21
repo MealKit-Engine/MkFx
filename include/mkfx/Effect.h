@@ -96,4 +96,7 @@ const Field* findField(std::string_view key);
 // "<name>.fx" names in <project>/assets/effects that a name may use (letters, digits, _ and -, like the engine's pick list)
 bool validName(std::string_view name);
 
+// How many `effect <name>` lines a .feedback file has for this effect (assets/*.feedback): what a rename or a delete leaves behind
+int countUses(std::string_view feedback, std::string_view name);
+
 } // namespace mkfx
