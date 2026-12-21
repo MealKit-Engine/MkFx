@@ -7,12 +7,13 @@ build reread it on their own, so a save shows in the game at once.
 
 - **Start screen** without a project: the suite's recent projects and [Open folder...]. The project menu at the right of the menu bar
   switches projects (unsaved effects are asked about first) and opens this one in the editor or another tool.
-- **Effects** list: every `.fx` of the project with its colors and size, search (Ctrl+F), new (Ctrl+N), duplicate (Ctrl+D), rename (F2),
-  delete (Delete); a dot marks unsaved edits. Rename and delete say how many `.feedback` lines use the effect; they don't change those lines.
+- **Effects** list: every `.fx` of the project with a small picture of its burst, search (Ctrl+F), new (Ctrl+N), duplicate (Ctrl+D), rename (F2),
+  delete (Delete); a new one starts from a preset (`src/Presets.cpp`: sparks, explosion, smoke, ...); a dot marks unsaved edits. Rename and delete say how many `.feedback` lines use the effect; they don't change those lines.
   Files changed on disk are reread (edits you haven't saved are kept, with a notice).
 - **Preview**: play a burst (F5 / Space), repeat (L), pause (P); how often, strength, speed and background are behind the `...` button,
   clear (Esc); drag to turn the camera, wheel to zoom, Home resets it. Guides show the start sphere and the main direction.
-- **Effect** inspector: every field in the engine's groups (Emission, Motion, Look), with the color ramp and size over life.
+- **Effect** inspector: every field in the engine's groups (Emission, Motion, Look). "Over its life" is a color ramp and a size curve: double-click adds a point, drag moves it,
+  right-click removes it (the engine's `colorKeys` and `sizeKeys`, module-feedback 0.6).
   Lines the engine would ignore are listed; saving drops them. Undo/redo (Ctrl+Z / Ctrl+Y), save (Ctrl+S), save all (Ctrl+Shift+S).
 
 ```sh
@@ -22,7 +23,7 @@ MkFx --check <file.fx>...      # read like the engine, print problems, exit 1 if
 
 `mkfx` (`include/mkfx/`) is the library under it: `Effect.h` reads and writes `.fx` exactly like the engine's
 `reflect::saveTextFile`/`loadTextFile` (field order, shortest floats, `#RRGGBB[AA]`), `Sim.h` is `feedback::Player`'s
-spawn/step/draw with the same PCG32 and seed. **When the engine's `Effect` gains a field or its update changes, change
+spawn/step/draw and look over life with the same PCG32 and seed. **When the engine's `Effect` gains a field or its update changes, change
 `src/Effect.cpp` (kFields) and `src/Sim.cpp` the same way**; `tests/EffectTests.cpp` reads files the engine wrote.
 
 Preview limits: blending is done in sRGB in the window (the game blends in linear HDR, then tone maps), and there is no

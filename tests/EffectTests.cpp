@@ -1,5 +1,6 @@
 // mkfx: .fx text read and written like the engine (tests/data holds files the engine wrote), and the particle update.
 #include "mkfx/Effect.h"
+#include "mkfx/Presets.h"
 #include "mkfx/Sim.h"
 
 #include <cmath>
@@ -111,6 +112,38 @@ void particles() {
     CHECK(mkfx::mixColor(fx.colorStart, fx.colorEnd, 1.0f) == fx.colorEnd.value);
 }
 
+// The same numbers as module-feedback FeedbackTests.cpp effect_keys
+void overLife() {
+    mkfx::Effect fx;
+    CHECK(mkfx::parse("sizeStart 0.2\nsizeEnd 0\ncolorStart #000000\ncolorEnd #C8640000\n", fx));
+    CHECK(std::fabs(mkfx::sizeOverLife(fx, 0.5f) - 0.1f) < 1e-6f);
+    CHECK(mkfx::colorOverLife(fx, 0.5f) == mkfx::Color::rgb(100, 50, 0, 128));
+    std::vector<mkfx::Problem> p;
+    CHECK(mkfx::parse("sizeKeys 0.25 1  0.5 0.6\ncolorKeys 0.5 #FFFFFF\n", fx, &p) && p.empty() && fx.sizeKeys.size() == 2 && fx.colorKeys.size() == 1);
+    CHECK(mkfx::sizeOverLife(fx, 0.0f) == 0.2f && mkfx::sizeOverLife(fx, 0.25f) == 1.0f && mkfx::sizeOverLife(fx, 1.0f) == 0.0f);
+    CHECK(std::fabs(mkfx::sizeOverLife(fx, 0.375f) - 0.8f) < 1e-6f && std::fabs(mkfx::sizeOverLife(fx, 0.75f) - 0.3f) < 1e-6f);
+    CHECK(mkfx::colorOverLife(fx, 0.5f) == mkfx::Color::rgb(255, 255, 255) && mkfx::colorOverLife(fx, 1.0f) == fx.colorEnd);
+    const std::string text = mkfx::write(fx);
+    CHECK(text.find("\nsizeKeys 0.25 1 0.5 0.6\n") != std::string::npos && text.find("\ncolorKeys 0.5 #FFFFFF\n") != std::string::npos);
+    mkfx::Effect back;
+    CHECK(mkfx::parse(text, back) && back == fx);
+    for (const char* bad : {"0.5", "0 1", "1 1", "0.5 1 0.4 1", "0.5 x", "0.5 1 0.5 2"}) {
+        p.clear();
+        CHECK(mkfx::parse(std::string("sizeKeys ") + bad + "\n", fx, &p) && p.size() == 1 && fx.sizeKeys.size() == 2);
+    }
+    CHECK(mkfx::parse("softDepth 0.4\nsizeKeys\n", fx) && fx.softDepth == 0.4f && fx.sizeKeys.empty()); // a key without a value: no keys
+    CHECK(mkfx::write(fx).find("\nsoftDepth 0.4\n") != std::string::npos);
+}
+
+void presets() {
+    CHECK(mkfx::presets().size() >= 2 && mkfx::presets()[0].fx == mkfx::Effect{});
+    for (const mkfx::Preset& preset : mkfx::presets()) {
+        mkfx::Effect back;
+        std::vector<mkfx::Problem> p;
+        CHECK(mkfx::validName(preset.id) && mkfx::parse(mkfx::write(preset.fx), back, &p) && p.empty() && back == preset.fx);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -119,6 +152,8 @@ int main() {
     uses();
     pcg();
     particles();
+    overLife();
+    presets();
     std::printf(g_failed ? "mkfx_tests: %d failed\n" : "mkfx_tests: ok\n", g_failed);
     return g_failed ? 1 : 0;
 }

@@ -1,10 +1,11 @@
 #include "App.h"
+#include "Curves.h"
+#include "mkfx/Presets.h"
 #include "Strings.h"
 
 #include <mkcontract/Files.h>
 #include <mkcontract/User.h>
 #include <mkkit/Style.h>
-#include <mkkit/ColorPicker.h>
 #include <mkkit/Controls.h>
 #include <mkkit/Dialogs.h>
 #include <mkkit/StatusBar.h>
@@ -71,18 +72,6 @@ struct View {
         return true;
     }
 };
-
-// The row's picture: the effect's colors from start to end as three dots that shrink or grow like the particles, on the preview's dark
-void effectPicture(ImDrawList& draw, ImVec2 min, float size, const Effect& fx) {
-    draw.AddRectFilled(min, ImVec2(min.x + size, min.y + size), IM_COL32(18, 20, 26, 255), size * 0.14f);
-    const float top = std::max({fx.sizeStart, fx.sizeEnd, 1e-3f});
-    constexpr float kLife[3] = {0.0f, 0.4f, 0.75f}; // the end itself is usually clear
-    constexpr float kAt[3][2] = {{0.34f, 0.66f}, {0.60f, 0.42f}, {0.78f, 0.22f}};
-    for (int i = 2; i >= 0; --i) {
-        const float life = kLife[i], scale = std::max((fx.sizeStart + (fx.sizeEnd - fx.sizeStart) * life) / top, 0.3f);
-        draw.AddCircleFilled(ImVec2(min.x + size * kAt[i][0], min.y + size * kAt[i][1]), size * 0.24f * scale, imColor(Color{mixColor(fx.colorStart, fx.colorEnd, life)}));
-    }
-}
 
 View makeView(float yaw, float pitch, float distance, ImVec2 a, ImVec2 b) {
     View v;
@@ -369,17 +358,23 @@ int App::uses(const std::string& name) const {
     return count;
 }
 
+// base, or base2, base3 ... when an effect has it
+std::string App::freeName(const std::string& base) const {
+    std::string name = base;
+    for (int i = 2; std::any_of(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name; }); ++i) name = base + std::to_string(i);
+    return name;
+}
+
 void App::askName(NameFor what) {
     if (what != NameFor::New && !current()) return;
     m_nameOpen = true;
     m_nameFocus = true;
     m_nameFor = what;
     m_uses = what == NameFor::Rename ? uses(current()->name) : 0;
-    std::string name = what == NameFor::New ? std::string("effect") : current()->name;
-    if (what != NameFor::Rename) {
-        const std::string base = name;
-        for (int i = 2; std::any_of(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name; }); ++i) name = base + std::to_string(i);
-    }
+    m_preset = 0;
+    std::string name = what == NameFor::New ? presets()[0].id : current()->name;
+    if (what != NameFor::Rename) name = freeName(name);
+    m_offered = name;
     std::snprintf(m_name, sizeof(m_name), "%s", name.c_str());
 }
 
@@ -415,6 +410,7 @@ void App::applyName(const std::string& name) {
     Doc doc;
     doc.name = name;
     if (m_nameFor == NameFor::Duplicate && current()) doc.fx = current()->fx;
+    if (m_nameFor == NameFor::New) doc.fx = presets()[static_cast<size_t>(m_preset)].fx;
     m_docs.push_back(doc);
     sortDocs();
     selectName(name);
@@ -653,7 +649,7 @@ void App::drawList() {
             if (mkkit::listRow({.id = "effect", .name = d.name,
                                 .detail = trf("%d particles, %.2g s", static_cast<int>(d.fx.count), d.fx.lifetime),
                                 .state = ignored ? trf("%d ignored", ignored) : std::string(), .stateColor = mkkit::warning(),
-                                .picture = [&d](ImDrawList& draw, ImVec2 min, float size) { effectPicture(draw, min, size, d.fx); },
+                                .picture = [&](ImDrawList& draw, ImVec2 min, float size) { effectPicture(draw, min, size, d.name, d.fx); },
                                 .selected = i == m_selected, .unsaved = d.dirty(), .tooltip = tooltip.c_str()})) {
                 m_selected = i;
                 play();
@@ -677,6 +673,55 @@ void App::drawList() {
         }
     }
     ImGui::End();
+}
+
+// A small picture of the effect: a burst seen from the front, a third into its life, on the preview's dark
+void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx) {
+    Thumb& t = m_thumbs[key];
+    if (t.drawn.empty() || !(t.fx == fx)) {
+        t.fx = fx;
+        t.drawn.clear();
+        Effect few = fx;
+        few.count = std::clamp(few.count, 1u, 64u);
+        Emitter emitter;
+        emitter.spawn(few, Vec3{});
+        const float life = burstLength(few) * 0.35f;
+        const int steps = std::clamp(static_cast<int>(life * 60.0f), 1, 120);
+        for (int i = 0; i < steps; ++i) emitter.step(few, life / static_cast<float>(steps));
+        emitter.draw(few, t.drawn);
+        float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+        for (const Drawn& p : t.drawn) {
+            const float at[2] = {p.position.x, p.position.y}, half = p.size * 0.35f; // the soft edge may be cut
+            for (int k = 0; k < 2; ++k) lo[k] = std::min(lo[k], at[k] - half), hi[k] = std::max(hi[k], at[k] + half);
+        }
+        t.center[0] = (lo[0] + hi[0]) * 0.5f, t.center[1] = (lo[1] + hi[1]) * 0.5f;
+        t.extent = std::max({hi[0] - lo[0], hi[1] - lo[1], 0.05f});
+    }
+    const ImVec2 max(min.x + size, min.y + size);
+    draw.AddRectFilled(min, max, IM_COL32(18, 20, 26, 255), size * 0.14f);
+    draw.PushClipRect(min, max, true);
+    const float scale = size * 0.94f / t.extent;
+    for (const Drawn& p : t.drawn) {
+        const ImVec2 c(min.x + size * 0.5f + (p.position.x - t.center[0]) * scale, min.y + size * 0.5f - (p.position.y - t.center[1]) * scale);
+        drawParticle(draw, p, c, std::max(p.size * 0.5f * scale, 0.6f));
+    }
+    draw.PopClipRect();
+}
+
+void App::drawParticle(ImDrawList& draw, const Drawn& p, ImVec2 c, float half) {
+    SDL_Texture* tex = discTexture(p.softness, p.additive);
+    if (!tex) return;
+    const float s = std::sin(p.rotation), co = std::cos(p.rotation);
+    ImVec2 q[4];
+    const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (int i = 0; i < 4; ++i) {
+        const float x = corners[i][0] * co - corners[i][1] * s, y = corners[i][0] * s + corners[i][1] * co;
+        q[i] = ImVec2(c.x + x * half, c.y - y * half);
+    }
+    const float alpha = p.color.a() / 255.0f;
+    const ImU32 col = IM_COL32(static_cast<int>(p.color.r() * alpha + 0.5f), static_cast<int>(p.color.g() * alpha + 0.5f),
+                               static_cast<int>(p.color.b() * alpha + 0.5f), p.color.a());
+    draw.AddImageQuad(ImTextureRef(static_cast<void*>(tex)), q[0], q[1], q[2], q[3], ImVec2(0, 1), ImVec2(1, 1), ImVec2(1, 0), ImVec2(0, 0), col);
 }
 
 SDL_Texture* App::discTexture(float softness, bool additive) {
@@ -855,19 +900,7 @@ void App::drawPreview(double dt) {
         if (!view.project(p.position, c, depth)) continue;
         const float half = p.size * 0.5f * view.focal / depth;
         if (half < 0.25f) continue;
-        SDL_Texture* tex = discTexture(p.softness, p.additive);
-        if (!tex) continue;
-        const float s = std::sin(p.rotation), co = std::cos(p.rotation);
-        ImVec2 q[4];
-        const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
-        for (int i = 0; i < 4; ++i) {
-            const float x = corners[i][0] * co - corners[i][1] * s, y = corners[i][0] * s + corners[i][1] * co;
-            q[i] = ImVec2(c.x + x * half, c.y - y * half);
-        }
-        const float alpha = p.color.a() / 255.0f;
-        const ImU32 col = IM_COL32(static_cast<int>(p.color.r() * alpha + 0.5f), static_cast<int>(p.color.g() * alpha + 0.5f),
-                                   static_cast<int>(p.color.b() * alpha + 0.5f), p.color.a());
-        draw->AddImageQuad(ImTextureRef(static_cast<void*>(tex)), q[0], q[1], q[2], q[3], ImVec2(0, 1), ImVec2(1, 1), ImVec2(1, 0), ImVec2(0, 0), col);
+        drawParticle(*draw, p, c, half);
     }
     const ImU32 textColor = m_background == 2 ? IM_COL32(0, 0, 0, 160) : IM_COL32(255, 255, 255, 150);
     if (!d) {
@@ -877,6 +910,17 @@ void App::drawPreview(double dt) {
     }
     draw->PopClipRect();
     ImGui::End();
+}
+
+bool App::drawOverLife(Effect& fx, const std::string& name) {
+    form::section(tr("Over its life"));
+    if (m_curvesOf != name) m_curvesOf = name, m_sizePoint = m_colorPoint = -1;
+    bool changed = colorRamp(fx, m_colorPoint);
+    changed |= sizeCurve(fx, m_sizePoint);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("%s", tr("Color above, size below. Double-click to add a point, drag to move it, right-click to remove it."));
+    ImGui::PopTextWrapPos();
+    return changed;
 }
 
 void App::drawInspector() {
@@ -902,8 +946,10 @@ void App::drawInspector() {
         bool changedAny = false;
         const char* group = nullptr;
         for (const Field& f : fields()) {
+            if (f.kind == Kind::SizeKeys || f.kind == Kind::ColorKeys) continue; // edited on the curves (drawOverLife)
             if (!group || std::string_view(group) != f.group) {
                 group = f.group;
+                if (std::string_view(group) == "Look") changedAny |= drawOverLife(d->fx, d->name);
                 form::section(tr(group));
             }
             ImGui::PushID(f.key);
@@ -933,17 +979,13 @@ void App::drawInspector() {
                 break;
             }
             case Kind::Color: {
-                Color& c = *static_cast<Color*>(p);
-                float v[4] = {c.r() / 255.0f, c.g() / 255.0f, c.b() / 255.0f, c.a() / 255.0f};
                 const ImGuiID before = ImGui::GetActiveID();
-                changed = mktool::color::edit("##v", v, ImGuiColorEditFlags_AlphaBar, false, tr("Outside sRGB: chroma lowered to fit"));
+                changed = colorField("##v", *static_cast<Color*>(p));
                 activated = changed && before == 0;
-                if (changed) {
-                    const auto byte = [](float x) { return static_cast<uint8_t>(std::clamp(x, 0.0f, 1.0f) * 255.0f + 0.5f); };
-                    c = Color::rgb(byte(v[0]), byte(v[1]), byte(v[2]), byte(v[3]));
-                }
                 break;
             }
+            case Kind::SizeKeys:
+            case Kind::ColorKeys: break;
             case Kind::Bool: {
                 bool v = *static_cast<bool*>(p);
                 changed = mkkit::checkbox("##v", &v);
@@ -964,34 +1006,35 @@ void App::drawInspector() {
             m_editOpen = true;
         }
         if (!changedAny && !ImGui::IsAnyItemActive()) m_editOpen = false;
-        // Look over life: the color ramp on a checkerboard, and the size line
-        form::section(tr("Over its life"));
-        const float w = ImGui::GetContentRegionAvail().x, h = 22.0f * form::dpi();
-        const ImVec2 a = ImGui::GetCursorScreenPos();
-        ImDrawList* draw = ImGui::GetWindowDrawList();
-        const float cell = h * 0.5f;
-        for (int i = 0; i * cell < w; ++i)
-            for (int j = 0; j < 2; ++j)
-                draw->AddRectFilled(ImVec2(a.x + i * cell, a.y + j * cell), ImVec2(std::min(a.x + (i + 1) * cell, a.x + w), a.y + (j + 1) * cell),
-                                    ((i + j) & 1) ? IM_COL32(110, 110, 110, 255) : IM_COL32(70, 70, 70, 255));
-        constexpr int kSteps = 24;
-        for (int i = 0; i < kSteps; ++i) {
-            const Color c0{mixColor(d->fx.colorStart, d->fx.colorEnd, static_cast<float>(i) / kSteps)};
-            const Color c1{mixColor(d->fx.colorStart, d->fx.colorEnd, static_cast<float>(i + 1) / kSteps)};
-            draw->AddRectFilledMultiColor(ImVec2(a.x + w * i / kSteps, a.y), ImVec2(a.x + w * (i + 1) / kSteps, a.y + h), imColor(c0), imColor(c1), imColor(c1),
-                                          imColor(c0));
-        }
-        ImGui::Dummy(ImVec2(w, h));
-        const ImVec2 g = ImGui::GetCursorScreenPos();
-        const float gh = 40.0f * form::dpi();
-        const float top = std::max({d->fx.sizeStart, d->fx.sizeEnd, 1e-3f});
-        draw->AddRectFilled(g, ImVec2(g.x + w, g.y + gh), ImGui::GetColorU32(ImGuiCol_FrameBg), 3.0f);
-        draw->AddLine(ImVec2(g.x, g.y + gh - gh * d->fx.sizeStart / top), ImVec2(g.x + w, g.y + gh - gh * d->fx.sizeEnd / top),
-                      ImGui::GetColorU32(form::accent()), 2.0f);
-        ImGui::Dummy(ImVec2(w, gh));
-        ImGui::TextDisabled("%s", trf("Size %.2f m to %.2f m over %.2f s", d->fx.sizeStart, d->fx.sizeEnd, d->fx.lifetime).c_str());
     }
     ImGui::End();
+}
+
+// Starting points, four in a row. Picking one offers its name too, unless a name was typed
+void App::drawPresets() {
+    ImGui::TextUnformatted(tr("Start from:"));
+    const float dpi = form::dpi(), tile = 84.0f * dpi, picture = 60.0f * dpi;
+    ImDrawList& draw = *ImGui::GetWindowDrawList();
+    for (int i = 0; i < static_cast<int>(presets().size()); ++i) {
+        const Preset& preset = presets()[static_cast<size_t>(i)];
+        if (i % 4) ImGui::SameLine();
+        ImGui::PushID(i);
+        const char* name = tr(preset.name);
+        const ImVec2 min = ImGui::GetCursorScreenPos(), size(tile, picture + ImGui::GetTextLineHeight() + 20.0f * dpi), max(min.x + size.x, min.y + size.y);
+        if (ImGui::Selectable("##preset", i == m_preset, ImGuiSelectableFlags_NoAutoClosePopups, size)) {
+            m_preset = i;
+            if (m_offered == m_name) {
+                m_offered = freeName(preset.id);
+                std::snprintf(m_name, sizeof(m_name), "%s", m_offered.c_str());
+            }
+        }
+        effectPicture(draw, ImVec2(min.x + (tile - picture) * 0.5f, min.y + 8.0f * dpi), picture, std::string("?") + preset.id, preset.fx); // "?": no effect has it
+        const float text = ImGui::CalcTextSize(name).x;
+        draw.AddText(ImVec2(min.x + (tile - text) * 0.5f, min.y + picture + 12.0f * dpi), ImGui::GetColorU32(i == m_preset ? ImGuiCol_Text : ImGuiCol_TextDisabled), name);
+        if (i == m_preset) draw.AddRect(min, max, ImGui::GetColorU32(form::accent()), ImGui::GetStyle().FrameRounding, 0, 2.0f * dpi);
+        ImGui::PopID();
+    }
+    ImGui::Spacing();
 }
 
 void App::drawNameDialog() {
@@ -999,6 +1042,7 @@ void App::drawNameDialog() {
     const bool renaming = m_nameFor == NameFor::Rename;
     const char* heading = renaming ? tr("Rename effect") : m_nameFor == NameFor::Duplicate ? tr("Duplicate effect") : tr("New effect");
     if (ImGui::BeginPopupModal((std::string(heading) + "###name").c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (m_nameFor == NameFor::New) drawPresets();
         ImGui::TextUnformatted(tr("Name (letters, digits, _ and -):"));
         if (std::exchange(m_nameFocus, false)) ImGui::SetKeyboardFocusHere();
         ImGui::SetNextItemWidth(260.0f * form::dpi());

@@ -44,6 +44,33 @@ void writeFloats(std::string& out, const float* values, int count) {
     }
 }
 
+std::string colorText(Color c) {
+    char text[16];
+    if (c.a() == 0xFF) std::snprintf(text, sizeof(text), "#%02X%02X%02X", c.r(), c.g(), c.b());
+    else std::snprintf(text, sizeof(text), "#%02X%02X%02X%02X", c.r(), c.g(), c.b(), c.a());
+    return text;
+}
+
+bool parseColor(std::string_view text, Color& out) {
+    if ((text.size() != 7 && text.size() != 9) || text[0] != '#') return false;
+    uint32_t h = 0;
+    const std::from_chars_result r = std::from_chars(text.data() + 1, text.data() + text.size(), h, 16);
+    if (r.ec != std::errc{} || r.ptr != text.data() + text.size()) return false;
+    const bool alpha = text.size() == 9;
+    const uint32_t cr = alpha ? h >> 24 : h >> 16, cg = (alpha ? h >> 16 : h >> 8) & 0xFF, cb = (alpha ? h >> 8 : h) & 0xFF;
+    const uint32_t ca = alpha ? h & 0xFF : 0xFF;
+    out = Color::rgb(static_cast<uint8_t>(cr & 0xFF), static_cast<uint8_t>(cg), static_cast<uint8_t>(cb), static_cast<uint8_t>(ca));
+    return true;
+}
+
+// The first word of rest, which moves on to the one after it
+std::string_view nextWord(std::string_view& rest) {
+    const size_t end = std::min(rest.find_first_of(" \t"), rest.size());
+    const std::string_view word = rest.substr(0, end);
+    rest = trim(rest.substr(end));
+    return word;
+}
+
 } // namespace
 
 const std::vector<Field>& fields() {
@@ -61,9 +88,12 @@ const std::vector<Field>& fields() {
         MKFX_FIELD(drag, Float, "Drag", "Drag (1/s)", "Motion", 0, 10, false),
         MKFX_FIELD(sizeStart, Float, "Size at start", "Size at start (m)", "Look", 0, 3, false),
         MKFX_FIELD(sizeEnd, Float, "Size at end", "Size at end (m)", "Look", 0, 3, false),
+        MKFX_FIELD(sizeKeys, SizeKeys, "Size keys", "Sizes in between: share of life and size (m), like 0.2 0.6 0.5 0.3 (empty is straight)", "Look", 0, 3, false),
         MKFX_FIELD(colorStart, Color, "Color at start", "Color at start", "Look", 0, 1, false),
         MKFX_FIELD(colorEnd, Color, "Color at end", "Color at end", "Look", 0, 1, false),
+        MKFX_FIELD(colorKeys, ColorKeys, "Color keys", "Colors in between: share of life and color, like 0.2 #FFFFFF 0.6 #FF8800 (empty is straight)", "Look", 0, 1, false),
         MKFX_FIELD(softness, Float, "Softness", "Edge softness (0 to 1)", "Look", 0, 1, false),
+        MKFX_FIELD(softDepth, Float, "Soft depth", "Soft depth fade (m, 0: hard where it meets a surface)", "Look", 0, 2, false),
         MKFX_FIELD(spin, Float, "Spin", "Spin (turns per second, random sign)", "Look", 0, 5, false),
         MKFX_FIELD(additive, Bool, "Additive", "Additive (glow)", "Look", 0, 1, false),
     };
@@ -85,13 +115,23 @@ std::string formatValue(const Effect& effect, const Field& field) {
     case Kind::Vec3: writeFloats(out, &static_cast<const Vec3*>(p)->x, 3); break;
     case Kind::Bool: out = *static_cast<const bool*>(p) ? "true" : "false"; break;
     case Kind::Color: {
-        const Color c = *static_cast<const Color*>(p);
-        char text[16];
-        if (c.a() == 0xFF) std::snprintf(text, sizeof(text), "#%02X%02X%02X", c.r(), c.g(), c.b());
-        else std::snprintf(text, sizeof(text), "#%02X%02X%02X%02X", c.r(), c.g(), c.b(), c.a());
-        out = text;
+        out = colorText(*static_cast<const Color*>(p));
         break;
     }
+    case Kind::SizeKeys:
+        for (const SizeKey& key : *static_cast<const std::vector<SizeKey>*>(p)) {
+            if (!out.empty()) out += ' ';
+            const float v[2] = {key.at, key.size};
+            writeFloats(out, v, 2);
+        }
+        break;
+    case Kind::ColorKeys:
+        for (const ColorKey& key : *static_cast<const std::vector<ColorKey>*>(p)) {
+            if (!out.empty()) out += ' ';
+            writeFloats(out, &key.at, 1);
+            out += " " + colorText(key.color);
+        }
+        break;
     }
     return out;
 }
@@ -119,14 +159,30 @@ bool parseValue(Effect& effect, const Field& field, std::string_view text) {
         else return false;
         return true;
     case Kind::Color: {
-        if ((text.size() != 7 && text.size() != 9) || text[0] != '#') return false;
-        uint32_t h = 0;
-        const std::from_chars_result r = std::from_chars(text.data() + 1, text.data() + text.size(), h, 16);
-        if (r.ec != std::errc{} || r.ptr != text.data() + text.size()) return false;
-        const bool alpha = text.size() == 9;
-        const uint32_t cr = alpha ? h >> 24 : h >> 16, cg = (alpha ? h >> 16 : h >> 8) & 0xFF, cb = (alpha ? h >> 8 : h) & 0xFF;
-        const uint32_t ca = alpha ? h & 0xFF : 0xFF;
-        *static_cast<Color*>(p) = Color::rgb(static_cast<uint8_t>(cr & 0xFF), static_cast<uint8_t>(cg), static_cast<uint8_t>(cb), static_cast<uint8_t>(ca));
+        return parseColor(text, *static_cast<Color*>(p));
+    }
+    case Kind::SizeKeys: {
+        std::vector<SizeKey> keys;
+        for (std::string_view rest = trim(text); !rest.empty();) {
+            SizeKey key;
+            if (!parseFloats(nextWord(rest), &key.at, 1) || !(key.at > (keys.empty() ? 0.0f : keys.back().at) && key.at < 1.0f) ||
+                !parseFloats(nextWord(rest), &key.size, 1))
+                return false;
+            keys.push_back(key);
+        }
+        *static_cast<std::vector<SizeKey>*>(p) = std::move(keys);
+        return true;
+    }
+    case Kind::ColorKeys: {
+        std::vector<ColorKey> keys;
+        for (std::string_view rest = trim(text); !rest.empty();) {
+            ColorKey key;
+            if (!parseFloats(nextWord(rest), &key.at, 1) || !(key.at > (keys.empty() ? 0.0f : keys.back().at) && key.at < 1.0f) ||
+                !parseColor(nextWord(rest), key.color))
+                return false;
+            keys.push_back(key);
+        }
+        *static_cast<std::vector<ColorKey>*>(p) = std::move(keys);
         return true;
     }
     }

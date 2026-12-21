@@ -39,6 +39,30 @@ uint32_t mixColor(Color a, Color b, float t) {
     return ch(0) | ch(8) | ch(16) | ch(24);
 }
 
+float sizeOverLife(const Effect& fx, float life) {
+    SizeKey from{0.0f, fx.sizeStart}, to{1.0f, fx.sizeEnd};
+    for (const SizeKey& key : fx.sizeKeys) {
+        if (life < key.at) {
+            to = key;
+            break;
+        }
+        from = key;
+    }
+    return from.size + (to.size - from.size) * ((life - from.at) / (to.at - from.at));
+}
+
+Color colorOverLife(const Effect& fx, float life) {
+    ColorKey from{0.0f, fx.colorStart}, to{1.0f, fx.colorEnd};
+    for (const ColorKey& key : fx.colorKeys) {
+        if (life < key.at) {
+            to = key;
+            break;
+        }
+        from = key;
+    }
+    return Color{mixColor(from.color, to.color, (life - from.at) / (to.at - from.at))};
+}
+
 void Emitter::spawn(const Effect& fx, Vec3 position, float strength) {
     const uint32_t count = static_cast<uint32_t>(static_cast<float>(fx.count) * std::clamp(strength, 0.0f, 1.0f) + 0.5f);
     const float len = length(fx.direction);
@@ -79,8 +103,8 @@ void Emitter::draw(const Effect& fx, std::vector<Drawn>& out) const {
         const float t = std::clamp(s.age / s.lifetime, 0.0f, 1.0f);
         Drawn d;
         d.position = s.position;
-        d.size = fx.sizeStart + (fx.sizeEnd - fx.sizeStart) * t;
-        d.color = Color{mixColor(fx.colorStart, fx.colorEnd, t)};
+        d.size = sizeOverLife(fx, t);
+        d.color = colorOverLife(fx, t);
         d.rotation = s.rotation;
         d.softness = fx.softness;
         d.additive = fx.additive;

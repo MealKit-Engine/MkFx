@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.2.0 LANGUAGES C CXX)
+project(mkfx VERSION 0.3.0 LANGUAGES C CXX)
 
 # Tool contract (MealKit-Contract, copied into third_party/mkcontract with that repo's tools/vendor.ps1)
 set(MKCONTRACT_BUILD_TESTS OFF)
@@ -34,11 +34,11 @@ set(MKKIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mkkit" CACHE PATH "MkKit 
 add_subdirectory(${MKKIT_DIR} ${CMAKE_CURRENT_BINARY_DIR}/mkkit)
 
 # Effect files and the engine's particle update, without the engine (also for other hosts: add_subdirectory + mkfx)
-add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Sim.h src/Effect.cpp src/Sim.cpp)
+add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Presets.h include/mkfx/Sim.h src/Effect.cpp src/Presets.cpp src/Sim.cpp)
 target_include_directories(mkfx PUBLIC include)
 target_compile_features(mkfx PUBLIC cxx_std_20)
 
-add_executable(MkFx WIN32 tool/main.cpp tool/App.h tool/App.cpp tool/Strings.h tool/Strings.cpp)
+add_executable(MkFx WIN32 tool/main.cpp tool/App.h tool/App.cpp tool/Curves.h tool/Curves.cpp tool/Strings.h tool/Strings.cpp)
 target_link_libraries(MkFx PRIVATE mkfx mkfx_imgui mkkit_sdl_app mkcontract SDL3::SDL3-static)
 target_compile_definitions(MkFx PRIVATE MKFX_VERSION="${PROJECT_VERSION}")
 # App icon on the window outside Windows, and beside the exe for the Linux .desktop entry (engine docs/TOOL_DESIGN.md section 5)

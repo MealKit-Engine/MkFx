@@ -13,6 +13,7 @@
 #include <mkkit/UndoStack.h>
 
 #include <SDL3/SDL.h>
+#include <imgui.h>
 
 #include <atomic>
 #include <map>
@@ -89,6 +90,11 @@ private:
     bool anyDirty() const;
     void beforeEdit() { m_history.push(m_docs); }
     SDL_Texture* discTexture(float softness, bool additive);
+    void drawParticle(ImDrawList& draw, const Drawn& p, ImVec2 center, float half);
+    void effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx);
+    void drawPresets();
+    bool drawOverLife(Effect& fx, const std::string& name);
+    std::string freeName(const std::string& base) const;
 
     mkkit::Shell m_shell;
     mkkit::Notices m_notices;
@@ -114,6 +120,8 @@ private:
     int m_uses = 0; // of the effect the name or delete dialog is about
     bool m_deleteOpen = false;
     char m_name[65] = {};
+    int m_preset = 0;      // new effect: index in presets()
+    std::string m_offered; // the name the dialog filled in; a preset changes it only while it is untouched
 
     // Open project folder dialog (SDL calls back on any thread)
     std::mutex m_dialogMutex;
@@ -129,6 +137,15 @@ private:
     float m_sinceBurst = 0.0f;
     int m_background = 0; // 0 dark, 1 gray, 2 light
     float m_yaw = 0.6f, m_pitch = 0.35f, m_distance = 6.0f;
+    // Pictures of the effects by name, simulated again when the effect changes
+    struct Thumb {
+        Effect fx;
+        std::vector<Drawn> drawn;
+        float center[2] = {}, extent = 1.0f;
+    };
+    std::map<std::string, Thumb> m_thumbs;
+    std::string m_curvesOf; // the effect the picked curve points belong to
+    int m_sizePoint = -1, m_colorPoint = -1;
     std::map<int, SDL_Texture*> m_discs; // by softness step * 2 + additive
 };
 

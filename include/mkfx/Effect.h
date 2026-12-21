@@ -29,6 +29,17 @@ struct Color {
     bool operator==(const Color&) const = default;
 };
 
+// A point the size or color goes through between start and end: its place is a share of the life, above 0 and below 1, in order
+struct SizeKey {
+    float at = 0.0f, size = 0.0f;
+    bool operator==(const SizeKey&) const = default;
+};
+struct ColorKey {
+    float at = 0.0f;
+    Color color;
+    bool operator==(const ColorKey&) const = default;
+};
+
 struct Effect {
     uint32_t count = 24;
     float lifetime = 0.6f;
@@ -42,16 +53,19 @@ struct Effect {
     float drag = 2.0f;
     float sizeStart = 0.25f;
     float sizeEnd = 0.05f;
+    std::vector<SizeKey> sizeKeys; // the engine keeps the text and reads it at load; the file is the same
     Color colorStart = Color::rgb(255, 220, 140);
     Color colorEnd = Color::rgb(255, 80, 20, 0);
+    std::vector<ColorKey> colorKeys;
     float softness = 0.6f;
+    float softDepth = 0.0f; // not in the preview: it has no surfaces
     float spin = 0.0f;
     bool additive = true;
 
     bool operator==(const Effect&) const = default;
 };
 
-enum class Kind { UInt, Float, Vec3, Color, Bool };
+enum class Kind { UInt, Float, Vec3, Color, Bool, SizeKeys, ColorKeys };
 
 // One field: the key in the file, the engine's description (English, the inspector's tooltip goes through tr()), the
 // inspector group, and the slider range (values outside it are still kept: the file is the truth)

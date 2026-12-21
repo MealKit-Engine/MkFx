@@ -53,6 +53,9 @@ private:
 };
 
 uint32_t mixColor(Color a, Color b, float t); // Feedback.cpp mixColor (per channel in sRGB bytes)
+// Feedback.cpp sizeOverLife, colorOverLife: from start through the keys to end, straight between them. life: 0..1
+float sizeOverLife(const Effect& fx, float life);
+Color colorOverLife(const Effect& fx, float life);
 
 // How long a burst lasts: the longest lifetime (lifetimeRandom only shortens)
 inline float burstLength(const Effect& fx) { return fx.lifetime > 0.01f ? fx.lifetime : 0.01f; }
