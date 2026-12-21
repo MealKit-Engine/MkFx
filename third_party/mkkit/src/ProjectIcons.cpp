@@ -1,6 +1,6 @@
 #include "mkkit/ProjectIcons.h"
 
-#include "MealKitLogo.h"
+#include "mkkit/Projects.h"
 
 namespace mkkit {
 
@@ -22,7 +22,8 @@ ImTextureID ProjectIcons::get(const mkcontract::ProjectInfo& project) {
     if (found->second) return reinterpret_cast<ImTextureID>(found->second);
     if (!m_logoTried) {
         m_logoTried = true;
-        m_logo = load(SDL_LoadPNG_IO(SDL_IOFromConstMem(kMealKitLogoPng, sizeof(kMealKitLogoPng)), true));
+        const PngBytes logo = projectLogoPng();
+        m_logo = load(SDL_LoadPNG_IO(SDL_IOFromConstMem(logo.data, logo.size), true));
     }
     return reinterpret_cast<ImTextureID>(m_logo);
 }
@@ -41,19 +42,6 @@ void ProjectIcons::clear() {
     if (m_logo) SDL_DestroyTexture(m_logo);
     m_logo = nullptr;
     m_logoTried = false;
-}
-
-bool launch(const std::vector<std::string>& args, std::string& error) {
-    std::vector<const char*> argv;
-    for (const std::string& a : args) argv.push_back(a.c_str());
-    argv.push_back(nullptr);
-    SDL_Process* process = SDL_CreateProcess(argv.data(), false);
-    if (!process) {
-        error = SDL_GetError();
-        return false;
-    }
-    SDL_DestroyProcess(process); // it keeps running
-    return true;
 }
 
 } // namespace mkkit

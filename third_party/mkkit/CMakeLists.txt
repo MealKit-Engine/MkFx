@@ -10,7 +10,7 @@
 # Functions: mkkit_embed_file(<target> <file> <symbol>) (cmake/EmbedFile.cmake), for the app icon PNG
 # Standalone (the kit's own tests): cmake -S . -B build/linux -G Ninja && cmake --build build/linux && ctest --test-dir build/linux
 cmake_minimum_required(VERSION 3.25)
-project(mkkit VERSION 0.10.0 LANGUAGES CXX)
+project(mkkit VERSION 0.10.1 LANGUAGES CXX)
 
 option(MKKIT_BUILD_TESTS "Build MkKit tests" ${PROJECT_IS_TOP_LEVEL})
 set(MKKIT_IMGUI_VERSION "1.92.9b")
@@ -75,6 +75,7 @@ if(MKKIT_IMGUI_TARGET)
         include/mkkit/Projects.h
         include/mkkit/StatusBar.h
         include/mkkit/Dialogs.h
+        src/MealKitLogo.h
         src/Style.cpp
         src/Controls.cpp
         src/Fonts.cpp
@@ -89,13 +90,13 @@ if(MKKIT_IMGUI_TARGET)
     target_link_libraries(mkkit_core PUBLIC mkkit_strings ${MKKIT_IMGUI_TARGET})
 
     # Built only where linked: they need SDL (a host with its own window code links mkkit_core)
-    add_library(mkkit STATIC EXCLUDE_FROM_ALL include/mkkit/AppFrame.h include/mkkit/Caption.h src/AppFrame.cpp src/Caption.cpp)
+    add_library(mkkit STATIC EXCLUDE_FROM_ALL include/mkkit/AppFrame.h include/mkkit/Caption.h include/mkkit/Launch.h src/AppFrame.cpp src/Caption.cpp src/Launch.cpp)
     target_link_libraries(mkkit PUBLIC mkkit_core)
     if(WIN32)
         target_link_libraries(mkkit PRIVATE dwmapi)
     endif()
     # A host with another renderer has no SDL_Renderer backend
-    add_library(mkkit_sdl_app STATIC EXCLUDE_FROM_ALL include/mkkit/SdlApp.h include/mkkit/ProjectIcons.h src/MealKitLogo.h src/SdlApp.cpp src/ProjectIcons.cpp)
+    add_library(mkkit_sdl_app STATIC EXCLUDE_FROM_ALL include/mkkit/SdlApp.h include/mkkit/ProjectIcons.h src/SdlApp.cpp src/ProjectIcons.cpp)
     target_link_libraries(mkkit_sdl_app PUBLIC mkkit)
     list(APPEND mkkit_targets mkkit_core mkkit mkkit_sdl_app)
 endif()

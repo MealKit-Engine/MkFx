@@ -51,7 +51,8 @@ ListRowResult listRow(const ListRow& row) {
     const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
     if (!ImGui::IsItemVisible()) return result;
     ImDrawList& draw = *ImGui::GetWindowDrawList();
-    if (row.selected) selectionBar(min, max);
+    // A child window without padding clips the part of the row left of it: keep the bar inside
+    if (row.selected) selectionBar(ImVec2(std::max(min.x, draw.GetClipRectMin().x), min.y), max);
     const float middle = std::floor((min.y + max.y) * 0.5f);
     float left = min.x + pad, right = max.x - pad;
     if (row.picture) {

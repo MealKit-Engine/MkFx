@@ -8,6 +8,7 @@
 #include <mkcontract/Project.h>
 #include <mkcontract/Tool.h>
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <vector>
@@ -26,11 +27,18 @@ enum class ProjectPick {
     Browse, // "Open folder...": the app shows its folder dialog
 };
 
+// The PNG of the MealKit logo, the icon of a project without its own (mkcontract::projectIconFile is empty)
+struct PngBytes {
+    const unsigned char* data;
+    std::size_t size;
+};
+PngBytes projectLogoPng();
+
 class ProjectPicker {
 public:
     ProjectIcon icon;
     bool iconFont = true;
-    // Starts a program and says when it can't (mkkit::launch in SdlApp.h for tools). args[0] is the exe. Empty: no "Open in"
+    // Starts a program and says when it can't (mkkit::launch in Launch.h for tools). args[0] is the exe. Empty: no "Open in"
     std::function<void(const std::string& name, const std::vector<std::string>& args)> launch;
     std::string self; // this app's name in its manifest, left out of "Open in"
 

@@ -1,6 +1,8 @@
 #pragma once
 
-// Project icons as SDL_Renderer textures, and starting another program: the SDL half of Projects.h (mkkit_sdl_app).
+// Project icons as SDL_Renderer textures (mkkit_sdl_app), for ProjectPicker::icon.
+#include "Launch.h"
+
 #include <mkcontract/Project.h>
 
 #include <SDL3/SDL.h>
@@ -31,8 +33,5 @@ private:
     SDL_Texture* m_logo = nullptr;
     bool m_logoTried = false;
 };
-
-// Starts a program that keeps running after this one. False with the reason in error
-bool launch(const std::vector<std::string>& args, std::string& error);
 
 } // namespace mkkit

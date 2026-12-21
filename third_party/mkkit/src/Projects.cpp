@@ -1,5 +1,7 @@
 #include "mkkit/Projects.h"
 
+#include "MealKitLogo.h"
+
 #include "mkkit/Controls.h"
 #include "mkkit/Fonts.h"
 #include "mkkit/KitText.h"
@@ -18,6 +20,8 @@ constexpr const char* kIconFolder = "\xEF\x90\x98"; // folder
 constexpr std::size_t kMostProjects = 12;
 
 } // namespace
+
+PngBytes projectLogoPng() { return {kMealKitLogoPng, sizeof(kMealKitLogoPng)}; }
 
 void projectPicture(ImDrawList& draw, ImVec2 min, float size, ImTextureID icon, const std::string& name) {
     const float rounding = size * 0.22f; // the same curve at any size
