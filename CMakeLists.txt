@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.4.1 LANGUAGES C CXX)
+project(mkfx VERSION 0.4.2 LANGUAGES C CXX)
 
 # Tool contract (MealKit-Contract, copied into third_party/mkcontract with that repo's tools/vendor.ps1)
 set(MKCONTRACT_BUILD_TESTS OFF)
