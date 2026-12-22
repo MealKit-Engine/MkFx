@@ -645,14 +645,14 @@ void App::drawList() {
             c.menuItem(command, false, glyph);
             ImGui::EndPopup();
         };
-        if (mkkit::iconButton(kIconAdd, tr("New effect"), {.iconFont = iconFont, .detail = c.shortcutOf("New effect").c_str()})) askName(NameFor::New);
+        if (mkkit::iconButton(kIconAdd, tr("New effect"), {.iconFont = iconFont})) askName(NameFor::New);
         context("##newctx", "New effect", kIconAdd);
         ImGui::SameLine();
         ImGui::BeginDisabled(!current());
-        if (mkkit::iconButton(kIconCopy, tr("Duplicate effect"), {.iconFont = iconFont, .detail = c.shortcutOf("Duplicate effect").c_str()})) askName(NameFor::Duplicate);
+        if (mkkit::iconButton(kIconCopy, tr("Duplicate effect"), {.iconFont = iconFont})) askName(NameFor::Duplicate);
         context("##dupctx", "Duplicate effect", kIconCopy);
         ImGui::SameLine();
-        if (mkkit::iconButton(kIconDelete, tr("Delete effect"), {.iconFont = iconFont, .detail = c.shortcutOf("Delete effect").c_str()})) c.run("Delete effect");
+        if (mkkit::iconButton(kIconDelete, tr("Delete effect"), {.iconFont = iconFont})) c.run("Delete effect");
         context("##delctx", "Delete effect", kIconDelete);
         ImGui::EndDisabled();
         if (m_docs.empty())
@@ -828,7 +828,7 @@ void App::drawPreview(double dt) {
     // Toolbar
     ImGui::SetCursorPos(ImVec2(pad, ImGui::GetCursorPosY() + pad * 0.5f));
     ImGui::BeginDisabled(!d);
-    if (mkkit::iconButton(kIconPlay, tr("Play"), {.iconFont = iconFont, .detail = m_shell.commands.shortcutOf("Play").c_str()})) play();
+    if (mkkit::iconButton(kIconPlay, tr("Play"), {.iconFont = iconFont})) play();
     if (ImGui::BeginPopupContextItem("##playctx")) {
         m_shell.commands.menuItem("Play", false, kIconPlay);
         ImGui::EndPopup();
@@ -842,7 +842,7 @@ void App::drawPreview(double dt) {
     ImGui::EndDisabled();
     const auto toggle = [this](const char* glyph, const char* command, const char* name, bool on) {
         ImGui::SameLine();
-        if (mkkit::iconButton(glyph, name, {.iconFont = iconFont, .detail = m_shell.commands.shortcutOf(command).c_str(), .active = on})) m_shell.commands.run(command);
+        if (mkkit::iconButton(glyph, name, {.iconFont = iconFont, .shortcut = m_shell.commands.shortcutOf(command).c_str(), .active = on})) m_shell.commands.run(command);
         ImGui::PushID(command);
         if (ImGui::BeginPopupContextItem("##ctx")) {
             m_shell.commands.menuItem(command, on, glyph);
@@ -940,9 +940,6 @@ bool App::drawOverLife(Effect& fx, const std::string& name) {
     if (m_curvesOf != name) m_curvesOf = name, m_sizePoint = m_colorPoint = -1;
     bool changed = colorRamp(fx, m_colorPoint);
     changed |= sizeCurve(fx, m_sizePoint);
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("%s", tr("Color above, size below. Double-click to add a point, drag to move it, right-click to remove it."));
-    ImGui::PopTextWrapPos();
     return changed;
 }
 

@@ -63,6 +63,7 @@ bool sizeCurve(Effect& fx, int& point) {
     const ImVec2 a = ImGui::GetCursorScreenPos(), size(std::max(ImGui::GetContentRegionAvail().x, 4.0f * pad), 96.0f * dpi);
     ImGui::PushID("sizeCurve");
     ImGui::InvisibleButton("##curve", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    ImGui::SetItemTooltip("%s", tr("Size. Double-click to add a point, drag to move it, right-click to remove it.")); // on a point, its value (below)
     const bool hovered = ImGui::IsItemHovered(), held = ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
     // The scale holds still while a point is dragged; a drag past the top makes room when it is let go
     static float top = 1.0f;
@@ -147,6 +148,7 @@ bool colorRamp(Effect& fx, int& point) {
     const ImVec2 a = ImGui::GetCursorScreenPos(), size(std::max(ImGui::GetContentRegionAvail().x, 4.0f * pad), bar + handle * 2.0f + 4.0f * dpi);
     ImGui::PushID("colorRamp");
     ImGui::InvisibleButton("##ramp", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    ImGui::SetItemTooltip("%s", tr("Color. Double-click to add a point, drag to move it, right-click to remove it."));
     const bool hovered = ImGui::IsItemHovered(), held = ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
     const float w = size.x - 2.0f * pad, x0 = a.x + pad;
     const float mouse = ImGui::GetIO().MousePos.x, at = std::clamp((mouse - x0) / w, 0.0f, 1.0f);
