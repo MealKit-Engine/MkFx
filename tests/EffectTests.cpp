@@ -135,6 +135,26 @@ void overLife() {
     CHECK(mkfx::write(fx).find("\nsoftDepth 0.4\n") != std::string::npos);
 }
 
+void cost() {
+    mkfx::Effect fx;
+    fx.count = 10;
+    fx.lifetime = 1.0f;
+    fx.lifetimeRandom = 0.0f;
+    fx.sizeStart = 0.0f;
+    fx.sizeEnd = 1.0f;
+    mkfx::Cost c = mkfx::measureCost(fx);
+    CHECK(c.particles == 10 && std::fabs(c.seconds - 1.0f) < 0.03f);
+    CHECK(c.worstAt > 0.9f && c.screens > 0.15f && c.screens < 10.0f / 59.0f); // ten squares of 1 m on 59.3 m2 at the end
+    fx.sizeStart = 1000.0f; // bigger than the screen: one screen each
+    CHECK(std::fabs(mkfx::measureCost(fx).screens - 10.0f) < 0.01f && mkfx::measureCost(fx).worstAt == 0.0f);
+    fx.count = 1000000;
+    CHECK(mkfx::measureCost(fx).particles == mkfx::kMaxParticles);
+    fx.count = 0;
+    c = mkfx::measureCost(fx);
+    CHECK(c.particles == 0 && c.screens == 0.0f && c.seconds == 0.0f);
+    for (const mkfx::Preset& preset : mkfx::presets()) CHECK(mkfx::measureCost(preset.fx).screens < mkfx::kHeavyScreens);
+}
+
 void presets() {
     CHECK(mkfx::presets().size() >= 2 && mkfx::presets()[0].fx == mkfx::Effect{});
     for (const mkfx::Preset& preset : mkfx::presets()) {
@@ -153,6 +173,7 @@ int main() {
     pcg();
     particles();
     overLife();
+    cost();
     presets();
     std::printf(g_failed ? "mkfx_tests: %d failed\n" : "mkfx_tests: ok\n", g_failed);
     return g_failed ? 1 : 0;

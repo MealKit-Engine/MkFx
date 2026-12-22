@@ -112,4 +112,25 @@ void Emitter::draw(const Effect& fx, std::vector<Drawn>& out) const {
     }
 }
 
+Cost measureCost(const Effect& fx) {
+    constexpr float kStep = 1.0f / 60.0f;
+    constexpr int kMaxSteps = 60 * 60; // a minute: a longer life has long been past its peak
+    const float height = 2.0f * kCostDistance * std::tan(3.14159265f / 6.0f), screen = height * height * 16.0f / 9.0f;
+    Cost cost;
+    Emitter emitter;
+    std::vector<Drawn> drawn;
+    emitter.spawn(fx, {});
+    for (int i = 0; i < kMaxSteps && !emitter.sparks().empty(); ++i) {
+        drawn.clear();
+        emitter.draw(fx, drawn);
+        float area = 0.0f;
+        for (const Drawn& d : drawn) area += std::min(d.size * d.size, screen); // the renderer draws the whole square
+        if (area / screen > cost.screens) cost.screens = area / screen, cost.worstAt = static_cast<float>(i) * kStep;
+        cost.particles = std::max(cost.particles, static_cast<uint32_t>(drawn.size()));
+        emitter.step(fx, kStep);
+        cost.seconds = static_cast<float>(i + 1) * kStep;
+    }
+    return cost;
+}
+
 } // namespace mkfx

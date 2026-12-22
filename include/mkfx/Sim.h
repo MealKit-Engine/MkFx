@@ -20,7 +20,7 @@ struct Pcg32 {
 };
 
 inline constexpr uint64_t kFeedbackSeed = 0x6d65616c6b6974ull; // Feedback.cpp Player::Impl::rng
-inline constexpr uint32_t kMaxParticles = 8192;               // render::kMaxParticlesPerFrame
+inline constexpr uint32_t kMaxParticles = 16384;              // render::kMaxParticlesPerFrame (mkrender/Renderer.h)
 
 struct Spark {
     Vec3 position, velocity;
@@ -56,6 +56,18 @@ uint32_t mixColor(Color a, Color b, float t); // Feedback.cpp mixColor (per chan
 // Feedback.cpp sizeOverLife, colorOverLife: from start through the keys to end, straight between them. life: 0..1
 float sizeOverLife(const Effect& fx, float life);
 Color colorOverLife(const Effect& fx, float life);
+
+// What one burst at full strength asks of the game. Particles are cheap to move; the pixels they cover on top of each other are what
+// slows a frame down, so that is counted in screens: 1.0 = every pixel of the screen drawn once
+inline constexpr float kCostDistance = 5.0f; // meters from the camera (60 degrees up and down, 16:9)
+inline constexpr float kHeavyScreens = 2.0f; // more than this for one burst is worth a second look
+struct Cost {
+    uint32_t particles = 0;  // the most alive at once
+    float screens = 0.0f;    // the most drawn in a frame; a particle bigger than the screen counts as one screen
+    float worstAt = 0.0f;    // seconds after the burst starts
+    float seconds = 0.0f;    // until the last particle is gone
+};
+Cost measureCost(const Effect& fx);
 
 // How long a burst lasts: the longest lifetime (lifetimeRandom only shortens)
 inline float burstLength(const Effect& fx) { return fx.lifetime > 0.01f ? fx.lifetime : 0.01f; }

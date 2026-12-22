@@ -18,6 +18,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -130,6 +131,8 @@ private:
 
     // Preview
     Emitter m_emitter;
+    Cost m_cost; // of m_costOf, for the status bar
+    std::optional<Effect> m_costOf;
     std::vector<Drawn> m_drawn;
     int m_previewOf = -1;     // doc the live particles belong to
     bool m_paused = false, m_loop = true, m_guides = true, m_grid = true;

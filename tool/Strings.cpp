@@ -7,6 +7,9 @@ constexpr mkkit::Translation kKorean[] = {
     // Menus and commands
     {"File", "파일"},
     {"Edit", "편집"},
+    {"Burst: %u particles, %.2f screens", "한 번에: 파티클 %u개, 화면 %.2f장"},
+    {"How much one burst draws over itself, seen from %.0f m: 1 screen is every pixel once. Above %.0f it can slow the game down; fewer or smaller particles help.",
+     "한 번 터질 때 겹쳐 그리는 양이에요(%.0f m 거리에서). 화면 1장은 모든 픽셀을 한 번 그린 양이에요. %.0f장을 넘으면 게임이 느려질 수 있으니 파티클을 줄이거나 작게 하세요."},
     {"View", "보기"},
     {"Preview", "미리보기"},
     {"Open project folder", "프로젝트 폴더 열기"},

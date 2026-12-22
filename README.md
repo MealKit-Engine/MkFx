@@ -16,9 +16,13 @@ build reread it on their own, so a save shows in the game at once.
   right-click removes it (the engine's `colorKeys` and `sizeKeys`, module-feedback 0.6).
   Lines the engine would ignore are listed; saving drops them. Undo/redo (Ctrl+Z / Ctrl+Y), save (Ctrl+S), save all (Ctrl+Shift+S).
 
+- **Cost** (status bar): the most particles of one burst alive at once and the pixels they draw over each other seen from 5 m, in screens
+  (1 = every pixel once), in the warning color above 2. It is an estimate from the sizes, not a GPU timing.
+
 ```sh
 MkFx [--project <project folder>] [--file <name or path/to/assets/effects/x.fx>] [--lang ko|en]
 MkFx --check <file.fx>...      # read like the engine, print problems, exit 1 if any (no window)
+MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   # what a burst of each effect costs, heaviest first; exit 1 over n screens
 ```
 
 `mkfx` (`include/mkfx/`) is the library under it: `Effect.h` reads and writes `.fx` exactly like the engine's

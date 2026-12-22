@@ -151,7 +151,7 @@ void App::buildCommands() {
          .keysApply = [this] { return m_listFocused; }},
         {.name = trn("Search"), .chord = kFind,
          .run = [this] {
-             ImGui::SetWindowFocus("###Effects");
+             m_shell.dock.show("Effects");
              m_focusSearch = true;
          },
          .flags = mkkit::kWhileTyping},
@@ -168,9 +168,9 @@ void App::buildCommands() {
              m_pitch = 0.35f;
              m_distance = 6.0f;
          }},
-        {.name = trn("Effects"), .run = [] { ImGui::SetWindowFocus("###Effects"); }, .section = trn("View")},
-        {.name = trn("Preview"), .run = [] { ImGui::SetWindowFocus("###Preview"); }},
-        {.name = trn("Effect"), .run = [] { ImGui::SetWindowFocus("###Effect"); }},
+        {.name = trn("Effects"), .run = [this] { m_shell.dock.show("Effects"); }, .section = trn("View")},
+        {.name = trn("Preview"), .run = [this] { m_shell.dock.show("Preview"); }},
+        {.name = trn("Effect"), .run = [this] { m_shell.dock.show("Effect"); }},
         {.name = trn("Reset layout"), .run = [this] { m_resetLayout = true; }},
     });
     m_shell.shortcuts.fixedTitle = trn("Preview");
@@ -505,7 +505,7 @@ void App::frame(double dt) {
         return;
     }
     drawStatusBar();
-    const ImGuiID dockspace = ImGui::DockSpaceOverViewport(0, nullptr, ImGuiDockNodeFlags_PassthruCentralNode);
+    const ImGuiID dockspace = m_shell.dock.overViewport(0, ImGuiDockNodeFlags_PassthruCentralNode);
     if (!m_layoutDone || m_resetLayout) layoutDocks(dockspace);
     drawList();
     drawPreview(dt);
@@ -527,6 +527,8 @@ void App::layoutDocks(unsigned dockspace) {
     if (!std::exchange(m_resetLayout, false) && ImGui::DockBuilderGetNode(dockspace) && ImGui::DockBuilderGetNode(dockspace)->IsSplitNode() &&
         ImGui::FindWindowSettingsByID(ImHashStr("###Effects")))
         return; // imgui.ini has a layout
+    m_shell.dock.reset(); // a maximized panel goes back into the new layout
+    m_shell.dock.openAll();
     ImGui::DockBuilderRemoveNode(dockspace);
     ImGui::DockBuilderAddNode(dockspace, ImGuiDockNodeFlags_DockSpace);
     ImGui::DockBuilderSetNodeSize(dockspace, ImGui::GetMainViewport()->WorkSize);
@@ -566,7 +568,13 @@ void App::drawMenu() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("View"))) {
-        for (const char* name : {"Command Palette", "Keyboard Shortcuts", "Effects", "Preview", "Effect", "Reset layout"}) c.menuItem(name);
+        c.menuItem("Command Palette");
+        c.menuItem("Keyboard Shortcuts");
+        ImGui::Separator();
+        m_shell.panelItems({"Effects", "Preview", "Effect"});
+        ImGui::Separator();
+        c.menuItem("Maximize Panel", m_shell.dock.maximized());
+        c.menuItem("Reset layout");
         ImGui::EndMenu();
     }
     if (!m_project.empty()) takePick(m_picker.menu(m_info, ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x));
@@ -604,14 +612,27 @@ void App::drawStatusBar() {
         }
     });
     bad.tooltip = tr("Lines the game ignores. Click for the next effect that has some.");
+    mkkit::StatusItem cost;
+    if (d) {
+        if (!m_costOf || !(*m_costOf == d->fx)) { // only after an edit: it runs a whole burst
+            m_costOf = d->fx;
+            m_cost = measureCost(d->fx);
+        }
+        cost.text = trf("Burst: %u particles, %.2f screens", m_cost.particles, static_cast<double>(m_cost.screens));
+        if (m_cost.screens > kHeavyScreens) cost.color = mkkit::warning();
+        cost.tooltip = trf("How much one burst draws over itself, seen from %.0f m: 1 screen is every pixel once. Above %.0f it can slow the game down; fewer or smaller particles help.",
+                           static_cast<double>(kCostDistance), static_cast<double>(kHeavyScreens));
+    }
     mkkit::statusBar({mkkit::unsavedStatus(dirty, [this] { saveAll(); }), std::move(bad),
                       {.text = d ? std::string("assets/effects/") + d->name + kExtension : std::string()}},
-                     {{.text = trf("%d particles", static_cast<int>(m_emitter.sparks().size()))}});
+                     {std::move(cost), {.text = trf("%d particles", static_cast<int>(m_emitter.sparks().size()))}});
 }
 
 void App::drawList() {
     m_listFocused = false;
-    if (ImGui::Begin(panelTitle(kIconEffects, "Effects").c_str())) {
+    bool* open = m_shell.dock.panel("Effects"); // nullptr: closed
+    if (!open) return;
+    if (ImGui::Begin(panelTitle(kIconEffects, "Effects").c_str(), open)) {
         m_listFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
         const auto matches = [this](const Doc& d) { return !m_search[0] || mkkit::fuzzyScore(d.name, m_search) > 0; };
         const int shown = static_cast<int>(std::count_if(m_docs.begin(), m_docs.end(), matches));
@@ -781,8 +802,10 @@ void App::drawPreviewOptions() {
 }
 
 void App::drawPreview(double dt) {
+    bool* open = m_shell.dock.panel("Preview"); // nullptr: closed
+    if (!open) return;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    const bool visible = ImGui::Begin(panelTitle(kIconPreview, "Preview").c_str());
+    const bool visible = ImGui::Begin(panelTitle(kIconPreview, "Preview").c_str(), open);
     ImGui::PopStyleVar();
     Doc* d = current();
     // The particles follow the selected effect; another one selected: start over with it
@@ -924,7 +947,9 @@ bool App::drawOverLife(Effect& fx, const std::string& name) {
 }
 
 void App::drawInspector() {
-    if (ImGui::Begin(panelTitle(kIconInspector, "Effect").c_str())) {
+    bool* open = m_shell.dock.panel("Effect"); // nullptr: closed
+    if (!open) return;
+    if (ImGui::Begin(panelTitle(kIconInspector, "Effect").c_str(), open)) {
         Doc* d = current();
         if (!d) {
             mkkit::emptyState(tr("Select or add an effect."));

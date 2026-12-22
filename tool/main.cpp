@@ -2,7 +2,11 @@
 //   MkFx [--project <MealKit project folder>] [--file <effect name or .fx path>] [--lang ko|en] [--command <name>]
 //        [--palette <text>] [--frames N --capture <png>]
 //   MkFx --check <file.fx>...   reads each file like the engine and prints its problems (exit code 1 if any)
+//   MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   what one burst of each effect costs, heaviest first (mkfx/Sim.h
+//        Cost); exit code 1 when one draws more than n screens (none given: only prints)
 #include "App.h"
+
+#include "mkfx/Sim.h"
 
 #include <mkcontract/Files.h>
 #include <mkkit/SdlApp.h>
@@ -10,7 +14,9 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -38,12 +44,48 @@ int check(const std::vector<std::string>& files) {
     return bad ? 1 : 0;
 }
 
+int costs(const std::string& project, const std::string& only, float maxScreens) {
+    struct Line {
+        std::string name;
+        mkfx::Cost cost;
+    };
+    std::vector<Line> lines;
+    std::error_code ec;
+    int bad = 0;
+    for (std::filesystem::directory_iterator it(mkcontract::pathOf(project) / "assets" / mkfx::kFolder, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() != mkfx::kExtension) continue;
+        const std::string name = mkcontract::utf8Of(it->path().stem());
+        if (!only.empty() && name != only) continue;
+        std::string text;
+        mkfx::Effect fx;
+        if (!mkcontract::readFile(mkcontract::utf8Of(it->path()), text) || !mkfx::parse(text, fx)) {
+            std::printf("COST FAIL %s: cannot read\n", name.c_str());
+            ++bad;
+            continue;
+        }
+        lines.push_back({name, mkfx::measureCost(fx)});
+    }
+    std::sort(lines.begin(), lines.end(), [](const Line& a, const Line& b) { return a.cost.screens != b.cost.screens ? a.cost.screens > b.cost.screens : a.name < b.name; });
+    for (const Line& l : lines) {
+        const bool over = maxScreens > 0.0f && l.cost.screens > maxScreens;
+        bad += over;
+        std::printf("COST %s %s: %.2f screens at %.2f s, %u particles, %.2f s\n", over ? "FAIL" : "ok", l.name.c_str(), static_cast<double>(l.cost.screens),
+                    static_cast<double>(l.cost.worstAt), l.cost.particles, static_cast<double>(l.cost.seconds));
+    }
+    if (lines.empty() && !bad) { // a game without effects is fine, a name that isn't there isn't
+        std::printf("COST %s no effect%s%s in %s/assets/effects\n", only.empty() ? "ok" : "FAIL", only.empty() ? "" : " ", only.c_str(), project.c_str());
+        bad += !only.empty();
+    }
+    return bad ? 1 : 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::string project, file;
     std::vector<std::string> checks;
-    bool checking = false;
+    bool checking = false, costing = false;
+    float maxScreens = 0.0f;
     mkkit::CommonArgs common; // --frames, --capture, --lang, --select, --command, --palette (mkkit/AppFrame.h)
     for (int i = 1; i < argc; ++i) {
         if (checking) {
@@ -54,12 +96,15 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--project") == 0 && i + 1 < argc) project = argv[++i];
         else if (std::strcmp(argv[i], "--file") == 0 && i + 1 < argc) file = argv[++i];
         else if (std::strcmp(argv[i], "--check") == 0) checking = true;
+        else if (std::strcmp(argv[i], "--cost") == 0) costing = true;
+        else if (std::strcmp(argv[i], "--max-screens") == 0 && i + 1 < argc) maxScreens = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--version") == 0) {
             SDL_Log("MkFx %s", MKFX_VERSION);
             return 0;
         }
     }
     if (checking) return check(checks);
+    if (costing) return costs(project, file, maxScreens);
     // --file with a path and no --project: the project is the folder above assets/effects
     if (project.empty() && !file.empty()) {
         const std::filesystem::path p = mkcontract::pathOf(file);
