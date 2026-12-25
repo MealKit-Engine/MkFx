@@ -38,7 +38,7 @@ add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Presets.h include/mkf
 target_include_directories(mkfx PUBLIC include)
 target_compile_features(mkfx PUBLIC cxx_std_20)
 
-add_executable(MkFx WIN32 tool/main.cpp tool/App.h tool/App.cpp tool/Curves.h tool/Curves.cpp tool/Strings.h tool/Strings.cpp)
+add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/App.h tool/App.cpp tool/Curves.h tool/Curves.cpp tool/Strings.h tool/Strings.cpp)
 target_link_libraries(MkFx PRIVATE mkfx mkfx_imgui mkkit_sdl_app mkcontract SDL3::SDL3-static)
 target_compile_definitions(MkFx PRIVATE MKFX_VERSION="${PROJECT_VERSION}")
 # App icon on the window outside Windows, and beside the exe for the Linux .desktop entry (engine docs/TOOL_DESIGN.md section 5)
@@ -88,6 +88,7 @@ add_test(NAME mkfx_strings_test COMMAND mkfx_strings_test)
 # .fx read/write against the engine's files, and the particle update
 add_executable(mkfx_tests tests/EffectTests.cpp)
 target_link_libraries(mkfx_tests PRIVATE mkfx)
+target_include_directories(mkfx_tests PRIVATE tool) # Doc.h
 target_compile_definitions(mkfx_tests PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 add_test(NAME mkfx_tests COMMAND mkfx_tests)
 

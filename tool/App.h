@@ -3,6 +3,7 @@
 // The screen of MkFx: the project's effects (assets/effects/*.fx) in a list, the selected one in a preview that runs the
 // engine's particle update (mkfx/Sim.h) and in an inspector of its fields. Saving writes the file the editor and a running
 // game reread on their own (module-feedback pollEffects), so a save shows in the game at once.
+#include "Doc.h"
 #include "mkfx/Effect.h"
 #include "mkfx/Sim.h"
 
@@ -23,18 +24,6 @@
 #include <vector>
 
 namespace mkfx::tool {
-
-// One effect file and its edits
-struct Doc {
-    std::string name;          // file name without .fx
-    Effect fx;                 // what is edited
-    Effect saved;              // what the file holds (equal to fx: no unsaved changes)
-    bool onDisk = false;       // false: new, not saved yet
-    long long time = 0;        // the file's write time when read or saved
-    std::vector<Problem> problems;
-    bool dirty() const { return !onDisk || !(fx == saved); }
-    bool operator==(const Doc& o) const { return name == o.name && fx == o.fx && saved == o.saved && onDisk == o.onDisk; }
-};
 
 class App {
 public:

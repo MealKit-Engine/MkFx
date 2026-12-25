@@ -444,6 +444,7 @@ void App::undo(bool redo) {
     for (const Doc& d : m_docs) // an effect that came back is what the step was about
         if (std::none_of(before.begin(), before.end(), [&](const Doc& b) { return b.name == d.name; })) name = d.name;
     // A step can cross a delete or a save: what is on disk is asked, not remembered
+    keepFileState(m_docs, before);
     std::error_code ec;
     for (Doc& d : m_docs) d.onDisk = fs::is_regular_file(mkcontract::pathOf(effectPath(d.name)), ec);
     m_selected = -1;

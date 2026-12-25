@@ -1,4 +1,5 @@
 // mkfx: .fx text read and written like the engine (tests/data holds files the engine wrote), and the particle update.
+#include "Doc.h"
 #include "mkfx/Effect.h"
 #include "mkfx/Presets.h"
 #include "mkfx/Sim.h"
@@ -164,6 +165,30 @@ void presets() {
     }
 }
 
+// Edit, save, undo: the undone value is an unsaved edit of the file as saved, not the file from before the save
+void undoAfterSave() {
+    using mkfx::tool::Doc;
+    Doc doc;
+    doc.name = "spark";
+    doc.onDisk = true;
+    doc.time = 100;
+    std::vector<Doc> docs{doc};
+    const std::vector<Doc> step = docs; // what undo goes back to
+    docs[0].fx.count = 99;
+    docs[0].saved = docs[0].fx; // saved
+    docs[0].time = 200;
+    const std::vector<Doc> before = docs;
+    docs = step;
+    CHECK(!docs[0].dirty()); // the snapshot alone looks saved
+    mkfx::tool::keepFileState(docs, before);
+    CHECK(docs[0].fx.count == step[0].fx.count);
+    CHECK(docs[0].saved.count == 99 && docs[0].time == 200 && docs[0].dirty());
+    // An effect the step brings back has no newer state to take
+    std::vector<Doc> back{doc};
+    mkfx::tool::keepFileState(back, {});
+    CHECK(back[0].time == 100);
+}
+
 } // namespace
 
 int main() {
@@ -175,6 +200,7 @@ int main() {
     overLife();
     cost();
     presets();
+    undoAfterSave();
     std::printf(g_failed ? "mkfx_tests: %d failed\n" : "mkfx_tests: ok\n", g_failed);
     return g_failed ? 1 : 0;
 }
