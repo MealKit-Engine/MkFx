@@ -219,6 +219,7 @@ bool App::openProject(const std::string& folder) {
     m_emitter.clear();
     scan();
     if (!m_docs.empty()) m_selected = 0;
+    m_recovery.open(m_userDir, m_project);
     if (!m_userDir.empty()) { // not in a --frames run
         mkcontract::writeKey(m_userDir + "MkFx.txt", "project", m_project); // the next start's
         if (m_info.valid) mkcontract::addRecentProject(m_project);          // the suite's list: the editor and the Manager show it too
@@ -469,6 +470,7 @@ std::string App::title() const {
 }
 
 void App::shutdown() {
+    m_recovery.close();
     for (auto& [step, texture] : m_discs) SDL_DestroyTexture(texture);
     m_discs.clear();
     m_icons.clear();
@@ -513,6 +515,7 @@ void App::frame(double dt) {
     drawInspector();
     drawNameDialog();
     drawDeleteDialog();
+    keepUnsaved(dt);
     drawUnsavedDialog();
     drawToasts();
 }
@@ -1122,6 +1125,37 @@ void App::drawDeleteDialog() {
         if (yes && !no) deleteEffect();
     }
     ImGui::EndPopup();
+}
+
+void App::keepUnsaved(double dt) {
+    m_time += dt;
+    const std::string folder = std::string("assets/") + kFolder + "/";
+    const bool ok = m_recovery.update(m_time, [&] {
+        std::vector<mkkit::RecoveryFile> files;
+        for (const Doc& d : m_docs)
+            if (d.dirty()) files.push_back({folder + d.name + kExtension, write(d.fx)});
+        return files;
+    });
+    if (!ok) m_notices.warn(mkkit::recoveryWriteProblem());
+    if (mkkit::recoveryDialog(m_recovery, iconFont) != mkkit::RecoveryAnswer::Recover) return;
+    beforeEdit();
+    std::string first;
+    for (const mkkit::RecoveryFile& f : m_recovery.take()) {
+        const std::string name = mkcontract::utf8Of(mkcontract::pathOf(f.path).stem());
+        Effect fx;
+        std::vector<Problem> problems;
+        parse(f.text, fx, &problems);
+        const auto doc = std::find_if(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name; });
+        if (doc != m_docs.end()) doc->fx = fx;
+        else { // a new effect, or its file is gone
+            Doc d;
+            d.name = name;
+            d.fx = fx;
+            m_docs.push_back(std::move(d));
+        }
+        if (first.empty()) first = name;
+    }
+    selectName(first);
 }
 
 // Before a quit or another project: nothing is saved or dropped without the answer

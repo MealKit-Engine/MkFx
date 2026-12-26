@@ -6,7 +6,7 @@ engine's particle update, so the preview is what the game shows. Saving writes t
 build reread it on their own, so a save shows in the game at once.
 
 - **Start screen** without a project: the suite's recent projects and [Open folder...]. The project menu at the right of the menu bar
-  switches projects (unsaved effects are asked about first) and opens this one in the editor or another tool.
+  switches projects (unsaved effects are asked about first) and opens this one in the editor or another tool. Unsaved work is kept in the user's folder every 10 seconds; after a crash the next start offers to recover it.
 - **Effects** list: every `.fx` of the project with a small picture of its burst, search (Ctrl+F), new (Ctrl+N), duplicate (Ctrl+D), rename (F2),
   delete (Delete); a new one starts from a preset (`src/Presets.cpp`: sparks, explosion, smoke, ...); a dot marks unsaved edits. Rename and delete say how many `.feedback` lines use the effect; they don't change those lines.
   Files changed on disk are reread (edits you haven't saved are kept, with a notice).

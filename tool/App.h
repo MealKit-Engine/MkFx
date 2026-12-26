@@ -9,6 +9,7 @@
 
 #include <mkkit/ProjectIcons.h>
 #include <mkkit/Projects.h>
+#include <mkkit/Recovery.h>
 #include <mkkit/Shell.h>
 #include <mkkit/Status.h>
 #include <mkkit/UndoStack.h>
@@ -54,6 +55,7 @@ private:
     void drawToasts();
     void drawStatusBar();
     void drawUnsavedDialog();
+    void keepUnsaved(double dt); // for a crash, and the question about what one left (mkkit/Recovery.h)
     void drawNameDialog();
     void drawDeleteDialog();
     void drawPreviewOptions();
@@ -90,6 +92,8 @@ private:
     mkkit::Notices m_notices;
     mkkit::History<std::vector<Doc>> m_history;
     std::string m_userDir, m_project, m_folder;
+    mkkit::Recovery m_recovery;
+    double m_time = 0.0;
     mkcontract::ProjectInfo m_info; // of m_project
     mkkit::ProjectPicker m_picker;
     mkkit::ProjectIcons m_icons;
