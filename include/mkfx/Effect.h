@@ -13,6 +13,9 @@
 //     size 0 0.1, 0.3 0.4 smooth, 1 0      <- a curve over the particle's life: place, value and how it goes on to the next point
 //     gravity 4 | 9                <- between two curves (or numbers): each particle takes its own mix
 //     color 0 #FFF0C0, 1 #FF501400
+//   base fire                      <- starts as another effect: the blocks below change its emitters of the same name or add new ones,
+//   drop smoke                        `drop` leaves one out, `order` says the drawing order when it isn't the base's
+//
 //   emitter puffs
 //     from sparks                  <- played by the particles of another emitter, here where each one hits something
 //     when collision
@@ -20,6 +23,7 @@
 // Format 1 (one emitter, its fields without a block) is still read and becomes one emitter named "main" that gives the same particles.
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -173,6 +177,8 @@ struct Param {
 
 struct Effect {
     std::string comment; // like Emitter::comment: the lines above the first emitter
+    std::vector<std::string> tags; // "tags fire loud": to find it in a tool
+    std::string base; // the effect this one starts from. The values below already have the base's in them; write() leaves out what is equal
     std::vector<Param> params;
     int32_t priority = 0; // when there are too many particles, the ones of a lower priority go first
     uint32_t cap = 0;     // the most particles of this effect at once, of all its plays (0: no limit)
@@ -230,11 +236,22 @@ struct Problem {
 // format version) are reported and skipped. False only when the text isn't an effect at all (another @format kind).
 // outOfRange: values that are read but that the game can't use as written: it clamps or caps them, or they can't be drawn. Not the
 // sliders' ranges, which are only what an inspector offers
-bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems = nullptr, std::vector<Problem>* outOfRange = nullptr);
+// findBase: gives the text of the effect a `base` line names (and of that one's base ...). Without it, or when it finds none, that is a problem and
+// the effect has only its own lines
+using FindBase = std::function<bool(const std::string& name, std::string& text)>;
+bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems = nullptr, std::vector<Problem>* outOfRange = nullptr, const FindBase& findBase = {});
+// The name of the `base` line, empty without one
+std::string baseOf(std::string_view text);
 // The version a file's text has (no format line: 1)
 uint32_t versionOf(std::string_view text);
 // The file text, always the newest format
-std::string write(const Effect& effect);
+// base: what the effect's `base` holds now (null: it was not found, so the effect has no values of it)
+std::string write(const Effect& effect, const Effect* base = nullptr);
+
+// Emitters as text for the clipboard, with the parameters they use, and back into an effect: new names where one is taken, its own values for
+// parameters it has already. Returns the place of the first new emitter, -1 when the text has none
+std::string copyEmitters(const Effect& effect, const std::vector<size_t>& emitters);
+int pasteEmitters(Effect& effect, std::string_view text, size_t before);
 
 // Text of one value with its "* <param>": shortest floats that read back, colors #RRGGBB or #RRGGBBAA
 std::string formatValue(const Emitter& emitter, const Field& field);
@@ -242,6 +259,8 @@ bool parseValue(Emitter& emitter, const Field& field, std::string_view text);
 
 // The name of an effect, an emitter or a parameter: letters, digits, _ and -
 bool validName(std::string_view name);
+// The name of an effect may also have folders: "fire/torch" is effects/fire/torch.fx
+bool validEffectName(std::string_view name);
 // The emitter whose particles play this one; -1: the effect does, or `from` names none, itself, or goes around in a circle (it is never played then:
 // see sourceMissing)
 int sourceOf(const Effect& effect, size_t emitter);

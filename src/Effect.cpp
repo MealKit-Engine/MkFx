@@ -590,7 +590,22 @@ uint32_t versionOf(std::string_view text) {
 
 constexpr std::string_view kHeaderStart = "# MealKit particle effect"; // kHeader and what older versions wrote there: not a comment of the user
 
-bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems, std::vector<Problem>* outOfRange) {
+namespace {
+
+constexpr int kMaxBases = 16; // one after another
+
+std::vector<std::string> splitWords(std::string_view text) {
+    std::vector<std::string> words;
+    for (std::string_view rest = trim(text); !rest.empty();) words.emplace_back(nextWord(rest));
+    return words;
+}
+
+Emitter* findEmitter(Effect& effect, std::string_view name) {
+    const auto it = std::find_if(effect.emitters.begin(), effect.emitters.end(), [&](const Emitter& e) { return e.name == name; });
+    return it == effect.emitters.end() ? nullptr : &*it;
+}
+
+bool parseAt(std::string_view text, Effect& effect, std::vector<Problem>* problems, std::vector<Problem>* outOfRange, const FindBase& findBase, int depth) {
     const auto report = [&](int line, std::string message) {
         if (problems) problems->push_back({line, std::move(message)});
     };
@@ -598,6 +613,8 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
     effect = {};
     effect.emitters.clear();
     std::vector<int> lineOf; // of each emitter
+    std::vector<std::string> order;
+    int orderLine = 0;
     std::string comment; // lines not given to the effect or an emitter yet
     const auto keepComment = [&](std::string& to) {
         to += comment;
@@ -611,6 +628,14 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
         std::string param;
     };
     std::vector<Bound> bound;
+    size_t current = 0;                  // the emitter whose block this is
+    std::vector<std::string> own;        // emitters and parameters with a line of their own ("e " and "p " before the name)
+    bool blocks = false; // an emitter line was there
+    const auto again = [&](const std::string& what) {
+        const bool known = std::find(own.begin(), own.end(), what) != own.end();
+        if (!known) own.push_back(what);
+        return known;
+    };
     size_t start = 0;
     int lineNo = 0;
     while (start < text.size()) {
@@ -646,8 +671,53 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
             keepComment(effect.comment);
             Param param;
             if (!parseParam(value, param)) report(lineNo, "bad parameter '" + std::string(value) + "' (a name, then a number and maybe its range, or a color; line ignored)");
-            else if (findParam(effect, param.name)) report(lineNo, "a second parameter '" + param.name + "' (line ignored)");
+            else if (again("p " + param.name)) report(lineNo, "a second parameter '" + param.name + "' (line ignored)");
+            else if (const auto it = std::find_if(effect.params.begin(), effect.params.end(), [&](const Param& p) { return p.name == param.name; }); it != effect.params.end())
+                *it = std::move(param); // the base has it
             else effect.params.push_back(std::move(param));
+            continue;
+        }
+        if (version >= 2 && key == "base") {
+            keepComment(effect.comment);
+            if (!effect.base.empty() || !own.empty() || !validEffectName(value)) {
+                report(lineNo, validEffectName(value) ? "`base` has to stand once, before parameters and emitters (line ignored)" : "'" + std::string(value) + "' can't name an effect (line ignored)");
+                continue;
+            }
+            Effect base;
+            std::string source;
+            const std::string name(value);
+            std::vector<Problem> inner;
+            const bool read = findBase && depth < kMaxBases && findBase(name, source) && parseAt(source, base, &inner, nullptr, findBase, depth + 1);
+            if (read && !(std::any_of(inner.begin(), inner.end(), [](const Problem& p) { return p.message.rfind("base ", 0) == 0; }))) {
+                effect.params = std::move(base.params), effect.emitters = std::move(base.emitters);
+                effect.priority = base.priority, effect.cap = base.cap, effect.reachFull = base.reachFull, effect.reachNone = base.reachNone;
+                for (Emitter& e : effect.emitters) e.comment.clear(); // the base's to say
+                lineOf.assign(effect.emitters.size(), lineNo);
+            } else report(lineNo, "base '" + name + "' can't be read, or goes around in a circle");
+            effect.base = name;
+            continue;
+        }
+        if (version >= 2 && key == "tags") {
+            keepComment(effect.comment);
+            effect.tags = splitWords(value);
+            continue;
+        }
+        if (version >= 2 && key == "drop") {
+            keepComment(effect.comment);
+            const std::string name(value);
+            const auto it = std::find_if(effect.emitters.begin(), effect.emitters.end(), [&](const Emitter& e) { return e.name == name; });
+            if (it == effect.emitters.end() || std::find(own.begin(), own.end(), "e " + name) != own.end()) {
+                report(lineNo, "the base has no emitter '" + name + "' to drop");
+                continue;
+            }
+            lineOf.erase(lineOf.begin() + (it - effect.emitters.begin()));
+            effect.emitters.erase(it);
+            continue;
+        }
+        if (version >= 2 && key == "order") {
+            keepComment(effect.comment);
+            order = splitWords(value);
+            orderLine = lineNo;
             continue;
         }
         if (version >= 2 && (key == "priority" || key == "cap" || key == "reach")) { // effect lines
@@ -667,6 +737,13 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
         if (version >= 2 && key == "emitter") {
             Emitter e;
             e.name = std::string(value);
+            if (Emitter* known = findEmitter(effect, e.name); known && !again("e " + e.name)) { // the base's: the lines below change it
+                keepComment(known->comment);
+                current = static_cast<size_t>(known - effect.emitters.data());
+                lineOf[current] = lineNo;
+                blocks = true;
+                continue;
+            }
             if (!validName(e.name)) {
                 report(lineNo, "'" + e.name + "' can't name an emitter (letters, digits, _ and -)");
                 e.name = freeEmitterName(effect, "emitter");
@@ -675,15 +752,18 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
                 e.name = free;
             }
             keepComment(e.comment);
+            if (std::find(own.begin(), own.end(), "e " + e.name) == own.end()) own.push_back("e " + e.name);
             effect.emitters.push_back(std::move(e));
+            current = effect.emitters.size() - 1;
             lineOf.push_back(lineNo);
+            blocks = true;
             continue;
         }
-        if (effect.emitters.empty()) {
+        if (version >= 2 && (!blocks || effect.emitters.empty())) {
             report(lineNo, "'" + std::string(key) + "' before the first emitter (line ignored)");
             continue;
         }
-        Emitter& emitter = effect.emitters.back();
+        Emitter& emitter = effect.emitters[current];
         keepComment(emitter.comment);
         std::string range;
         if (version < 2) {
@@ -709,7 +789,25 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
             if (!range.empty()) outOfRange->push_back({lineNo, std::move(range)});
         }
     }
-    keepComment(version < 2 || effect.emitters.empty() ? effect.comment : effect.emitters.back().comment);
+    keepComment(version < 2 || !blocks ? effect.comment : effect.emitters[current].comment);
+    if (!order.empty()) { // the named ones first, in that order; others stay behind them as they were
+        std::vector<Emitter> sorted;
+        std::vector<int> lines;
+        for (const std::string& name : order) {
+            const auto it = std::find_if(effect.emitters.begin(), effect.emitters.end(), [&](const Emitter& e) { return e.name == name; });
+            if (it == effect.emitters.end()) {
+                report(orderLine, "no emitter '" + name + "' to put in order");
+                continue;
+            }
+            lines.push_back(lineOf[static_cast<size_t>(it - effect.emitters.begin())]);
+            sorted.push_back(std::move(*it));
+            lineOf.erase(lineOf.begin() + (it - effect.emitters.begin()));
+            effect.emitters.erase(it);
+        }
+        for (size_t i = 0; i < effect.emitters.size(); ++i) sorted.push_back(std::move(effect.emitters[i])), lines.push_back(lineOf[i]);
+        effect.emitters = std::move(sorted);
+        lineOf = std::move(lines);
+    }
     if (version < 2) {
         effect.emitters[0].size = joined(old.sizeStart, old.sizeKeys, old.sizeEnd);
         effect.emitters[0].color = joined(old.colorStart, old.colorKeys, old.colorEnd);
@@ -738,21 +836,108 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
     return true;
 }
 
-std::string write(const Effect& effect) {
+} // namespace
+
+bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems, std::vector<Problem>* outOfRange, const FindBase& findBase) {
+    return parseAt(text, effect, problems, outOfRange, findBase, 0);
+}
+
+std::string baseOf(std::string_view text) {
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = std::min(text.find('\n', start), text.size());
+        std::string_view line = trim(text.substr(start, end - start));
+        start = end + 1;
+        const std::string_view key = nextWord(line);
+        if (key == "base") return std::string(line);
+        if (key == "emitter") break;
+    }
+    return {};
+}
+
+std::string write(const Effect& effect, const Effect* base) {
+    static const Effect nothing = [] {
+        Effect e;
+        e.emitters.clear();
+        return e;
+    }();
+    const Effect& from = base && !effect.base.empty() ? *base : nothing;
+    const auto baseEmitter = [&](const std::string& name) -> const Emitter* {
+        for (const Emitter& e : from.emitters)
+            if (e.name == name) return &e;
+        return nullptr;
+    };
     std::string out = std::string("# ") + kHeader + "\n" + effect.comment + "@format " + kFormatKind + " " + std::to_string(kFormatVersion) + "\n";
-    for (const Param& p : effect.params) out += "param " + paramText(p) + "\n";
-    if (effect.priority) out += "priority " + std::to_string(effect.priority) + "\n";
-    if (effect.cap) out += "cap " + std::to_string(effect.cap) + "\n";
-    if (effect.reachNone > 0.0f) out += "reach " + floatText(effect.reachFull) + " " + floatText(effect.reachNone) + "\n";
+    if (!effect.tags.empty()) {
+        out += "tags";
+        for (const std::string& tag : effect.tags) out += " " + tag;
+        out += "\n";
+    }
+    if (!effect.base.empty()) out += "base " + effect.base + "\n";
+    for (const Param& p : effect.params)
+        if (const Param* same = findParam(from, p.name); !same || !(*same == p)) out += "param " + paramText(p) + "\n";
+    if (effect.priority != from.priority) out += "priority " + std::to_string(effect.priority) + "\n";
+    if (effect.cap != from.cap) out += "cap " + std::to_string(effect.cap) + "\n";
+    if (effect.reachFull != from.reachFull || effect.reachNone != from.reachNone) out += "reach " + floatText(effect.reachFull) + " " + floatText(effect.reachNone) + "\n";
+    std::vector<std::string> usual, now; // the order without an `order` line, and the wanted one
+    for (const Emitter& e : from.emitters) {
+        if (std::any_of(effect.emitters.begin(), effect.emitters.end(), [&](const Emitter& x) { return x.name == e.name; })) usual.push_back(e.name);
+        else out += "drop " + e.name + "\n";
+    }
+    for (const Emitter& e : effect.emitters) {
+        now.push_back(e.name);
+        if (!baseEmitter(e.name)) usual.push_back(e.name);
+    }
+    if (usual != now) {
+        out += "order";
+        for (const std::string& name : now) out += " " + name;
+        out += "\n";
+    }
     static const Emitter defaults;
     for (const Emitter& e : effect.emitters) {
-        out += "\n" + e.comment + "emitter " + e.name + "\n";
+        const Emitter* same = baseEmitter(e.name);
+        std::string lines;
         for (const Field& f : fields()) {
             const std::string value = formatValue(e, f);
-            if (value != formatValue(defaults, f)) out += std::string("  ") + f.key + " " + value + "\n";
+            if (value != formatValue(same ? *same : defaults, f)) lines += std::string("  ") + f.key + " " + value + "\n";
         }
+        if (!same || !lines.empty() || !e.comment.empty()) out += "\n" + e.comment + "emitter " + e.name + "\n" + lines;
     }
     return out;
+}
+
+std::string copyEmitters(const Effect& effect, const std::vector<size_t>& emitters) {
+    Effect part;
+    part.emitters.clear();
+    for (const size_t i : emitters) {
+        if (i >= effect.emitters.size()) continue;
+        part.emitters.push_back(effect.emitters[i]);
+        for (const Binding& b : effect.emitters[i].bindings)
+            if (const Param* p = findParam(effect, b.param); p && !findParam(part, b.param)) part.params.push_back(*p);
+    }
+    return write(part);
+}
+
+int pasteEmitters(Effect& effect, std::string_view text, size_t before) {
+    Effect part;
+    if (text.find("@format effect ") == std::string_view::npos || !parse(text, part) || part.emitters.empty()) return -1;
+    before = std::min(before, effect.emitters.size());
+    std::vector<std::pair<std::string, std::string>> renamed;
+    size_t place = before;
+    for (Emitter& e : part.emitters) {
+        const std::string name = freeEmitterName(effect, e.name);
+        renamed.emplace_back(e.name, name);
+        e.name = name;
+        effect.emitters.insert(effect.emitters.begin() + static_cast<std::ptrdiff_t>(place++), e);
+    }
+    for (size_t i = before; i < place; ++i) // those that play each other still do
+        for (const auto& [was, name] : renamed)
+            if (effect.emitters[i].from == was) {
+                effect.emitters[i].from = name;
+                break;
+            }
+    for (Param& p : part.params)
+        if (!findParam(effect, p.name)) effect.params.push_back(std::move(p));
+    return static_cast<int>(before);
 }
 
 bool validName(std::string_view name) {
@@ -760,6 +945,15 @@ bool validName(std::string_view name) {
     for (const char c : name)
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
     return true;
+}
+
+bool validEffectName(std::string_view name) {
+    for (;;) {
+        const size_t slash = name.find('/');
+        if (!validName(name.substr(0, slash))) return false;
+        if (slash == std::string_view::npos) return true;
+        name = name.substr(slash + 1);
+    }
 }
 
 std::string freeEmitterName(const Effect& effect, std::string_view base) {

@@ -504,6 +504,51 @@ void limits() {
     CHECK(cost.endless && cost.particles >= 49 && cost.particles <= 51 && std::fabs(cost.seconds - 1.5f) < 1e-4f);
 }
 
+// An effect that starts from another one
+void bases() {
+    const std::string head = std::string("# ") + mkfx::kHeader + "\n@format effect 2\n";
+    std::vector<std::pair<std::string, std::string>> files = {
+        {"fire", head + "param heat 1 0 2\npriority 3\n\nemitter smoke\n  blend alpha\n\nemitter flames\n  count 50 * heat\n  speed 7\n\nemitter sparks\n  count 5\n"},
+        {"a", head + "base b\n"}, {"b", head + "base a\n"},
+        {"fire/blue", head + "base fire\n\nemitter flames\n  color #4080FF\n"},
+    };
+    const mkfx::FindBase find = [&](const std::string& name, std::string& text) {
+        for (const auto& [n, t] : files)
+            if (n == name) return text = t, true;
+        return false;
+    };
+    std::vector<mkfx::Problem> p;
+    mkfx::Effect fire, fx, back;
+    CHECK(mkfx::parse(files[0].second, fire, &p));
+    const std::string text = head + "tags hot big\nbase fire\nparam heat 2 0 2\ncap 40\ndrop smoke\norder sparks flames ring\n\n# taller\nemitter flames\n  speed 9\n\nemitter ring\n  shape ring\n";
+    CHECK(mkfx::parse(text, fx, &p, nullptr, find) && p.empty());
+    CHECK(fx.emitters.size() == 3 && fx.emitters[0].name == "sparks" && fx.emitters[1].name == "flames" && fx.emitters[2].name == "ring");
+    CHECK(fx.emitters[1].count == 50 && fx.emitters[1].speed == 9.0f && fx.priority == 3 && fx.cap == 40 && fx.params.size() == 1 && fx.params[0].value == 2.0f && fx.tags.size() == 2);
+    CHECK(mkfx::write(fx, &fire) == text); // only what differs from the base
+    CHECK(mkfx::baseOf(text) == "fire" && mkfx::baseOf(files[0].second).empty());
+    // Back to a default that the base doesn't have is written too
+    fx.emitters[1].speed = 4.0f, fx.priority = 0;
+    CHECK(mkfx::parse(mkfx::write(fx, &fire), back, &p, nullptr, find) && p.empty() && back == fx);
+    // A base with a base; and what can't be found, or never ends
+    CHECK(mkfx::parse(head + "base fire/blue\n", fx, &p, nullptr, find) && p.empty() && fx.emitters.size() == 3 && fx.emitters[1].color == mkfx::Gradient(mkfx::Color::rgb(0x40, 0x80, 0xFF)));
+    for (const char* bad : {"base a\nemitter x\n", "base gone\nemitter x\n", "emitter x\nbase fire\n", "base ../x\nemitter x\n", "base fire\ndrop nobody\n", "base fire\norder sparks nobody\n", "base fire\nspeed 3\n"}) {
+        p.clear();
+        CHECK(mkfx::parse(head + bad, fx, &p, nullptr, find) && p.size() == 1);
+    }
+    p.clear();
+    CHECK(mkfx::parse(head + "base gone\n\nemitter flames\n  speed 9\n", fx, &p, nullptr, find) && mkfx::write(fx) == head + "base gone\n\nemitter flames\n  speed 9\n"); // nothing lost
+    CHECK(mkfx::validEffectName("fire/torch-2") && !mkfx::validEffectName("/x") && !mkfx::validEffectName("x/") && !mkfx::validEffectName("a/../b"));
+
+    // The clipboard
+    mkfx::Effect to = effectOf("param heat 5\nemitter flames\nemitter last\n");
+    const std::string clip = mkfx::copyEmitters(fire, {1, 2});
+    CHECK(mkfx::pasteEmitters(to, clip, 1) == 1 && to.emitters.size() == 4 && to.emitters[1].name == "flames2" && to.emitters[1].count == 50 && to.emitters[2].name == "sparks");
+    CHECK(to.params.size() == 1 && to.params[0].value == 5.0f && mkfx::pasteEmitters(to, "hello", 0) == -1);
+    const mkfx::Effect pair = effectOf("emitter a\nemitter b\n  from a\n");
+    to = pair;
+    CHECK(mkfx::pasteEmitters(to, mkfx::copyEmitters(pair, {0, 1}), 2) == 2 && to.emitters[3].name == "b2" && to.emitters[3].from == "a2");
+}
+
 void cost() {
     mkfx::Effect fx;
     mkfx::Emitter& e = fx.emitters[0];
@@ -749,6 +794,7 @@ int main() {
     played();
     handles();
     limits();
+    bases();
     cost();
     presets();
     undoAfterSave();
