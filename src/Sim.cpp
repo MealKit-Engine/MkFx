@@ -7,7 +7,7 @@ namespace mkfx {
 namespace {
 
 constexpr float kTwoPi = 6.28318530718f;
-enum Mix : uint32_t { kMixSize = 1, kMixColor, kMixGravity, kMixDrag, kMixSpin }; // particleMix's `what`
+enum Mix : uint32_t { kMixSize = 1, kMixColor, kMixGravity, kMixDrag, kMixSpin, kMixCell, kMixShader, kMixAxis, kMixBeam }; // particleMix's `what`
 
 Vec3 operator-(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -17,6 +17,10 @@ Vec3 cross(Vec3 a, Vec3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.
 Quat conjugate(Quat q) { return {-q.x, -q.y, -q.z, q.w}; }
 bool turned(Quat q) { return !(q == Quat{}); }
 float length(Vec3 a) { return std::sqrt(dot(a, a)); }
+Vec3 normal(Vec3 a) {
+    const float len = length(a);
+    return len > 1e-9f ? a * (1.0f / len) : Vec3{};
+}
 Vec3 lerp(Vec3 a, Vec3 b, float t) { return a + (Vec3{b.x - a.x, b.y - a.y, b.z - a.z}) * t; }
 
 // A curve's value for one particle; the mix is worked out only when there are two curves
@@ -27,6 +31,7 @@ V valueOf(const Track<V>& track, const Particle& p, float life, uint32_t what) {
 
 constexpr float kMaxLateStep = 1.0f / 30.0f; // a particle due longer ago than kLongLate moves up to now in steps of this
 constexpr float kLongLate = 0.1f;
+constexpr float kBeamShake = 9.0f;           // how often a second a beam's jitter changes
 constexpr float kRestSpeed = 0.15f;          // m/s into a surface: slower, and a particle lies still on it instead of bouncing
 
 Vec3 directionOf(const Emitter& e) {
@@ -120,16 +125,20 @@ void Simulation::set(uint32_t index, const Effect& value) {
     slot.emitters.clear();
     for (const Emitter& e : value.emitters) slot.emitters.push_back(resolved(e, value.params));
     slot.played.assign(count, 0);
+    slot.gpu.assign(count, 0);
     for (auto& of : slot.children) of.assign(count, {});
     for (size_t i = 0; i < count; ++i) {
         const int source = sourceOf(value, i);
         if (source >= 0) slot.children[static_cast<size_t>(value.emitters[i].when)][static_cast<size_t>(source)].push_back(static_cast<uint32_t>(i));
         else slot.played[i] = value.emitters[i].from.empty();
+        slot.gpu[i] = value.emitters[i].gpu == YesNo::Yes && !gpuProblem(value, i);
     }
     for (Instance& instance : m_instances) {
         if (!instance.used || instance.effect != index) continue;
         instance.rateDebt.resize(count);
         instance.distanceDebt.resize(count);
+        for (size_t i = count; i < instance.gpu.size(); ++i) instance.alive -= instance.gpu[i].left > 0.0f;
+        if (!instance.gpu.empty()) instance.gpu.resize(count);
         if (!instance.params.empty()) { // its own values stay, by name
             std::vector<Param> params = value.params;
             for (Param& p : params)
@@ -232,6 +241,10 @@ void Simulation::setStrength(Handle handle, float strength) {
     if (Instance* instance = find(handle)) instance->strength = std::clamp(strength, 0.0f, 1.0f);
 }
 
+void Simulation::aim(Handle handle, Vec3 target) {
+    if (Instance* instance = find(handle)) instance->target = target, instance->aimed = true;
+}
+
 bool Simulation::setParam(Handle handle, std::string_view name, float value) {
     Instance* instance = find(handle);
     if (!instance) return false;
@@ -281,6 +294,7 @@ void Simulation::remove(Handle handle) {
     });
     m_sorted = m_particles.size();
     instance->alive = 0;
+    instance->gpu.clear();
     instance->emitting = false;
     release(handle.index);
 }
@@ -413,13 +427,23 @@ uint32_t Simulation::room(uint32_t index, uint32_t count) {
 }
 
 // late: seconds between the moment the particles are due and now, so that nothing depends on the frame rate
-void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float late, const Origin& origin) {
+void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float late, const Origin& origin, uint32_t link) {
+    if (gpu && m_effects[m_instances[index].effect].gpu[emitter]) { // only counted here
+        Instance& instance = m_instances[index];
+        if (instance.gpu.empty()) instance.gpu.resize(emittersOf(instance).size());
+        Gpu& state = instance.gpu[emitter];
+        if (!state.births) state.before = instance.position;
+        state.births += std::min(count, kMaxGpuCount);
+        if (state.left <= 0.0f) ++instance.alive;
+        state.left = std::max(emittersOf(instance)[emitter].lifetime, 0.01f);
+        return;
+    }
     count = room(index, count);
     if (!count) return;
     Instance& instance = m_instances[index];
     Slot& slot = m_effects[instance.effect];
     const Emitter& e = emittersOf(instance)[emitter];
-    const bool seeded = hasRandomTracks(e);
+    const bool seeded = hasRandomTracks(e) || hasLook(e);
     const Vec3 dir = directionOf(e);
     const Mesh* mesh = e.shape == Shape::Mesh && meshes ? meshes(e.shapeMesh) : nullptr;
     Vec3 u, w;
@@ -495,6 +519,8 @@ void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float la
         if (seeded) p.seed = m_rng.next(); // only then: an effect without "a | b" keeps the numbers it had in format 1
         p.instance = index;
         p.emitter = emitter;
+        p.id = ++m_born;
+        p.link = link;
         p.order = (static_cast<uint64_t>(instance.play) << 32) | emitter;
         if (births) play(p, When::Birth, worldPosition(p), worldVelocity(p));
         if (late > 0.0f) {
@@ -522,7 +548,7 @@ void Simulation::play(const Particle& p, When when, Vec3 position, Vec3 velocity
         const Emitter& e = emittersOf(instance)[child];
         const uint32_t count = scaled(e.count, instance);
         if (!count) continue;
-        m_events.push_back({p.instance, child, {position, instance.rotation, velocity}, std::max(e.delay, 0.0f), count});
+        m_events.push_back({p.instance, child, {position, instance.rotation, velocity}, std::max(e.delay, 0.0f), count, p.id});
         ++instance.alive; // the play isn't over
     }
 }
@@ -541,7 +567,7 @@ void Simulation::playBirths(const Particle& p, float before) {
         const Vec3 at = worldPosition(p), v = worldVelocity(p);
         for (double k = first + 1.0; k <= last && k - first <= 256.0; k += 1.0) {
             const float late = static_cast<float>(std::max(to - k / perSecond, 0.0));
-            m_events.push_back({p.instance, child, {at - v * late, instance.rotation, v}, -late, 1});
+            m_events.push_back({p.instance, child, {at - v * late, instance.rotation, v}, -late, 1, p.id});
             ++instance.alive;
         }
     }
@@ -561,7 +587,7 @@ void Simulation::runEvents(float dt) {
         const std::vector<Event> running = std::move(m_running);
         for (const Event& event : running) {
             --m_instances[event.instance].alive;
-            if (event.emitter < emittersOf(m_instances[event.instance]).size()) emit(event.instance, event.emitter, event.count, -event.wait, event.origin);
+            if (event.emitter < emittersOf(m_instances[event.instance]).size()) emit(event.instance, event.emitter, event.count, -event.wait, event.origin, event.link);
         }
     }
 }
@@ -666,6 +692,12 @@ void Simulation::step(float dt) {
     for (uint32_t i = 0; i < m_instances.size() && m_live; ++i)
         if (m_instances[i].used && m_instances[i].emitting) emission(i, dt, false);
     runEvents(dt);
+    for (Instance& instance : m_instances)
+        for (Gpu& state : instance.gpu) {
+            if (state.left <= 0.0f) continue;
+            state.dt += dt;
+            if ((state.left -= dt) <= 0.0f && instance.used) --instance.alive;
+        }
     for (uint32_t i = 0; i < m_instances.size(); ++i) {
         m_instances[i].before = m_instances[i].position;
         release(i);
@@ -677,10 +709,95 @@ void Simulation::step(float dt) {
 
 void Simulation::draw(std::vector<Drawn>& out) const { draw(out, nullptr); }
 
+// What an emitter that hasLook adds to its particles, out[from..to): cells, axes, and the pieces that a ribbon or beam is made of
+void Simulation::drawRun(std::vector<Drawn>& out, size_t from, size_t to, const Emitter& e) const {
+    // Filled by drawOne: look, life, random, axis (the velocity, until now)
+    const size_t count = to - from;
+    if (e.draw == Draw::Ribbon) {
+        std::vector<Drawn> points(out.begin() + static_cast<std::ptrdiff_t>(from), out.end());
+        out.resize(from);
+        std::stable_sort(points.begin(), points.end(), [](const Drawn& a, const Drawn& b) { return a.rotation < b.rotation; }); // drawOne put the link there
+        for (size_t begin = 0; begin < count;) {
+            size_t end = begin + 1;
+            while (end < count && points[end].rotation == points[begin].rotation) ++end;
+            float total = 0.0f;
+            for (size_t i = begin + 1; i < end; ++i) total += length(points[i].position - points[i - 1].position);
+            const float picture = e.pictureLength > 0.0f ? e.pictureLength : std::max(total, 1e-6f);
+            float along = 0.0f;
+            const auto way = [&](size_t i) { return normal(points[std::min(i + 1, end - 1)].position - points[i > begin ? i - 1 : begin].position); };
+            for (size_t i = begin; i + 1 < end; ++i) {
+                const Drawn &a = points[i], &b = points[i + 1];
+                const float len = length(b.position - a.position);
+                if (len < 1e-5f) continue; // born at the same place
+                Drawn d = a;
+                d.position = lerp(a.position, b.position, 0.5f);
+                d.axis = (b.position - a.position) * 0.5f;
+                d.sizeEnd = b.size, d.colorEnd = b.color;
+                d.segment = true;
+                d.startWay = way(i), d.endWay = way(i + 1);
+                d.rotation = 0.0f;
+                const float v = std::fmod(along / picture, 1.0f); // up along the band: the picture's bottom is at its start
+                d.cell[0] = 0.0f, d.cell[1] = 1.0f - v - len / picture, d.cell[2] = 1.0f, d.cell[3] = 1.0f - v;
+                along += len;
+                out.push_back(d);
+            }
+            begin = end;
+        }
+        return;
+    }
+    if (e.draw != Draw::Beam) {
+        if (e.sort == Sort::Distance && m_hasEye) {
+            const auto far = [&](const Drawn& d) {
+                const Vec3 way = d.position - m_eye;
+                return dot(way, way);
+            };
+            std::stable_sort(out.begin() + static_cast<std::ptrdiff_t>(from), out.end(), [&](const Drawn& a, const Drawn& b) { return far(a) > far(b); });
+        }
+        return;
+    }
+    std::vector<Drawn> beams(out.begin() + static_cast<std::ptrdiff_t>(from), out.end());
+    out.resize(from);
+    const uint32_t parts = std::clamp(e.beamParts, 1u, 64u);
+    for (const Drawn& beam : beams) {
+        const Vec3 target = beam.axis; // drawOne put it there
+        Vec3 u, v;
+        const Vec3 line = target - beam.position;
+        const float len = length(line);
+        if (len < 1e-4f) continue;
+        across(line * (1.0f / len), u, v);
+        const float picture = e.pictureLength > 0.0f ? e.pictureLength : len;
+        const auto point = [&](uint32_t i) {
+            const float t = static_cast<float>(i) / static_cast<float>(parts);
+            const Vec3 at = lerp(beam.position, target, t);
+            if (e.beamNoise <= 0.0f || i == 0 || i == parts) return at;
+            // Between two shapes of the jitter, smoothly
+            const float time = beam.rotation * kBeamShake, whole = std::floor(time), mix = eased(Ease::Smooth, time - whole);
+            const auto stray = [&](uint32_t what) {
+                const int32_t seed = static_cast<int32_t>(beam.random * 8388608.0f), shape = static_cast<int32_t>(whole);
+                return lattice(static_cast<int32_t>(i), shape, seed, what) * (1.0f - mix) + lattice(static_cast<int32_t>(i), shape + 1, seed, what) * mix;
+            };
+            const float amount = e.beamNoise * std::min(1.0f, 4.0f * std::min(t, 1.0f - t));
+            return at + u * (stray(kMixBeam) * amount) + v * (stray(kMixBeam + 1) * amount);
+        };
+        for (uint32_t i = 0; i < parts; ++i) {
+            const Vec3 a = point(i), b = point(i + 1);
+            Drawn d = beam;
+            d.position = lerp(a, b, 0.5f);
+            d.axis = (b - a) * 0.5f;
+            d.segment = true;
+            d.startWay = normal(b - point(i ? i - 1 : 0)), d.endWay = normal(point(std::min(i + 2, parts)) - a);
+            d.rotation = 0.0f;
+            const float v0 = std::fmod(static_cast<float>(i) / static_cast<float>(parts) * len / picture, 1.0f);
+            d.cell[0] = 0.0f, d.cell[1] = 1.0f - v0 - len / static_cast<float>(parts) / picture, d.cell[2] = 1.0f, d.cell[3] = 1.0f - v0;
+            out.push_back(d);
+        }
+    }
+}
+
 uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3, float)>& visible) const {
     out.reserve(out.size() + m_particles.size());
     uint32_t hidden = 0;
-    const auto drawOne = [&](const Particle& p, const Emitter& e) {
+    const auto drawOne = [&](const Particle& p, const Emitter& e, bool look) {
         const float life = std::clamp(p.age / p.lifetime, 0.0f, 1.0f);
         Drawn d;
         d.position = e.space == Space::Local ? worldPosition(p) : p.position;
@@ -690,6 +807,47 @@ uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3
         d.softness = e.softness;
         d.softDepth = e.softDepth;
         d.blend = e.blend;
+        if (look) {
+            d.look = &e;
+            d.sizeEnd = d.size, d.colorEnd = d.color;
+            d.life = life, d.random = particleMix(p.seed, kMixShader);
+            const Instance& instance = m_instances[p.instance];
+            switch (e.draw) {
+            case Draw::Stretched: {
+                const Vec3 v = worldVelocity(p);
+                const float speed = length(v);
+                if (speed > 1e-4f) d.axis = v * ((d.size * 0.5f + speed * std::max(e.stretch, 0.0f) * 0.5f) / speed);
+                break;
+            }
+            case Draw::Ribbon: d.rotation = static_cast<float>(p.link & 0xFFFFFFu); break; // drawRun joins those of one link
+            case Draw::Beam:
+                d.axis = instance.aimed ? instance.target : instance.position + rotate(instance.rotation, e.beamTo);
+                d.rotation = p.age;
+                break;
+            case Draw::Mesh: { // it tumbles about an axis of its own
+                const float z = particleMix(p.seed, kMixAxis) * 2.0f - 1.0f, a = particleMix(p.seed, kMixAxis + 16) * kTwoPi, r = std::sqrt(std::max(1.0f - z * z, 0.0f));
+                const float s = std::sin(p.rotation * 0.5f);
+                d.turn = {r * std::cos(a) * s, r * std::sin(a) * s, z * s, std::cos(p.rotation * 0.5f)};
+                break;
+            }
+            case Draw::Sprite:
+            case Draw::Distortion: break;
+            }
+            const uint32_t columns = std::clamp(e.columns, 1u, 64u), cells = columns * std::clamp(e.rows, 1u, 64u);
+            if (cells > 1 && !e.texture.empty() && e.draw <= Draw::Stretched) {
+                const bool random = e.frameStart == FrameStart::Random, around = random || e.fps > 0.0f;
+                float cell = e.fps > 0.0f ? p.age * e.fps : life * static_cast<float>(cells) * 0.9999f;
+                if (random) cell += particleMix(p.seed, kMixCell) * static_cast<float>(cells);
+                const uint32_t first = static_cast<uint32_t>(cell) % cells, second = around ? (first + 1) % cells : std::min(first + 1, cells - 1);
+                const auto place = [&](uint32_t i, float* to) {
+                    const float w = 1.0f / static_cast<float>(columns), h = static_cast<float>(columns) / static_cast<float>(cells);
+                    to[0] = static_cast<float>(i % columns) * w, to[1] = static_cast<float>(i / columns) * h;
+                    to[2] = to[0] + w, to[3] = to[1] + h;
+                };
+                place(first, d.cell), place(second, d.next);
+                if (e.frameBlend == YesNo::Yes) d.cellMix = cell - std::floor(cell);
+            }
+        }
         out.push_back(d);
     };
     for (size_t i = 0; i < m_particles.size();) { // one play after another: `order` starts with the play
@@ -697,21 +855,84 @@ uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3
         const std::vector<Emitter>& emitters = emittersOf(instance);
         const size_t start = out.size();
         size_t end = i;
-        for (; end < m_particles.size() && m_particles[end].instance == m_particles[i].instance; ++end) drawOne(m_particles[end], emitters[m_particles[end].emitter]);
+        while (end < m_particles.size() && m_particles[end].instance == m_particles[i].instance) { // one emitter after another
+            const uint32_t emitter = m_particles[end].emitter;
+            const Emitter& e = emitters[emitter];
+            const bool look = hasLook(e);
+            const size_t run = out.size();
+            for (; end < m_particles.size() && m_particles[end].instance == m_particles[i].instance && m_particles[end].emitter == emitter; ++end) drawOne(m_particles[end], e, look);
+            if (look || e.sort == Sort::Distance) drawRun(out, run, out.size(), e);
+        }
         i = end;
         if (!visible) continue;
         Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
         for (size_t k = start; k < out.size(); ++k) {
-            const Vec3 at = out[k].position;
-            const float half = out[k].size * 0.70711f; // the square's corner, turned any way
-            lo = {std::min(lo.x, at.x - half), std::min(lo.y, at.y - half), std::min(lo.z, at.z - half)};
-            hi = {std::max(hi.x, at.x + half), std::max(hi.y, at.y + half), std::max(hi.z, at.z + half)};
+            const Drawn& d = out[k];
+            const Vec3 at = d.position;
+            // The square's corner, turned any way; a model may be bigger than its size says
+            const float half = std::max(d.size, d.sizeEnd) * (d.look && d.look->draw == Draw::Mesh ? 2.0f : 0.70711f);
+            const Vec3 reach{half + std::fabs(d.axis.x), half + std::fabs(d.axis.y), half + std::fabs(d.axis.z)};
+            lo = {std::min(lo.x, at.x - reach.x), std::min(lo.y, at.y - reach.y), std::min(lo.z, at.z - reach.z)};
+            hi = {std::max(hi.x, at.x + reach.x), std::max(hi.y, at.y + reach.y), std::max(hi.z, at.z + reach.z)};
         }
-        if (visible(lerp(lo, hi, 0.5f), length(hi - lo) * 0.5f)) continue;
+        if (start == out.size() || visible(lerp(lo, hi, 0.5f), length(hi - lo) * 0.5f)) continue;
         hidden += static_cast<uint32_t>(out.size() - start);
         out.resize(start);
     }
     return hidden;
+}
+
+void Simulation::lights(std::vector<Light>& out, size_t most) const {
+    const size_t start = out.size();
+    const uint32_t* instance = nullptr;
+    const std::vector<Emitter>* emitters = nullptr;
+    for (const Particle& p : m_particles) {
+        if (!instance || *instance != p.instance) instance = &p.instance, emitters = &emittersOf(m_instances[p.instance]);
+        const Emitter& e = (*emitters)[p.emitter];
+        if (!(e.light > 0.0f) || !(e.lightRange > 0.0f)) continue;
+        const Color color = valueOf(e.color, p, std::clamp(p.age / p.lifetime, 0.0f, 1.0f), kMixColor);
+        const float strength = e.light * static_cast<float>(color.a()) / 255.0f;
+        if (strength > 0.0f) out.push_back({worldPosition(p), e.lightRange, strength, color});
+    }
+    if (out.size() - start <= most) return;
+    const auto stronger = [](const Light& a, const Light& b) { return a.strength * a.range > b.strength * b.range; };
+    std::stable_sort(out.begin() + static_cast<std::ptrdiff_t>(start), out.end(), stronger);
+    out.resize(start + most);
+}
+
+void Simulation::takeGpu(std::vector<GpuEmitter>& out) {
+    for (Instance& instance : m_instances) {
+        if (!instance.used) continue;
+        for (size_t i = 0; i < instance.gpu.size(); ++i) {
+            Gpu& state = instance.gpu[i];
+            if (state.left <= 0.0f) continue;
+            const Emitter& e = emittersOf(instance)[i];
+            GpuEmitter g;
+            g.key = (static_cast<uint64_t>(instance.play) << 32) | i;
+            g.emitter = &e;
+            g.position = instance.position, g.before = state.before;
+            g.velocity = instance.velocity * e.inherit;
+            g.rotation = instance.rotation;
+            g.dt = state.dt;
+            g.time = static_cast<float>(std::fmod(instance.time, 4096.0));
+            g.firstBirth = state.taken, g.births = state.births - state.taken;
+            g.capacity = gpuCapacity(e);
+            out.push_back(g);
+            state.taken = state.births, state.dt = 0.0f, state.before = instance.position;
+        }
+    }
+}
+
+uint32_t gpuCapacity(const Emitter& e) {
+    constexpr double kFast = 20.0; // m/s, for `distance`
+    const double life = std::max(static_cast<double>(e.lifetime), 0.01), duration = std::max(static_cast<double>(e.duration), 0.01);
+    double round = e.count;
+    for (const Burst& burst : e.bursts) round += burst.count;
+    const bool loop = e.loop == Loop::Yes;
+    const double most = round * (loop ? std::ceil(life / duration) + 1.0 : 1.0) + (e.rate + e.distance * kFast) * (loop ? life : std::min(life, duration)) * 1.05 + 1.0;
+    uint32_t room = 256;
+    while (room < most && room < kMaxGpuCount) room *= 2;
+    return room;
 }
 
 void Simulation::clear() {
@@ -753,6 +974,11 @@ Cost measureCost(const Effect& effect) {
     const float height = 2.0f * kCostDistance * std::tan(3.14159265f / 6.0f), screen = height * height * 16.0f / 9.0f;
     Cost cost;
     Simulation sim;
+    double thousands = 0.0; // of emitters for the graphics card: fewer are measured and counted up
+    for (size_t i = 0; i < effect.emitters.size(); ++i)
+        if (effect.emitters[i].gpu == YesNo::Yes && !gpuProblem(effect, i)) thousands += gpuCapacity(resolved(effect.emitters[i], effect.params));
+    const float part = static_cast<float>(std::min(1.0, kMaxParticles * 0.5 / std::max(thousands, 1.0)));
+    sim.setQuality(part);
     std::vector<Drawn> drawn;
     cost.endless = loops(effect);
     const uint32_t index = sim.add(effect);
@@ -765,9 +991,13 @@ Cost measureCost(const Effect& effect) {
         drawn.clear();
         sim.draw(drawn);
         float area = 0.0f;
-        for (const Drawn& d : drawn) area += std::min(d.size * d.size, screen); // the renderer draws the whole square
+        for (const Drawn& d : drawn) { // the renderer draws the whole square
+            const float along = length(d.axis) * 2.0f;
+            area += std::min(along > 0.0f ? along * (d.size + d.sizeEnd) * 0.5f : d.size * d.size, screen);
+        }
+        area /= part;
         if (area / screen > cost.screens) cost.screens = area / screen, cost.worstAt = static_cast<float>(i) * kStep;
-        cost.particles = std::max(cost.particles, static_cast<uint32_t>(drawn.size()));
+        cost.particles = std::max(cost.particles, static_cast<uint32_t>(static_cast<float>(sim.particles().size()) / part + 0.5f));
         sim.step(kStep);
         cost.seconds = static_cast<float>(i + 1) * kStep;
     }

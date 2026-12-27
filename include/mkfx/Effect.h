@@ -92,7 +92,13 @@ float sample(const Curve& curve, float at, float mix);
 Color sample(const Gradient& gradient, float at, float mix);
 uint32_t mixColor(Color a, Color b, float t); // per channel in sRGB bytes
 
-enum class Blend : uint32_t { Add, Alpha };
+enum class Blend : uint32_t { Add, Alpha, Multiply };
+// What a particle is drawn as. Ribbon: a band through the particles in the order of their birth (those of one particle's `from` emitter make a band each).
+// Beam: a line from each particle to a point. Distortion: it bends the picture behind it
+enum class Draw : uint32_t { Sprite, Stretched, Ribbon, Beam, Mesh, Distortion };
+enum class Sort : uint32_t { Birth, Distance };
+enum class FrameStart : uint32_t { First, Random };
+enum class YesNo : uint32_t { No, Yes };
 // Where particles start. All but the sphere lie across Emitter::direction: a cone's disc, a ring's circle
 enum class Shape : uint32_t { Sphere, Cone, Box, Ring, Edge, Mesh };
 enum class Loop : uint32_t { No, Yes };
@@ -118,6 +124,7 @@ struct Binding {
 struct Emitter {
     std::string name = "main";
     // Emission
+    YesNo gpu = YesNo::No; // moved by the graphics card where the game can (Simulation::gpu, gpuProblem)
     uint32_t count = 24; // at the start (of every round, when it loops)
     float delay = 0.0f;
     float rate = 0.0f;     // per second, for `duration`
@@ -153,12 +160,32 @@ struct Emitter {
     float floor = 0.0f; // Collide::Floor: its height above the effect
     float bounce = 0.4f, friction = 0.2f, hitLoss = 0.0f;
     // Look
+    Draw draw = Draw::Sprite;
+    float stretch = 0.05f;    // Stretched: seconds of its way
+    Vec3 beamTo{0.0f, 3.0f, 0.0f}; // Beam: from the effect's place, until the game says another (Simulation::aim)
+    float beamNoise = 0.0f;   // Beam: how far it strays (m)
+    uint32_t beamParts = 12;
+    std::string model;        // Mesh: a model's file; size 1 is the model as it is
+    float distort = 0.03f;    // Distortion: share of the screen height; below 0 it pulls in
+    float distortRing = 0.0f; // Distortion: 0 the whole disc, else a ring this share of its radius wide
+    float distortWobble = 0.0f;
+    std::string texture;      // a picture's file
+    uint32_t columns = 1, rows = 1; // cells of a flipbook, row by row
+    float fps = 0.0f;         // cells per second; 0: all of them once over the life
+    YesNo frameBlend = YesNo::No;
+    FrameStart frameStart = FrameStart::First;
+    float pictureLength = 0.0f; // Ribbon and Beam: meters of one picture along it (0: one over all of it)
+    YesNo lit = YesNo::No;
+    std::string shader;       // assets/shaders/<name>.particle.hlsl
     Curve size{{0.0f, 0.25f}, {1.0f, 0.05f}};
     Gradient color{{0.0f, Color::rgb(255, 220, 140)}, {1.0f, Color::rgb(255, 80, 20, 0)}};
     float softness = 0.6f;
     float softDepth = 0.0f;
     Curve spin{0.0f};
     Blend blend = Blend::Add;
+    Sort sort = Sort::Birth;
+    float light = 0.0f; // each particle gives light: strength
+    float lightRange = 3.0f;
 
     std::vector<Binding> bindings;
     std::string comment; // "# ..." lines of the file about this emitter, kept when it is saved (written above the block)
@@ -220,6 +247,8 @@ bool shown(const Emitter& emitter, const Field& field); // by showIf: an inspect
 bool bindable(const Field& field, bool colorParam); // can this field be multiplied by such a parameter?
 
 inline constexpr uint32_t kMaxCount = 16384; // the most particles alive, of all effects together (render::kMaxParticlesPerFrame)
+inline constexpr uint32_t kMaxGpuCount = 262144; // of one emitter with `gpu yes` (render::kMaxGpuParticles)
+inline constexpr const char* kShaderSuffix = ".particle.hlsl"; // Emitter::shader: assets/shaders/<name> and this
 
 inline constexpr const char* kFormatKind = "effect";
 inline constexpr uint32_t kFormatVersion = 2;
@@ -265,6 +294,17 @@ bool validEffectName(std::string_view name);
 // see sourceMissing)
 int sourceOf(const Effect& effect, size_t emitter);
 bool sourceMissing(const Effect& effect, size_t emitter);
+// Why the graphics card can't move this emitter's particles, although it says `gpu yes`: the processor does then. Null: it can, or it isn't asked to
+const char* gpuProblem(const Effect& effect, size_t emitter);
+// Does it need more than round quads (render::Particle)? Then its Drawn say more
+bool hasLook(const Emitter& emitter);
+// Files of assets that the effect uses (pictures, models, shaders), each once: what a tool looks for and a build takes along
+struct UsedFile {
+    std::string file; // relative to assets
+    size_t emitter = 0;
+    const char* field = "";
+};
+std::vector<UsedFile> usedFiles(const Effect& effect);
 // Renames an emitter, also where another says `from` it
 void renameEmitter(Effect& effect, size_t emitter, const std::string& name);
 

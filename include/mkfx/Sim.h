@@ -59,6 +59,7 @@ struct Particle {
     float rotation = 0.0f, turn = 1.0f; // turn: the spin's sign
     uint32_t seed = 0;                  // for "a | b" values
     uint32_t instance = 0, emitter = 0;
+    uint32_t id = 0, link = 0;          // link: the id of the particle that played its emitter (a ribbon joins those of one link)
     uint64_t order = 0; // which play and which of its emitters: the drawing order
 };
 
@@ -68,6 +69,35 @@ struct Drawn {
     float size = 0.0f, rotation = 0.0f, softness = 0.0f, softDepth = 0.0f;
     Color color;
     Blend blend = Blend::Add;
+    // Only for an emitter that hasLook: valid until the simulation changes
+    const Emitter* look = nullptr;
+    Vec3 axis;            // half of the way from its start to its end (stretched, ribbon, beam); 0: it faces the camera
+    float sizeEnd = 0.0f; // size and color are at the start then
+    Color colorEnd;
+    bool segment = false; // a piece of a ribbon or beam, which goes this way at its start and its end
+    Vec3 startWay, endWay;
+    float cell[4] = {0, 0, 1, 1}, next[4] = {0, 0, 1, 1}; // left, top, right, bottom in the picture; cellMix: how far on to the next one
+    float cellMix = 0.0f;
+    float life = 0.0f, random = 0.0f; // 0..1
+    Quat turn;            // Draw::Mesh
+};
+
+// A light that a particle gives
+struct Light {
+    Vec3 position;
+    float range = 0.0f, strength = 0.0f; // strength: with the color's alpha in it
+    Color color;
+};
+
+// An emitter whose particles the graphics card has: what is new since the last time it was asked for
+struct GpuEmitter {
+    uint64_t key = 0; // this play's emitter
+    const Emitter* emitter = nullptr; // valid until the simulation changes
+    Vec3 position, before, velocity;
+    Quat rotation;
+    float dt = 0.0f, time = 0.0f;
+    uint32_t births = 0, firstBirth = 0; // born before these
+    uint32_t capacity = 0; // room for all that live at once
 };
 
 // All live particles of a set of effects. Effects are added once and played by number; setting one again (hot reload, an edit in MkFx)
@@ -90,6 +120,7 @@ public:
     void move(Handle handle, Vec3 position, Quat rotation);
     void place(Handle handle, Vec3 position, Quat rotation); // jumps there: nothing is born on the way
     void setStrength(Handle handle, float strength);
+    void aim(Handle handle, Vec3 target); // where its beams end, in the world
     // An effect's parameter, for this play only. False: the effect has no such number (color)
     bool setParam(Handle handle, std::string_view name, float value);
     bool setParam(Handle handle, std::string_view name, Color value);
@@ -103,6 +134,11 @@ public:
     // Finds the model of a Shape::Mesh by its file name. Null: such an emitter uses a sphere. Kept: the pointer has to stay valid
     std::function<const Mesh*(const std::string&)> meshes;
 
+    // The host moves the particles of `gpu yes` emitters on the graphics card (takeGpu). Without it they are like any others, kMaxParticles in all
+    bool gpu = false;
+    // All live emitters of that kind, with what happened since the last call
+    void takeGpu(std::vector<GpuEmitter>& out);
+
     // Fewer particles for effects far from the viewer (Effect::reachFull) and at a low quality (0..1 of the counts). Both act on what is born
     void setViewer(Vec3 eye) { m_eye = eye, m_hasEye = true; }
     void setQuality(float share) { m_quality = share < 0.0f ? 0.0f : share > 1.0f ? 1.0f : share; }
@@ -111,6 +147,8 @@ public:
     void draw(std::vector<Drawn>& out) const;
     // The same, leaving out plays whose sphere (all their particles, half sizes included) `visible` refuses. Returns how many particles that saved
     uint32_t draw(std::vector<Drawn>& out, const std::function<bool(Vec3 center, float radius)>& visible) const;
+    // The strongest lights of particles, at most `most`
+    void lights(std::vector<Light>& out, size_t most) const;
     const Dropped& dropped() const { return m_dropped; }
     void clear();
     const std::vector<Particle>& particles() const { return m_particles; }
@@ -122,7 +160,14 @@ private:
         std::vector<Emitter> emitters; // value's, with the parameters multiplied in
         std::vector<std::vector<uint32_t>> children[3]; // [When][emitter]: the emitters its particles play
         std::vector<char> played;      // by the effect itself
+        std::vector<char> gpu;         // could be moved by the graphics card
         uint32_t alive = 0;            // particles of all its plays
+    };
+    struct Gpu {
+        uint32_t births = 0, taken = 0;
+        float dt = 0.0f;       // since the last takeGpu
+        float left = 0.0f;     // seconds until the last one is gone
+        Vec3 before;           // the place at the last takeGpu
     };
     // One play, kept until its last particle is gone
     struct Instance {
@@ -137,6 +182,9 @@ private:
         std::vector<Param> params;     // its own values, empty: the effect's
         std::vector<Emitter> emitters; // for its own params
         std::vector<double> rateDebt, distanceDebt; // the part of a particle that is due, per emitter
+        std::vector<Gpu> gpu;          // per emitter, empty: none was needed
+        Vec3 target;                   // aim
+        bool aimed = false;
     };
     // Where and how a batch of particles starts, in the world
     struct Origin {
@@ -150,6 +198,7 @@ private:
         Origin origin;
         float wait; // until its delay is over; below 0: due that long ago
         uint32_t count;
+        uint32_t link; // the particle
     };
 
     Instance* find(Handle handle);
@@ -160,7 +209,7 @@ private:
     float share(const Instance& instance) const; // of the counts: strength, distance and quality
     uint32_t scaled(uint32_t count, const Instance& instance) const;
     Origin originOf(const Instance& instance, float along) const; // along: 0 one step ago, 1 now
-    void emit(uint32_t instance, uint32_t emitter, uint32_t count, float late, const Origin& origin);
+    void emit(uint32_t instance, uint32_t emitter, uint32_t count, float late, const Origin& origin, uint32_t link = 0);
     void emission(uint32_t instance, float dt, bool first);
     uint32_t room(uint32_t instance, uint32_t count);
     void play(const Particle& p, When when, Vec3 position, Vec3 velocity);
@@ -172,6 +221,7 @@ private:
     Vec3 worldPosition(const Particle& p) const;
     Vec3 worldVelocity(const Particle& p) const;
     void move(Particle& p, const Emitter& e, const Instance& instance, float dt);
+    void drawRun(std::vector<Drawn>& out, size_t from, size_t to, const Emitter& e) const;
     void collide(Particle& p, const Emitter& e, const Instance& instance, Vec3 from);
 
     Pcg32 m_rng;
@@ -182,7 +232,7 @@ private:
     std::vector<Particle> m_particles; // by order, then by birth
     size_t m_sorted = 0;               // the first of them that are in order; the ones after were just born
     std::vector<Event> m_events, m_running;
-    uint32_t m_plays = 0;
+    uint32_t m_plays = 0, m_born = 0;
     Vec3 m_eye;
     bool m_hasEye = false;
     float m_quality = 1.0f;
@@ -191,6 +241,8 @@ private:
 
 // A particle's fixed mix (0..1) for one of its "a | b" values; what: any number per value
 float particleMix(uint32_t seed, uint32_t what);
+// Room for all particles of an emitter that live at once
+uint32_t gpuCapacity(const Emitter& emitter);
 
 // What one play at full strength asks of the game. Particles are cheap to move; the pixels they cover on top of each other are what
 // slows a frame down, so that is counted in screens: 1.0 = every pixel of the screen drawn once

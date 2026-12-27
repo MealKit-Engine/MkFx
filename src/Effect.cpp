@@ -207,7 +207,8 @@ constexpr Range kRanges[] = {
     {"count", 0.0f, static_cast<float>(kMaxParticles)}, {"rate", 0.0f, kNoLimit}, {"distance", 0.0f, kNoLimit}, {"duration", 0.01f, kNoLimit},
     {"prewarm", 0.0f, kMaxPrewarm}, {"noiseSize", 0.01f, kNoLimit}, {"bounce", 0.0f, 1.0f}, {"friction", 0.0f, 1.0f}, {"hitLoss", 0.0f, 1.0f}, {"delay", 0.0f, kNoLimit}, {"lifetime", 0.01f, kNoLimit}, {"lifetimeRandom", 0.0f, 1.0f},
     {"radius", 0.0f, kNoLimit}, {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"size", 0.0f, kNoLimit}, {"softness", 0.0f, 1.0f},
-    {"softDepth", 0.0f, 65.5f},
+    {"softDepth", 0.0f, 65.5f}, {"stretch", 0.0f, kNoLimit}, {"beamNoise", 0.0f, kNoLimit}, {"beamParts", 1.0f, 64.0f}, {"columns", 1.0f, 64.0f}, {"rows", 1.0f, 64.0f},
+    {"fps", 0.0f, kNoLimit}, {"pictureLength", 0.0f, kNoLimit}, {"distortRing", 0.0f, 1.0f}, {"distortWobble", 0.0f, 1.0f}, {"light", 0.0f, kNoLimit}, {"lightRange", 0.0f, kNoLimit},
     {"sizeStart", 0.0f, kNoLimit}, {"sizeEnd", 0.0f, kNoLimit}, {"sizeKeys", 0.0f, kNoLimit}, // format 1
 };
 
@@ -230,6 +231,7 @@ std::string rangeProblem(const Emitter& emitter, const Field& field, std::string
     case Kind::UInt: { // from the text: the field holds only the low 32 bits of a bigger number
         unsigned long long x = 0;
         std::from_chars(text.data(), text.data() + text.size(), x);
+        if (emitter.gpu == YesNo::Yes && std::string_view(field.key) == "count" && x <= kMaxGpuCount) return {};
         values.push_back(static_cast<float>(x));
         break;
     }
@@ -347,6 +349,7 @@ const std::vector<Field>& fields() {
     static const std::vector<Field> list = {
         MKFX_FIELD(from, Text, "Played by", "Another emitter: this one plays at each of its particles instead of with the effect", "Emission", 0, 0, false),
         {"when", Kind::Choice, "When", "The moment of the other emitter's particles that plays this one", "Emission", 0, 0, false, offsetof(Emitter, when), {"birth", "death", "collision"}, "from"},
+        MKFX_CHOICE(gpu, "On the graphics card", "Moved there, for thousands of particles (up to 262144). View only: they bounce off what the camera sees, and play no other emitters", "Emission", "no", "yes"),
         MKFX_FIELD(count, UInt, "Count", "Particles at full strength", "Emission", 0, 512, true),
         MKFX_FIELD(delay, Float, "Delay", "Starts this long after the effect (s)", "Emission", 0, 5, false),
         MKFX_FIELD(rate, Float, "Rate", "Particles per second while it runs", "Emission", 0, 200, false),
@@ -381,12 +384,33 @@ const std::vector<Field>& fields() {
         MKFX_FIELD_IF(bounce, Float, "Bounce", "Speed left after a hit (0 to 1)", "Motion", 0, 1, false, "collide"),
         MKFX_FIELD_IF(friction, Float, "Friction", "Speed along the surface lost at a hit (0 to 1)", "Motion", 0, 1, false, "collide"),
         MKFX_FIELD_IF(hitLoss, Float, "Life lost at a hit", "Share of its lifetime a particle loses at a hit (1: it is gone)", "Motion", 0, 1, false, "collide"),
+        MKFX_CHOICE(draw, "Draw as", "Sprite: faces the camera. Stretched: along its way. Ribbon: a band through the particles in the order they were born. Beam: a line to a point. Mesh: a model. Distortion: bends the picture behind it", "Look", "sprite", "stretched", "ribbon", "beam", "mesh", "distortion"),
+        MKFX_FIELD_IF(stretch, Float, "Stretch", "As long as the way of this time (s)", "Look", 0, 0.3f, false, "draw", "stretched"),
+        MKFX_FIELD_IF(beamTo, Vec3, "Beam to", "Where the beam ends, from the effect's place (m). A game can aim it", "Look", -10, 10, false, "draw", "beam"),
+        MKFX_FIELD_IF(beamNoise, Float, "Beam jitter", "How far the beam strays from its line (m)", "Look", 0, 1, false, "draw", "beam"),
+        MKFX_FIELD_IF(beamParts, UInt, "Beam parts", "Pieces of the beam: more follow the jitter closer", "Look", 1, 64, false, "draw", "beam"),
+        MKFX_FIELD_IF(model, Text, "Model", "The model each particle is (a file under assets). Size 1 is as big as it is", "Look", 0, 0, false, "draw", "mesh"),
+        MKFX_FIELD_IF(distort, Float, "Bend", "How far it bends the picture (share of the screen's height, below 0: inward)", "Look", -0.1f, 0.1f, false, "draw", "distortion"),
+        MKFX_FIELD_IF(distortRing, Float, "Ring", "0: the whole disc, else a ring this share of its radius wide", "Look", 0, 1, false, "draw", "distortion"),
+        MKFX_FIELD_IF(distortWobble, Float, "Wobble", "Ripples instead of an even push, like hot air (0 to 1)", "Look", 0, 1, false, "draw", "distortion"),
+        MKFX_FIELD(texture, Text, "Picture", "An image (PNG under assets) instead of a round spot", "Look", 0, 0, false),
+        MKFX_FIELD_IF(columns, UInt, "Columns", "Cells of a flipbook beside each other", "Look", 1, 16, false, "texture"),
+        MKFX_FIELD_IF(rows, UInt, "Rows", "Cells of a flipbook below each other", "Look", 1, 16, false, "texture"),
+        MKFX_FIELD_IF(fps, Float, "Cells per second", "0: all cells once over the particle's life", "Look", 0, 60, false, "texture"),
+        {"frameBlend", Kind::Choice, "Blend cells", "Each cell fades into the next one", "Look", 0, 0, false, offsetof(Emitter, frameBlend), {"no", "yes"}, "texture"},
+        {"frameStart", Kind::Choice, "First cell", "Every particle starts at the first cell, or each at another one", "Look", 0, 0, false, offsetof(Emitter, frameStart), {"first", "random"}, "texture"},
+        MKFX_FIELD(pictureLength, Float, "Picture length", "Ribbons and beams: length of one picture along them (m, 0: one over all)", "Look", 0, 5, false),
+        MKFX_CHOICE(lit, "Lit", "Lit by the sun, the sky and point lights, like smoke; no: it shines by itself", "Look", "no", "yes"),
+        MKFX_FIELD(shader, Text, "Shader", "A shader of the project: assets/shaders/<name>.particle.hlsl", "Look", 0, 0, false),
         MKFX_FIELD(size, Curve, "Size", "Size (m)", "Look", 0, 3, false),
         MKFX_FIELD(color, Gradient, "Color", "Color and opacity", "Look", 0, 1, false),
         MKFX_FIELD(softness, Float, "Softness", "Edge softness (0 to 1)", "Look", 0, 1, false),
         MKFX_FIELD(softDepth, Float, "Soft depth", "Soft depth fade (m, 0: hard where it meets a surface)", "Look", 0, 2, false),
         MKFX_FIELD(spin, Curve, "Spin", "Spin (turns per second, random sign)", "Look", 0, 5, false),
-        MKFX_CHOICE(blend, "Blend", "How particles mix with what is behind them: add glows, alpha covers", "Look", "add", "alpha"),
+        MKFX_CHOICE(blend, "Blend", "How particles mix with what is behind them: add glows, alpha covers, multiply darkens", "Look", "add", "alpha", "multiply"),
+        MKFX_CHOICE(sort, "Sort", "What is in front: the ones born later, or the ones nearer to the camera", "Look", "birth", "distance"),
+        MKFX_FIELD(light, Float, "Light", "Each particle lights what is around it in its color (0: no). The game takes the strongest ones", "Look", 0, 5, false),
+        MKFX_FIELD_IF(lightRange, Float, "Light range", "How far the light reaches (m)", "Look", 0.1f, 15, false, "light"),
     };
     return list;
 }
@@ -428,6 +452,41 @@ void renameEmitter(Effect& effect, size_t emitter, const std::string& name) {
     const std::string before = std::exchange(effect.emitters[emitter].name, name);
     for (Emitter& e : effect.emitters)
         if (e.from == before) e.from = name;
+}
+
+const char* gpuProblem(const Effect& effect, size_t emitter) {
+    const Emitter& e = effect.emitters[emitter];
+    if (e.gpu != YesNo::Yes) return nullptr;
+    if (!e.from.empty()) return "it is played by another emitter";
+    for (const Emitter& other : effect.emitters)
+        if (other.from == e.name) return "its particles play another emitter";
+    if (e.draw != Draw::Sprite && e.draw != Draw::Stretched) return "only sprites and stretched particles can be drawn there";
+    if (e.shape == Shape::Mesh) return "particles can't start on a model there";
+    if (e.prewarm > 0.0f) return "it has a prewarm";
+    if (e.light > 0.0f) return "its particles give light";
+    if (e.sort == Sort::Distance) return "it is sorted by distance";
+    return nullptr;
+}
+
+bool hasLook(const Emitter& e) {
+    return e.draw != Draw::Sprite || !e.texture.empty() || e.lit == YesNo::Yes || !e.shader.empty() || e.blend == Blend::Multiply;
+}
+
+std::vector<UsedFile> usedFiles(const Effect& effect) {
+    std::vector<UsedFile> out;
+    const auto add = [&](const std::string& file, size_t emitter, const char* field) {
+        if (!file.empty() && std::none_of(out.begin(), out.end(), [&](const UsedFile& u) { return u.file == file; })) out.push_back({file, emitter, field});
+    };
+    for (size_t i = 0; i < effect.emitters.size(); ++i) {
+        const Emitter& e = effect.emitters[i];
+        if (e.shape == Shape::Mesh) add(e.shapeMesh, i, "shapeMesh");
+        if (e.draw == Draw::Mesh) add(e.model, i, "model");
+        else if (e.draw != Draw::Distortion) {
+            add(e.texture, i, "texture");
+            if (!e.shader.empty()) add("shaders/" + e.shader + kShaderSuffix, i, "shader");
+        }
+    }
+    return out;
 }
 
 bool bindable(const Field& field, bool colorParam) {
@@ -498,7 +557,7 @@ Emitter resolved(const Emitter& emitter, const std::vector<Param>& params) {
         switch (field->kind) {
         case Kind::UInt: {
             uint32_t& v = *static_cast<uint32_t*>(p);
-            v = static_cast<uint32_t>(std::clamp(static_cast<float>(v) * by + 0.5f, 0.0f, static_cast<float>(kMaxParticles)));
+            v = static_cast<uint32_t>(std::clamp(static_cast<float>(v) * by + 0.5f, 0.0f, static_cast<float>(kMaxGpuCount)));
             break;
         }
         case Kind::Float: *static_cast<float*>(p) *= by; break;
@@ -826,6 +885,9 @@ bool parseAt(std::string_view text, Effect& effect, std::vector<Problem>* proble
         const bool runs = e.rate > 0.0f || !e.bursts.empty() || e.distance > 0.0f;
         if (e.count == 0 && !runs) outOfRange->push_back({lineOf[i], "emitter " + e.name + " has no particles (count, rate, bursts and distance are all 0)"});
         if (e.shape == Shape::Mesh && e.shapeMesh.empty()) outOfRange->push_back({lineOf[i], "emitter " + e.name + " has the shape mesh but no shapeMesh"});
+        if (const char* why = gpuProblem(effect, i)) outOfRange->push_back({lineOf[i], "emitter " + e.name + " is not moved by the graphics card: " + why});
+        if (e.draw == Draw::Mesh && e.model.empty()) outOfRange->push_back({lineOf[i], "emitter " + e.name + " is drawn as mesh but has no model"});
+        if (!e.shader.empty() && !validName(e.shader)) outOfRange->push_back({lineOf[i], "'" + e.shader + "' can't name a shader (letters, digits, _ and -)"});
         if (!e.from.empty() && (!e.bursts.empty() || e.distance > 0.0f || e.loop == Loop::Yes || e.prewarm > 0.0f))
             outOfRange->push_back({lineOf[i], "emitter " + e.name + " is played by another: bursts, distance, loop and prewarm do nothing"});
         if (!e.from.empty() && e.rate > 0.0f && e.when != When::Birth) outOfRange->push_back({lineOf[i], "emitter " + e.name + ": a rate needs `when birth` (it follows a living particle)"});

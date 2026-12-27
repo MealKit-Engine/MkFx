@@ -815,6 +815,119 @@ void openBases() {
     CHECK(!followBases(circle));
 }
 
+// Looks beyond the round spot: what the renderer gets of each kind
+bool near(float a, float b, float off) { return std::fabs(a - b) <= off; }
+
+void looks() {
+    mkfx::Effect e;
+    std::vector<mkfx::Problem> problems, range;
+    const std::string text = "@format effect 2\n\nemitter flame\n  count 4\n  lifetime 1\n  lifetimeRandom 0\n  draw stretched\n  stretch 0.2\n  texture fx/flame.png\n  columns 4\n  rows 2\n"
+                             "  fps 8\n  frameBlend yes\n  lit yes\n  shader heat\n  blend multiply\n  sort distance\n  light 2\n  lightRange 5\n";
+    CHECK(mkfx::parse(text, e, &problems, &range) && problems.empty() && range.empty());
+    mkfx::Effect again;
+    CHECK(mkfx::parse(mkfx::write(e), again) && again == e);
+    CHECK(mkfx::hasLook(e.emitters[0]) && !mkfx::hasLook(mkfx::Emitter{}));
+    const std::vector<mkfx::UsedFile> files = mkfx::usedFiles(e);
+    CHECK(files.size() == 2 && files[0].file == "fx/flame.png" && files[1].file == "shaders/heat.particle.hlsl");
+
+    mkfx::Simulation sim;
+    e.emitters[0].drag = {0.0f}, e.emitters[0].gravity = {0.0f}, e.emitters[0].speedRandom = 0.0f, e.emitters[0].speed = 2.0f;
+    sim.setViewer({0.0f, 0.0f, -10.0f});
+    sim.spawn(sim.add(e), {});
+    sim.step(0.3125f); // cell 2.5
+    std::vector<mkfx::Drawn> drawn;
+    sim.draw(drawn);
+    CHECK(drawn.size() == 4);
+    for (const mkfx::Drawn& d : drawn) {
+        const float half = std::sqrt(d.axis.x * d.axis.x + d.axis.y * d.axis.y + d.axis.z * d.axis.z);
+        CHECK(d.look && near(half, d.size * 0.5f + 0.2f, 1e-3f) && !d.segment);
+        CHECK(near(d.cell[0], 0.5f, 1e-5f) && near(d.cell[1], 0.0f, 1e-5f) && near(d.cell[3], 0.5f, 1e-5f) && near(d.next[0], 0.75f, 1e-5f) && near(d.cellMix, 0.5f, 1e-3f));
+        CHECK(near(d.life, 0.3125f, 1e-3f));
+    }
+    for (size_t i = 1; i < drawn.size(); ++i) CHECK(drawn[i - 1].position.z >= drawn[i].position.z - 0.3f); // the nearest last, about
+    std::vector<mkfx::Light> lights;
+    sim.lights(lights, 3);
+    CHECK(lights.size() == 3 && lights[0].range == 5.0f && lights[0].strength > 0.0f && lights[0].strength <= 2.0f);
+
+    // A ribbon: the pieces follow each other and take on size and color
+    CHECK(mkfx::parse("@format effect 2\nemitter band\n  count 0\n  rate 10\n  draw ribbon\n  speed 0\n  radius 0\n  gravity 0\n  lifetime 1\n  lifetimeRandom 0\n  size 0 0.4, 1 0\n  loop yes\n", e, &problems) && problems.empty());
+    mkfx::Simulation ribbon;
+    const mkfx::Handle hold = ribbon.play(ribbon.add(e), {});
+    for (int i = 1; i <= 40; ++i) ribbon.move(hold, {static_cast<float>(i) * 0.1f, 0.0f, 0.0f}), ribbon.step(0.05f);
+    drawn.clear();
+    ribbon.draw(drawn);
+    CHECK(drawn.size() + 1 == ribbon.particles().size() && drawn.size() >= 8);
+    for (size_t i = 0; i < drawn.size(); ++i) {
+        CHECK(drawn[i].segment && near(drawn[i].startWay.x, 1.0f, 1e-3f) && drawn[i].size < drawn[i].sizeEnd); // the older end is thinner
+        if (i) CHECK(near(drawn[i - 1].position.x + drawn[i - 1].axis.x, drawn[i].position.x - drawn[i].axis.x, 1e-4f) && near(drawn[i - 1].cell[1] - std::floor(drawn[i - 1].cell[1]), drawn[i].cell[3] - std::floor(drawn[i].cell[3]), 1e-3f));
+    }
+
+    // Trails: each spark has a band of its own
+    CHECK(mkfx::parse("@format effect 2\nemitter spark\n  count 3\n  lifetime 1\n  lifetimeRandom 0\n\nemitter trail\n  from spark\n  when birth\n  count 0\n  rate 40\n  draw ribbon\n  speed 0\n  radius 0\n  lifetime 0.5\n  lifetimeRandom 0\n", e, &problems) &&
+          problems.empty());
+    mkfx::Simulation trails;
+    trails.spawn(trails.add(e), {});
+    for (int i = 0; i < 12; ++i) trails.step(1.0f / 60.0f);
+    size_t points = 0;
+    for (const mkfx::Particle& p : trails.particles()) points += p.emitter == 1;
+    drawn.clear();
+    trails.draw(drawn);
+    size_t pieces = 0;
+    for (const mkfx::Drawn& d : drawn) pieces += d.segment;
+    CHECK(points >= 15 && pieces + 3 == points);
+
+    // A beam ends where the effect says, or where the game aims it, and strays in between
+    CHECK(mkfx::parse("@format effect 2\nemitter beam\n  count 1\n  draw beam\n  beamTo 0 5 0\n  beamParts 6\n  beamNoise 0.2\n  speed 0\n  radius 0\n  gravity 0\n  lifetime 1\n", e, &problems) && problems.empty());
+    mkfx::Simulation beams;
+    const mkfx::Handle beam = beams.play(beams.add(e), {1.0f, 0.0f, 0.0f});
+    beams.step(0.1f);
+    drawn.clear();
+    beams.draw(drawn);
+    CHECK(drawn.size() == 6 && near(drawn[5].position.y + drawn[5].axis.y, 5.0f, 1e-4f) && near(drawn[5].position.x + drawn[5].axis.x, 1.0f, 1e-4f));
+    CHECK(std::fabs(drawn[2].position.x - 1.0f) + std::fabs(drawn[2].position.z) > 1e-3f);
+    beams.aim(beam, {4.0f, 0.0f, 0.0f});
+    drawn.clear();
+    beams.draw(drawn);
+    CHECK(drawn.size() == 6 && near(drawn[5].position.x + drawn[5].axis.x, 4.0f, 1e-4f));
+
+    // Mistakes that a check tells
+    range.clear();
+    CHECK(mkfx::parse("@format effect 2\nemitter a\n  draw mesh\nemitter b\n  gpu yes\n  count 100000\nemitter c\n  gpu yes\n  draw ribbon\nemitter d\n  count 100000\nemitter e\n  shader ../x\n", e, &problems, &range));
+    CHECK(range.size() == 4 && range[1].message.find("no model") != std::string::npos);
+}
+
+// Emitters for the graphics card are counted, not simulated; without one they are like any other
+void graphicsCard() {
+    mkfx::Effect e;
+    std::vector<mkfx::Problem> problems;
+    CHECK(mkfx::parse("@format effect 2\nemitter many\n  gpu yes\n  count 20000\n  rate 1000\n  duration 0.5\n  lifetime 1\n  lifetimeRandom 0\n\nemitter few\n  count 5\n", e, &problems) && problems.empty());
+    mkfx::Simulation sim;
+    sim.gpu = true;
+    const uint32_t index = sim.add(e);
+    sim.spawn(index, {1.0f, 2.0f, 3.0f});
+    std::vector<mkfx::GpuEmitter> gpu;
+    sim.takeGpu(gpu);
+    CHECK(sim.particles().size() == 5 && gpu.size() == 1 && gpu[0].births == 20000 && gpu[0].firstBirth == 0 && gpu[0].dt == 0.0f && gpu[0].position.y == 2.0f);
+    CHECK(gpu[0].capacity >= 20500 && gpu[0].capacity <= 65536);
+    const uint64_t key = gpu[0].key;
+    uint32_t births = 20000;
+    float seconds = 0.0f;
+    for (int i = 0; i < 200 && !sim.idle(); ++i) {
+        sim.step(1.0f / 60.0f), sim.step(1.0f / 60.0f); // two steps a frame count together
+        gpu.clear();
+        sim.takeGpu(gpu);
+        if (gpu.empty()) continue;
+        CHECK(gpu[0].key == key && gpu[0].firstBirth == births && near(gpu[0].dt, 1.0f / 30.0f, 1e-5f));
+        births += gpu[0].births, seconds += gpu[0].dt;
+    }
+    CHECK(sim.idle() && births >= 20499 && births <= 20501 && seconds > 1.4f && seconds < 1.6f);
+    mkfx::Simulation plain;
+    plain.spawn(plain.add(e), {});
+    CHECK(plain.particles().size() == mkfx::kMaxParticles);
+    const mkfx::Cost cost = mkfx::measureCost(e);
+    CHECK(cost.particles > 18000 && cost.particles < 22000);
+}
+
 } // namespace
 
 int main() {
@@ -838,6 +951,8 @@ int main() {
     presets();
     undoAfterSave();
     openBases();
+    looks();
+    graphicsCard();
     engineParticles();
     outOfRange();
     renames();
