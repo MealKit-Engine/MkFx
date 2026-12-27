@@ -5,7 +5,9 @@
 #include "mkfx/Effect.h"
 
 #include <cstdint>
-#include <memory>
+#include <functional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace mkfx {
@@ -21,6 +23,33 @@ struct Pcg32 {
 
 inline constexpr uint64_t kFeedbackSeed = 0x6d65616c6b6974ull;
 inline constexpr uint32_t kMaxParticles = kMaxCount;
+inline constexpr float kMaxPrewarm = 60.0f; // seconds
+
+Vec3 rotate(Quat q, Vec3 v);
+
+// A play of an effect that somebody holds. Stays harmless after its effect is over
+struct Handle {
+    uint32_t index = 0, id = 0; // id 0: none
+    explicit operator bool() const { return id != 0; }
+    bool operator==(const Handle&) const = default;
+};
+
+// The surface particles start on (Shape::Mesh): triangles of `positions`, three indices each
+struct Mesh {
+    std::vector<Vec3> positions;
+    std::vector<uint32_t> indices;
+};
+
+struct Hit {
+    Vec3 position, normal; // normal: of the side that was hit, length 1
+};
+
+// What didn't fit since the simulation was made
+struct Dropped {
+    uint64_t full = 0;    // not born, or gone early for a higher priority: kMaxParticles were alive
+    uint64_t capped = 0;  // not born: the effect's own cap
+    bool operator==(const Dropped&) const = default;
+};
 
 struct Particle {
     Vec3 position, velocity;
@@ -48,11 +77,39 @@ public:
     void set(uint32_t effect, const Effect& value);
     const Effect& effect(uint32_t index) const { return m_effects[index].value; }
 
-    // Plays an effect once. strength 0..1 scales the particle counts
+    // Plays an effect once: one that loops runs a single round, since nobody could stop it. strength 0..1 scales the particle counts
     void spawn(uint32_t effect, Vec3 position, float strength = 1.0f);
+
+    // Plays an effect that the caller holds: it can be moved, changed and stopped until its last particle is gone. The calls below do nothing
+    // with a handle whose effect is over
+    Handle play(uint32_t effect, Vec3 position, Quat rotation = {}, float strength = 1.0f);
+    bool alive(Handle handle) const { return find(handle) != nullptr; }
+    void move(Handle handle, Vec3 position);                // from the next step on; particles born on the way are spread along it
+    void move(Handle handle, Vec3 position, Quat rotation);
+    void place(Handle handle, Vec3 position, Quat rotation); // jumps there: nothing is born on the way
+    void setStrength(Handle handle, float strength);
+    // An effect's parameter, for this play only. False: the effect has no such number (color)
+    bool setParam(Handle handle, std::string_view name, float value);
+    bool setParam(Handle handle, std::string_view name, Color value);
+    void stop(Handle handle);   // nothing new is born; what is alive lives on
+    void remove(Handle handle); // at once, with its particles
+
     void step(float dt);
+
+    // The world that Collide::World meets: the first surface between two points. Called for every such particle in every step
+    std::function<bool(Vec3 from, Vec3 to, Hit& hit)> collider;
+    // Finds the model of a Shape::Mesh by its file name. Null: such an emitter uses a sphere. Kept: the pointer has to stay valid
+    std::function<const Mesh*(const std::string&)> meshes;
+
+    // Fewer particles for effects far from the viewer (Effect::reachFull) and at a low quality (0..1 of the counts). Both act on what is born
+    void setViewer(Vec3 eye) { m_eye = eye, m_hasEye = true; }
+    void setQuality(float share) { m_quality = share < 0.0f ? 0.0f : share > 1.0f ? 1.0f : share; }
+
     // Appends, back to front as the files say: an effect played later is in front, in it a later emitter, in that a particle born later
     void draw(std::vector<Drawn>& out) const;
+    // The same, leaving out plays whose sphere (all their particles, half sizes included) `visible` refuses. Returns how many particles that saved
+    uint32_t draw(std::vector<Drawn>& out, const std::function<bool(Vec3 center, float radius)>& visible) const;
+    const Dropped& dropped() const { return m_dropped; }
     void clear();
     const std::vector<Particle>& particles() const { return m_particles; }
     bool idle() const { return m_live == 0; } // nothing alive and nothing waiting for its delay
@@ -61,20 +118,59 @@ private:
     struct Slot {
         Effect value;
         std::vector<Emitter> emitters; // value's, with the parameters multiplied in
+        std::vector<std::vector<uint32_t>> children[3]; // [When][emitter]: the emitters its particles play
+        std::vector<char> played;      // by the effect itself
+        uint32_t alive = 0;            // particles of all its plays
     };
-    // One spawn, kept until its last particle is gone
+    // One play, kept until its last particle is gone
     struct Instance {
         uint32_t effect = 0;
-        Vec3 position;
-        float strength = 1.0f, time = 0.0f;
-        uint32_t alive = 0, play = 0; // play: counts up with every spawn
-        bool used = false, emitting = false;
+        Vec3 position, before; // now and one step ago
+        Quat rotation;
+        Vec3 velocity;
+        float strength = 1.0f;
+        double time = 0.0;
+        uint32_t alive = 0, play = 0; // alive: particles and delayed sub-emitters. play: counts up with every spawn
+        bool used = false, emitting = false, held = false;
+        std::vector<Param> params;     // its own values, empty: the effect's
+        std::vector<Emitter> emitters; // for its own params
+        std::vector<double> rateDebt, distanceDebt; // the part of a particle that is due, per emitter
     };
-    void emit(uint32_t instance, uint32_t emitter, uint32_t count, float late);
-    void emission(uint32_t instance, float from, float to, bool first);
+    // Where and how a batch of particles starts, in the world
+    struct Origin {
+        Vec3 position;
+        Quat rotation;
+        Vec3 velocity;
+    };
+    // A particle met the moment another emitter waits for
+    struct Event {
+        uint32_t instance, emitter; // emitter: the one to play
+        Origin origin;
+        float wait; // until its delay is over; below 0: due that long ago
+        uint32_t count;
+    };
+
+    Instance* find(Handle handle);
+    const Instance* find(Handle handle) const;
+    uint32_t open(uint32_t effect, Vec3 position, Quat rotation, float strength, bool held);
+    const std::vector<Emitter>& emittersOf(const Instance& instance) const { return instance.params.empty() ? m_effects[instance.effect].emitters : instance.emitters; }
+    void resolveParams(Instance& instance);
+    float share(const Instance& instance) const; // of the counts: strength, distance and quality
+    uint32_t scaled(uint32_t count, const Instance& instance) const;
+    Origin originOf(const Instance& instance, float along) const; // along: 0 one step ago, 1 now
+    void emit(uint32_t instance, uint32_t emitter, uint32_t count, float late, const Origin& origin);
+    void emission(uint32_t instance, float dt, bool first);
+    uint32_t room(uint32_t instance, uint32_t count);
+    void play(const Particle& p, When when, Vec3 position, Vec3 velocity);
+    void playBirths(const Particle& p, float before);
+    void runEvents(float dt);
     void release(uint32_t instance);
+    void gone(const Particle& p);
     void sortParticles();
-    static void move(Particle& p, const Emitter& e, float dt);
+    Vec3 worldPosition(const Particle& p) const;
+    Vec3 worldVelocity(const Particle& p) const;
+    void move(Particle& p, const Emitter& e, const Instance& instance, float dt);
+    void collide(Particle& p, const Emitter& e, const Instance& instance, Vec3 from);
 
     Pcg32 m_rng;
     std::vector<Slot> m_effects;
@@ -82,8 +178,13 @@ private:
     std::vector<uint32_t> m_free; // unused instances
     uint32_t m_live = 0;          // used instances
     std::vector<Particle> m_particles; // by order, then by birth
+    size_t m_sorted = 0;               // the first of them that are in order; the ones after were just born
+    std::vector<Event> m_events, m_running;
     uint32_t m_plays = 0;
-    bool m_unsorted = false; // a delayed emitter added particles behind newer ones
+    Vec3 m_eye;
+    bool m_hasEye = false;
+    float m_quality = 1.0f;
+    Dropped m_dropped;
 };
 
 // A particle's fixed mix (0..1) for one of its "a | b" values; what: any number per value
@@ -98,10 +199,13 @@ struct Cost {
     float screens = 0.0f;    // the most drawn in a frame; a particle bigger than the screen counts as one screen
     float worstAt = 0.0f;    // seconds after the start
     float seconds = 0.0f;    // until the last particle is gone
+    bool endless = false;    // it loops: measured over its first rounds, `seconds` is one round and the longest life
 };
 Cost measureCost(const Effect& effect);
 
-// How long one play lasts at most: the longest delay and lifetime (lifetimeRandom only shortens)
+// How long one play lasts at most (one round of an emitter that loops): delays, durations and lifetimes, along the emitters that play others
 float playLength(const Effect& effect);
+// Whether it goes on until it is stopped
+bool loops(const Effect& effect);
 
 } // namespace mkfx

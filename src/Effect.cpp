@@ -11,12 +11,14 @@
 #include <limits>
 #include <optional>
 #include <system_error>
+#include <utility>
 
 namespace mkfx {
 namespace {
 
 #define MKFX_FIELD(key, kind, label, tip, group, lo, hi, log) {#key, Kind::kind, label, tip, group, lo, hi, log, offsetof(Emitter, key), {}}
 #define MKFX_CHOICE(key, label, tip, group, ...) {#key, Kind::Choice, label, tip, group, 0, 0, false, offsetof(Emitter, key), {__VA_ARGS__}}
+#define MKFX_FIELD_IF(key, kind, label, tip, group, lo, hi, log, ...) {#key, Kind::kind, label, tip, group, lo, hi, log, offsetof(Emitter, key), {}, __VA_ARGS__}
 
 constexpr std::string_view kBlank = " \t";
 
@@ -84,6 +86,9 @@ bool parseUInt(std::string_view text, uint32_t& out) {
     return true;
 }
 
+bool parseBursts(std::string_view text, std::vector<Burst>& out);
+std::string burstsText(const std::vector<Burst>& bursts);
+
 bool parseOne(std::string_view text, float& out) { return parseFloats(text, &out, 1); }
 bool parseOne(std::string_view text, Color& out) { return parseColor(text, out); }
 std::string oneText(float v) { return floatText(v); }
@@ -95,6 +100,29 @@ std::string_view nextWord(std::string_view& rest) {
     const std::string_view word = rest.substr(0, end);
     rest = trim(rest.substr(end));
     return word;
+}
+
+// "<seconds> <count>, <seconds> <count> ...", later ones after earlier ones; "none": no burst
+bool parseBursts(std::string_view text, std::vector<Burst>& out) {
+    std::vector<Burst> bursts;
+    text = trim(text);
+    for (bool more = text != "none"; more;) {
+        const size_t comma = text.find(',');
+        more = comma != std::string_view::npos;
+        std::string_view one = trim(text.substr(0, comma));
+        if (more) text = text.substr(comma + 1);
+        Burst b;
+        if (!parseOne(nextWord(one), b.at) || !(b.at >= 0.0f) || !std::isfinite(b.at) || (!bursts.empty() && b.at <= bursts.back().at) || !parseUInt(one, b.count)) return false;
+        bursts.push_back(b);
+    }
+    out = std::move(bursts);
+    return true;
+}
+
+std::string burstsText(const std::vector<Burst>& bursts) {
+    std::string out;
+    for (const Burst& b : bursts) out += (out.empty() ? "" : ", ") + floatText(b.at) + " " + std::to_string(b.count);
+    return out.empty() ? "none" : out;
 }
 
 // "<value>" or "<at> <value> [ease], <at> <value> [ease] ..."
@@ -176,7 +204,8 @@ struct Range {
 };
 constexpr float kNoLimit = std::numeric_limits<float>::infinity();
 constexpr Range kRanges[] = {
-    {"count", 1.0f, static_cast<float>(kMaxParticles)}, {"delay", 0.0f, kNoLimit}, {"lifetime", 0.01f, kNoLimit}, {"lifetimeRandom", 0.0f, 1.0f},
+    {"count", 0.0f, static_cast<float>(kMaxParticles)}, {"rate", 0.0f, kNoLimit}, {"distance", 0.0f, kNoLimit}, {"duration", 0.01f, kNoLimit},
+    {"prewarm", 0.0f, kMaxPrewarm}, {"noiseSize", 0.01f, kNoLimit}, {"bounce", 0.0f, 1.0f}, {"friction", 0.0f, 1.0f}, {"hitLoss", 0.0f, 1.0f}, {"delay", 0.0f, kNoLimit}, {"lifetime", 0.01f, kNoLimit}, {"lifetimeRandom", 0.0f, 1.0f},
     {"radius", 0.0f, kNoLimit}, {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"size", 0.0f, kNoLimit}, {"softness", 0.0f, 1.0f},
     {"softDepth", 0.0f, 65.5f},
     {"sizeStart", 0.0f, kNoLimit}, {"sizeEnd", 0.0f, kNoLimit}, {"sizeKeys", 0.0f, kNoLimit}, // format 1
@@ -215,6 +244,8 @@ std::string rangeProblem(const Emitter& emitter, const Field& field, std::string
         for (const CurveKey& key : static_cast<const Curve*>(p)->to) values.push_back(key.value);
         break;
     case Kind::Gradient:
+    case Kind::Text:
+    case Kind::Bursts:
     case Kind::Choice: return {};
     }
     return rangeProblem(field.key, text, values, field.kind == Kind::UInt);
@@ -314,17 +345,42 @@ Color multiply(Color a, Color b) {
 const std::vector<Field>& fields() {
     // The order of the lines in a file and of the rows in an inspector
     static const std::vector<Field> list = {
-        MKFX_FIELD(count, UInt, "Count", "Particles at full strength", "Emission", 1, 512, true),
+        MKFX_FIELD(from, Text, "Played by", "Another emitter: this one plays at each of its particles instead of with the effect", "Emission", 0, 0, false),
+        {"when", Kind::Choice, "When", "The moment of the other emitter's particles that plays this one", "Emission", 0, 0, false, offsetof(Emitter, when), {"birth", "death", "collision"}, "from"},
+        MKFX_FIELD(count, UInt, "Count", "Particles at full strength", "Emission", 0, 512, true),
         MKFX_FIELD(delay, Float, "Delay", "Starts this long after the effect (s)", "Emission", 0, 5, false),
+        MKFX_FIELD(rate, Float, "Rate", "Particles per second while it runs", "Emission", 0, 200, false),
+        MKFX_FIELD(bursts, Bursts, "Bursts", "More particles at a time: seconds and count, like 0.2 10, 0.5 20", "Emission", 0, 0, false),
+        MKFX_FIELD(distance, Float, "Per meter", "Particles per meter the effect moves", "Emission", 0, 20, false),
+        MKFX_FIELD(duration, Float, "Duration", "How long rate, bursts and per meter run (s)", "Emission", 0.05f, 10, false),
+        MKFX_CHOICE(loop, "Loop", "Starts again after its duration until the game stops it. An effect the game doesn't hold plays once", "Emission", "no", "yes"),
+        MKFX_FIELD(prewarm, Float, "Prewarm", "Starts as if it had been running this long (s)", "Emission", 0, 10, false),
         MKFX_FIELD(lifetime, Float, "Lifetime", "Lifetime (s)", "Emission", 0.02f, 5.0f, true),
         MKFX_FIELD(lifetimeRandom, Float, "Lifetime random", "Lifetime random part (0 to 1)", "Emission", 0, 1, false),
-        MKFX_FIELD(radius, Float, "Radius", "Start inside this sphere (m)", "Emission", 0, 5, false),
+        MKFX_CHOICE(shape, "Shape", "Where particles start", "Emission", "sphere", "cone", "box", "ring", "edge", "mesh"),
+        MKFX_FIELD(radius, Float, "Radius", "Size of the sphere, the cone's disc or the ring (m)", "Emission", 0, 5, false),
+        MKFX_FIELD_IF(shapeSize, Vec3, "Shape size", "Sides of the box, or the edge from end to end (m)", "Emission", 0, 10, false, "shape"),
+        MKFX_FIELD_IF(shapeMesh, Text, "Shape model", "The model whose surface particles start on (a file under assets)", "Emission", 0, 0, false, "shape", "mesh"),
         MKFX_FIELD(direction, Vec3, "Direction", "Main direction", "Emission", -1, 1, false),
         MKFX_FIELD(spread, Float, "Spread", "Spread (0 straight, 1 every way)", "Emission", 0, 1, false),
         MKFX_FIELD(speed, Float, "Speed", "Speed (m/s)", "Motion", 0, 30, false),
         MKFX_FIELD(speedRandom, Float, "Speed random", "Speed random part (0 to 1)", "Motion", 0, 1, false),
         MKFX_FIELD(gravity, Curve, "Gravity", "Gravity (m/s2, down)", "Motion", -20, 30, false),
         MKFX_FIELD(drag, Curve, "Drag", "Drag (1/s)", "Motion", 0, 10, false),
+        MKFX_CHOICE(space, "Space", "World: particles stay where they are when the effect moves. Local: they move and turn with it", "Motion", "world", "local"),
+        MKFX_FIELD(inherit, Float, "Inherit velocity", "Share of the effect's own velocity its particles start with", "Motion", 0, 1, false),
+        MKFX_FIELD(wind, Vec3, "Wind", "Moving air (m/s): drag pulls particles along with it", "Motion", -20, 20, false),
+        MKFX_FIELD(vortex, Float, "Vortex", "Push around the main direction (m/s2, below 0: the other way)", "Motion", -30, 30, false),
+        MKFX_FIELD(attract, Float, "Attract", "Pull to a point (m/s2, below 0: away from it)", "Motion", -30, 30, false),
+        MKFX_FIELD_IF(attractTo, Vec3, "Attract to", "The point, from the effect's place (m)", "Motion", -10, 10, false, "attract"),
+        MKFX_FIELD(noise, Float, "Turbulence", "Swirling push (m/s2)", "Motion", 0, 30, false),
+        MKFX_FIELD_IF(noiseSize, Float, "Swirl size", "How far apart the swirls are (m)", "Motion", 0.1f, 5, false, "noise"),
+        MKFX_FIELD_IF(noiseSpeed, Float, "Swirl speed", "How fast the swirls change", "Motion", 0, 3, false, "noise"),
+        MKFX_CHOICE(collide, "Collide", "What particles bounce off: a floor under the effect, or the world as the game gives it (view only)", "Motion", "none", "floor", "world"),
+        MKFX_FIELD_IF(floor, Float, "Floor height", "The floor's height above the effect (m)", "Motion", -5, 5, false, "collide", "floor"),
+        MKFX_FIELD_IF(bounce, Float, "Bounce", "Speed left after a hit (0 to 1)", "Motion", 0, 1, false, "collide"),
+        MKFX_FIELD_IF(friction, Float, "Friction", "Speed along the surface lost at a hit (0 to 1)", "Motion", 0, 1, false, "collide"),
+        MKFX_FIELD_IF(hitLoss, Float, "Life lost at a hit", "Share of its lifetime a particle loses at a hit (1: it is gone)", "Motion", 0, 1, false, "collide"),
         MKFX_FIELD(size, Curve, "Size", "Size (m)", "Look", 0, 3, false),
         MKFX_FIELD(color, Gradient, "Color", "Color and opacity", "Look", 0, 1, false),
         MKFX_FIELD(softness, Float, "Softness", "Edge softness (0 to 1)", "Look", 0, 1, false),
@@ -339,6 +395,39 @@ const Field* findField(std::string_view key) {
     for (const Field& f : fields())
         if (key == f.key) return &f;
     return nullptr;
+}
+
+bool shown(const Emitter& emitter, const Field& field) {
+    if (!field.showIf) return true;
+    static const Emitter defaults;
+    const Field* by = findField(field.showIf);
+    const std::string value = formatValue(emitter, *by);
+    return field.showAs ? value == field.showAs : value != formatValue(defaults, *by);
+}
+
+int sourceOf(const Effect& effect, size_t emitter) {
+    const auto parent = [&](size_t i) {
+        const std::string& from = effect.emitters[i].from;
+        for (size_t k = 0; !from.empty() && k < effect.emitters.size(); ++k)
+            if (effect.emitters[k].name == from) return static_cast<int>(k);
+        return -1;
+    };
+    const int source = parent(emitter);
+    int at = source;
+    for (size_t steps = 0; at >= 0; ++steps) { // up to an emitter the effect plays; longer than there are emitters: a circle
+        if (steps >= effect.emitters.size()) return -1;
+        if (effect.emitters[static_cast<size_t>(at)].from.empty()) return source;
+        at = parent(static_cast<size_t>(at));
+    }
+    return -1;
+}
+
+bool sourceMissing(const Effect& effect, size_t emitter) { return !effect.emitters[emitter].from.empty() && sourceOf(effect, emitter) < 0; }
+
+void renameEmitter(Effect& effect, size_t emitter, const std::string& name) {
+    const std::string before = std::exchange(effect.emitters[emitter].name, name);
+    for (Emitter& e : effect.emitters)
+        if (e.from == before) e.from = name;
 }
 
 bool bindable(const Field& field, bool colorParam) {
@@ -422,6 +511,8 @@ Emitter resolved(const Emitter& emitter, const std::vector<Param>& params) {
                 for (ColorKey& key : *keys) key.value = multiply(key.value, param->color);
             break;
         case Kind::Vec3:
+        case Kind::Text:
+        case Kind::Bursts:
         case Kind::Choice: break;
         }
     }
@@ -437,6 +528,8 @@ std::string formatValue(const Emitter& emitter, const Field& field) {
     case Kind::Vec3: writeFloats(out, &static_cast<const Vec3*>(p)->x, 3); break;
     case Kind::Curve: out = trackText(*static_cast<const Curve*>(p)); break;
     case Kind::Gradient: out = trackText(*static_cast<const Gradient*>(p)); break;
+    case Kind::Text: out = static_cast<const std::string*>(p)->empty() ? "none" : *static_cast<const std::string*>(p); break;
+    case Kind::Bursts: out = burstsText(*static_cast<const std::vector<Burst>*>(p)); break;
     case Kind::Choice: out = field.choices[std::min<size_t>(*static_cast<const uint32_t*>(p), field.choices.size() - 1)]; break;
     }
     if (const std::string* param = boundParam(emitter, field.key)) out += " * " + *param;
@@ -444,6 +537,11 @@ std::string formatValue(const Emitter& emitter, const Field& field) {
 }
 
 bool parseValue(Emitter& emitter, const Field& field, std::string_view text) {
+    if (field.kind == Kind::Text) { // the whole rest of the line: a file name may hold anything
+        const std::string_view t = trim(text);
+        *static_cast<std::string*>(at(emitter, field)) = t == "none" ? std::string() : std::string(t);
+        return !t.empty();
+    }
     std::string_view param;
     const std::string_view value = cutParam(trim(text), param);
     if (value.size() != trim(text).size() && (!validName(param) || (!bindable(field, false) && !bindable(field, true)))) return false;
@@ -463,6 +561,8 @@ bool parseValue(Emitter& emitter, const Field& field, std::string_view text) {
     }
     case Kind::Curve: ok = parseTrack(value, *static_cast<Curve*>(p)); break;
     case Kind::Gradient: ok = parseTrack(value, *static_cast<Gradient*>(p)); break;
+    case Kind::Bursts: ok = parseBursts(value, *static_cast<std::vector<Burst>*>(p)); break;
+    case Kind::Text: break; // above
     case Kind::Choice:
         for (size_t i = 0; i < field.choices.size(); ++i)
             if (value == field.choices[i]) *static_cast<uint32_t*>(p) = static_cast<uint32_t>(i), ok = true;
@@ -495,9 +595,9 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
         if (problems) problems->push_back({line, std::move(message)});
     };
     const uint32_t version = versionOf(text);
-    effect.comment.clear();
-    effect.params.clear();
+    effect = {};
     effect.emitters.clear();
+    std::vector<int> lineOf; // of each emitter
     std::string comment; // lines not given to the effect or an emitter yet
     const auto keepComment = [&](std::string& to) {
         to += comment;
@@ -550,6 +650,20 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
             else effect.params.push_back(std::move(param));
             continue;
         }
+        if (version >= 2 && (key == "priority" || key == "cap" || key == "reach")) { // effect lines
+            keepComment(effect.comment);
+            float v[2] = {};
+            bool ok = false;
+            if (key == "reach") {
+                if ((ok = parseFloats(value, v, 2) && v[0] >= 0.0f && v[1] >= v[0] && std::isfinite(v[1]))) effect.reachFull = v[0], effect.reachNone = v[1];
+            } else if (key == "cap") ok = parseUInt(value, effect.cap);
+            else {
+                const std::from_chars_result r = std::from_chars(value.data(), value.data() + value.size(), effect.priority);
+                ok = r.ec == std::errc{} && r.ptr == value.data() + value.size();
+            }
+            if (!ok) report(lineNo, "bad value '" + std::string(value) + "' for " + std::string(key) + " (line ignored)");
+            continue;
+        }
         if (version >= 2 && key == "emitter") {
             Emitter e;
             e.name = std::string(value);
@@ -562,6 +676,7 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
             }
             keepComment(e.comment);
             effect.emitters.push_back(std::move(e));
+            lineOf.push_back(lineNo);
             continue;
         }
         if (effect.emitters.empty()) {
@@ -605,6 +720,20 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
         else if (!bindable(*b.field, param->isColor))
             report(b.line, std::string(b.field->key) + " can't be multiplied by " + (param->isColor ? "the color " : "the number ") + b.param);
     }
+    lineOf.resize(effect.emitters.size(), 1); // format 1 has no line for its emitter
+    for (size_t i = 0; i < effect.emitters.size(); ++i) {
+        const Emitter& e = effect.emitters[i];
+        if (sourceMissing(effect, i)) report(lineOf[i], "emitter " + e.name + " is never played: no emitter '" + e.from + "' that the effect plays");
+        if (!outOfRange) continue;
+        const bool runs = e.rate > 0.0f || !e.bursts.empty() || e.distance > 0.0f;
+        if (e.count == 0 && !runs) outOfRange->push_back({lineOf[i], "emitter " + e.name + " has no particles (count, rate, bursts and distance are all 0)"});
+        if (e.shape == Shape::Mesh && e.shapeMesh.empty()) outOfRange->push_back({lineOf[i], "emitter " + e.name + " has the shape mesh but no shapeMesh"});
+        if (!e.from.empty() && (!e.bursts.empty() || e.distance > 0.0f || e.loop == Loop::Yes || e.prewarm > 0.0f))
+            outOfRange->push_back({lineOf[i], "emitter " + e.name + " is played by another: bursts, distance, loop and prewarm do nothing"});
+        if (!e.from.empty() && e.rate > 0.0f && e.when != When::Birth) outOfRange->push_back({lineOf[i], "emitter " + e.name + ": a rate needs `when birth` (it follows a living particle)"});
+        if (const int source = sourceOf(effect, i); source >= 0 && e.when == When::Collision && effect.emitters[static_cast<size_t>(source)].collide == Collide::None)
+            outOfRange->push_back({lineOf[i], "emitter " + e.name + " waits for a collision, but " + e.from + " doesn't collide"});
+    }
     if (effect.emitters.empty()) report(std::max(lineNo, 1), "no emitter: the effect draws nothing");
     return true;
 }
@@ -612,6 +741,9 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
 std::string write(const Effect& effect) {
     std::string out = std::string("# ") + kHeader + "\n" + effect.comment + "@format " + kFormatKind + " " + std::to_string(kFormatVersion) + "\n";
     for (const Param& p : effect.params) out += "param " + paramText(p) + "\n";
+    if (effect.priority) out += "priority " + std::to_string(effect.priority) + "\n";
+    if (effect.cap) out += "cap " + std::to_string(effect.cap) + "\n";
+    if (effect.reachNone > 0.0f) out += "reach " + floatText(effect.reachFull) + " " + floatText(effect.reachNone) + "\n";
     static const Emitter defaults;
     for (const Emitter& e : effect.emitters) {
         out += "\n" + e.comment + "emitter " + e.name + "\n";

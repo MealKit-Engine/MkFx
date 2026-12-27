@@ -6,12 +6,16 @@
 //
 //   @format effect 2
 //   param power 1 0 3              <- a number (or a color) a game may set by name: name, default, and the slider's range
+//   priority 2                     <- effect lines (priority, cap, reach): only written when they aren't the default
 //
 //   emitter sparks                 <- one block per emitter; only fields that differ from the default are written
 //     count 40 * power             <- "* <param>" multiplies a value by a parameter
 //     size 0 0.1, 0.3 0.4 smooth, 1 0      <- a curve over the particle's life: place, value and how it goes on to the next point
 //     gravity 4 | 9                <- between two curves (or numbers): each particle takes its own mix
 //     color 0 #FFF0C0, 1 #FF501400
+//   emitter puffs
+//     from sparks                  <- played by the particles of another emitter, here where each one hits something
+//     when collision
 //
 // Format 1 (one emitter, its fields without a block) is still read and becomes one emitter named "main" that gives the same particles.
 #include <cstddef>
@@ -26,6 +30,11 @@ namespace mkfx {
 struct Vec3 {
     float x = 0.0f, y = 0.0f, z = 0.0f;
     bool operator==(const Vec3&) const = default;
+};
+// A rotation, like the engine's Quat
+struct Quat {
+    float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+    bool operator==(const Quat&) const = default;
 };
 
 // RGBA8 packed like the engine's Color: r in the low byte, a in the high byte
@@ -80,6 +89,20 @@ Color sample(const Gradient& gradient, float at, float mix);
 uint32_t mixColor(Color a, Color b, float t); // per channel in sRGB bytes
 
 enum class Blend : uint32_t { Add, Alpha };
+// Where particles start. All but the sphere lie across Emitter::direction: a cone's disc, a ring's circle
+enum class Shape : uint32_t { Sphere, Cone, Box, Ring, Edge, Mesh };
+enum class Loop : uint32_t { No, Yes };
+enum class Space : uint32_t { World, Local };
+// What starts an emitter: the effect itself, or a moment of each particle of the emitter `from`
+enum class When : uint32_t { Birth, Death, Collision };
+enum class Collide : uint32_t { None, Floor, World };
+
+// "<seconds> <count>": more particles at a moment of the emitter's duration
+struct Burst {
+    float at = 0.0f;
+    uint32_t count = 0;
+    bool operator==(const Burst&) const = default;
+};
 
 // "<field> <value> * <param>": the emitter's field times an effect's parameter
 struct Binding {
@@ -91,11 +114,22 @@ struct Binding {
 struct Emitter {
     std::string name = "main";
     // Emission
-    uint32_t count = 24;
+    uint32_t count = 24; // at the start (of every round, when it loops)
     float delay = 0.0f;
+    float rate = 0.0f;     // per second, for `duration`
+    std::vector<Burst> bursts; // in the order of their time, within `duration`
+    float distance = 0.0f; // per meter the effect moves
+    float duration = 1.0f;
+    Loop loop = Loop::No;
+    float prewarm = 0.0f;  // starts as if it had run this long
+    std::string from;      // the emitter whose particles play this one (empty: the effect does)
+    When when = When::Death;
     float lifetime = 0.6f;
     float lifetimeRandom = 0.3f;
+    Shape shape = Shape::Sphere;
     float radius = 0.1f;
+    Vec3 shapeSize{1.0f, 1.0f, 1.0f}; // Box: its sides; Edge: from one end to the other
+    std::string shapeMesh;            // Mesh: a model's file (Simulation::setMeshes)
     Vec3 direction{0.0f, 1.0f, 0.0f};
     float spread = 0.6f;
     // Motion
@@ -103,6 +137,17 @@ struct Emitter {
     float speedRandom = 0.5f;
     Curve gravity{6.0f};
     Curve drag{2.0f};
+    Space space = Space::World;
+    float inherit = 0.0f; // share of the velocity of the effect (or of the particle that played this emitter)
+    Vec3 wind;            // m/s; drag pulls to it
+    float vortex = 0.0f;  // m/s2 around the direction
+    float attract = 0.0f; // m/s2 to attractTo
+    Vec3 attractTo;       // from the effect's place
+    float noise = 0.0f;   // m/s2, curl noise
+    float noiseSize = 1.0f, noiseSpeed = 0.5f;
+    Collide collide = Collide::None;
+    float floor = 0.0f; // Collide::Floor: its height above the effect
+    float bounce = 0.4f, friction = 0.2f, hitLoss = 0.0f;
     // Look
     Curve size{{0.0f, 0.25f}, {1.0f, 0.05f}};
     Gradient color{{0.0f, Color::rgb(255, 220, 140)}, {1.0f, Color::rgb(255, 80, 20, 0)}};
@@ -129,6 +174,9 @@ struct Param {
 struct Effect {
     std::string comment; // like Emitter::comment: the lines above the first emitter
     std::vector<Param> params;
+    int32_t priority = 0; // when there are too many particles, the ones of a lower priority go first
+    uint32_t cap = 0;     // the most particles of this effect at once, of all its plays (0: no limit)
+    float reachFull = 0.0f, reachNone = 0.0f; // all particles up to the first distance (m), none from the second on (0 0: everywhere)
     std::vector<Emitter> emitters{Emitter{}};
     bool operator==(const Effect&) const = default;
 };
@@ -139,7 +187,7 @@ void bindParam(Emitter& emitter, std::string_view field, std::string_view param)
 // The emitter with its parameters multiplied in, as the simulation uses it. params: the values to use (an effect's own when they are its)
 Emitter resolved(const Emitter& emitter, const std::vector<Param>& params);
 
-enum class Kind { UInt, Float, Vec3, Curve, Gradient, Choice };
+enum class Kind { UInt, Float, Vec3, Curve, Gradient, Choice, Text, Bursts };
 
 // One emitter field: the key in the file, texts (English; a tool shows them through tr()), the inspector group and the slider range
 // (values outside it are still kept: the file is the truth)
@@ -153,12 +201,16 @@ struct Field {
     bool logarithmic;
     size_t offset;
     std::vector<const char*> choices; // Kind::Choice: the words in the file, by value (stored as uint32_t)
+    // The field says something only while `showIf` isn't its default (or, with showAs, is that word). A file keeps it either way
+    const char* showIf = nullptr;
+    const char* showAs = nullptr;
 };
 
 const std::vector<Field>& fields();
 const Field* findField(std::string_view key);
 inline void* at(Emitter& e, const Field& f) { return reinterpret_cast<char*>(&e) + f.offset; }
 inline const void* at(const Emitter& e, const Field& f) { return reinterpret_cast<const char*>(&e) + f.offset; }
+bool shown(const Emitter& emitter, const Field& field); // by showIf: an inspector leaves the others out
 bool bindable(const Field& field, bool colorParam); // can this field be multiplied by such a parameter?
 
 inline constexpr uint32_t kMaxCount = 16384; // the most particles alive, of all effects together (render::kMaxParticlesPerFrame)
@@ -190,6 +242,13 @@ bool parseValue(Emitter& emitter, const Field& field, std::string_view text);
 
 // The name of an effect, an emitter or a parameter: letters, digits, _ and -
 bool validName(std::string_view name);
+// The emitter whose particles play this one; -1: the effect does, or `from` names none, itself, or goes around in a circle (it is never played then:
+// see sourceMissing)
+int sourceOf(const Effect& effect, size_t emitter);
+bool sourceMissing(const Effect& effect, size_t emitter);
+// Renames an emitter, also where another says `from` it
+void renameEmitter(Effect& effect, size_t emitter, const std::string& name);
+
 // base, or base2, base3 ... when an emitter has it
 std::string freeEmitterName(const Effect& effect, std::string_view base);
 
