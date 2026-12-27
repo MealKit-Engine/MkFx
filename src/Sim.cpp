@@ -96,6 +96,11 @@ float particleMix(uint32_t seed, uint32_t what) { // murmur3's finalizer
     return static_cast<float>(h >> 8) * (1.0f / 16777216.0f);
 }
 
+void shapeAxes(const Emitter& emitter, Vec3& direction, Vec3& u, Vec3& v) {
+    direction = directionOf(emitter);
+    across(direction, u, v);
+}
+
 Vec3 rotate(Quat q, Vec3 v) {
     const Vec3 u{q.x, q.y, q.z}, t = cross(u, v) * 2.0f;
     return v + t * q.w + cross(u, t);

@@ -747,6 +747,15 @@ void renames() {
     CHECK(!done.ok && !done.taken && !done.file.empty());
     CHECK(mkcontract::pathExists(path("effects/flash.fx")) && !mkcontract::pathExists(path("effects/spark.fx")) && read("game.feedback") == "reaction Hit\n  effect flash\n");
     fs::permissions(mkcontract::pathOf(path("more/z.feedback")), fs::perms::owner_write, fs::perm_options::add, ec);
+    // Into a folder, and the effects that start from it
+    CHECK(mkcontract::writeFile(path("effects/hot.fx"), "@format effect 2\n# mine\nbase flash\nemitter more\n"));
+    CHECK((mkfx::tool::projectEffectsFrom(project, "flash") == std::vector<std::string>{"hot"}));
+    done = renameEffect(project, "flash", "fire/flash");
+    CHECK(done.ok && done.effects == 1 && read("effects/fire/flash.fx") == "count 3\n" && read("game.feedback") == "reaction Hit\n  effect fire/flash\n");
+    CHECK(read("effects/hot.fx") == "@format effect 2\n# mine\nbase fire/flash\nemitter more\n");
+    CHECK((mkfx::tool::effectNames(project) == std::vector<std::string>{"dust", "fire/flash", "hot"}));
+    mkfx::Effect hot;
+    CHECK(mkfx::parse(read("effects/hot.fx"), hot, nullptr, nullptr, mkfx::tool::baseFiles(project)) && hot.emitters.size() == 2 && hot.emitters[0].count == 3);
     done = renameEffect(project, "new_one", "newer"); // not saved yet: no file, only lines (none here)
     CHECK(done.ok && done.lines == 0 && !mkcontract::pathExists(path("effects/newer.fx")));
     fs::remove_all(mkcontract::pathOf(project), ec);
@@ -776,6 +785,36 @@ void undoAfterSave() {
     CHECK(back[0].time == 100);
 }
 
+// An open effect shows the edits of the one it starts from, and keeps its own; a chain and a circle end
+void openBases() {
+    using namespace mkfx::tool;
+    const auto doc = [](const char* name, const char* base) {
+        Doc d;
+        d.name = name;
+        d.onDisk = true;
+        d.fx.base = base;
+        if (*base) d.fx.emitters.clear();
+        d.saved = d.fx;
+        return d;
+    };
+    std::vector<Doc> docs{doc("a", "b"), doc("b", "c"), doc("c", "")};
+    CHECK(followBases(docs) && docs[0].fx.emitters.size() == 1 && docs[1].fx.emitters.size() == 1 && !docs[0].dirty() && !docs[1].dirty());
+    CHECK(!followBases(docs));
+    docs[0].fx.emitters[0].speed = 9.0f; // its own
+    docs[2].fx.emitters[0].count = 99;
+    docs[2].fx.emitters[0].speed = 1.0f;
+    CHECK(followBases(docs) && docs[0].fx.emitters[0].count == 99 && docs[0].fx.emitters[0].speed == 9.0f && docs[1].fx.emitters[0].speed == 1.0f);
+    CHECK(docs[0].dirty() && !docs[1].dirty() && docs[2].dirty());
+    CHECK(textOf(docs[0]).find("count") == std::string::npos && textOf(docs[0]).find("speed 9") != std::string::npos);
+    CHECK(startsFrom(docs, "a", "c") && !startsFrom(docs, "c", "a"));
+    // Its base is gone: the values stay
+    docs.erase(docs.begin() + 2);
+    followBases(docs);
+    CHECK(docs[1].fx.emitters.size() == 1 && docs[1].fx.emitters[0].count == 99);
+    std::vector<Doc> circle{doc("a", "b"), doc("b", "a")};
+    CHECK(!followBases(circle));
+}
+
 } // namespace
 
 int main() {
@@ -798,6 +837,7 @@ int main() {
     cost();
     presets();
     undoAfterSave();
+    openBases();
     engineParticles();
     outOfRange();
     renames();

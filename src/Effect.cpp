@@ -964,15 +964,15 @@ std::string freeEmitterName(const Effect& effect, std::string_view base) {
 
 namespace {
 
-// Calls use(offset of the name) for each `effect <name>` line
+// Calls use(offset of the name) for each `<key> <name>` line
 template <class F>
-void eachUse(std::string_view feedback, std::string_view name, F&& use) {
-    constexpr std::string_view kSpace = " \t\r", kKey = "effect";
+void eachUse(std::string_view feedback, std::string_view word, std::string_view name, F&& use) {
+    constexpr std::string_view kSpace = " \t\r";
     for (size_t start = 0; start < feedback.size();) {
         const size_t end = std::min(feedback.find('\n', start), feedback.size());
         const std::string_view line = feedback.substr(start, end - start);
-        const size_t key = std::min(line.find_first_not_of(kSpace), line.size()), after = key + kKey.size();
-        if (line.substr(key, kKey.size()) == kKey && after < line.size() && kSpace.find(line[after]) != std::string_view::npos) {
+        const size_t key = std::min(line.find_first_not_of(kSpace), line.size()), after = key + word.size();
+        if (line.substr(key, word.size()) == word && after < line.size() && kSpace.find(line[after]) != std::string_view::npos) {
             const size_t value = line.find_first_not_of(kSpace, after);
             if (value != std::string_view::npos && line.substr(value, line.find_last_not_of(kSpace) - value + 1) == name) use(start + value);
         }
@@ -984,15 +984,24 @@ void eachUse(std::string_view feedback, std::string_view name, F&& use) {
 
 int countUses(std::string_view feedback, std::string_view name) {
     int uses = 0;
-    eachUse(feedback, name, [&](size_t) { ++uses; });
+    eachUse(feedback, "effect", name, [&](size_t) { ++uses; });
     return uses;
 }
 
 int renameUses(std::string& feedback, std::string_view from, std::string_view to) {
     std::vector<size_t> places;
-    eachUse(feedback, from, [&](size_t at) { places.push_back(at); });
+    eachUse(feedback, "effect", from, [&](size_t at) { places.push_back(at); });
     for (auto it = places.rbegin(); it != places.rend(); ++it) feedback.replace(*it, from.size(), to); // from the end: the places before stay right
     return static_cast<int>(places.size());
+}
+
+bool renameBase(std::string& text, std::string_view from, std::string_view to) {
+    if (baseOf(text) != from) return false;
+    size_t place = std::string::npos;
+    eachUse(text, "base", from, [&](size_t at) { place = std::min(place, at); });
+    if (place == std::string::npos) return false;
+    text.replace(place, from.size(), to);
+    return true;
 }
 
 } // namespace mkfx

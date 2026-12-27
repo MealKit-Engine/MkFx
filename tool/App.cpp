@@ -36,6 +36,8 @@ constexpr const char* kIconRename = "\xEF\x8F\x9D"; // edit
 constexpr const char* kIconDelete = "\xEF\x8D\x8C"; // delete
 constexpr const char* kIconPause = "\xEF\x96\xA1"; // pause
 constexpr const char* kIconRepeat = "\xEF\x85\xB1"; // arrow_repeat_all
+constexpr const char* kIconCompare = "\xEE\xAD\xA0"; // split_vertical: A/B
+constexpr const char* kIconSave = "\xEF\x99\xBF"; // save
 constexpr const char* kIconGuides = "\xEF\x9E\x81"; // target: start sphere and direction
 constexpr const char* kIconGrid = "\xEE\x86\x9C"; // border_all
 constexpr const char* kIconMore = "\xEE\xA0\xA4"; // more_horizontal
@@ -43,9 +45,6 @@ constexpr const char* kIconStop = "\xEF\x9C\xAA";       // stop: clear the parti
 constexpr const char* kIconEffects = "\xEF\x9E\xAE";    // text_bullet_list_tree: Effects (list)
 constexpr const char* kIconPreview = "\xEF\x8D\x99";    // desktop: Preview
 
-constexpr float kPi = 3.14159265f;
-constexpr float kFov = 50.0f * kPi / 180.0f;
-constexpr Vec3 kTarget{0.0f, 0.6f, 0.0f}; // the camera looks a little above the emitter
 constexpr int kSoftSteps = 32;           // disc textures per softness step
 constexpr int kDiscSize = 64;
 
@@ -53,40 +52,6 @@ long long writeTime(const std::string& path) {
     std::error_code ec;
     const auto t = fs::last_write_time(mkcontract::pathOf(path), ec);
     return ec ? 0 : static_cast<long long>(t.time_since_epoch().count());
-}
-
-ImU32 imColor(Color c) { return IM_COL32(c.r(), c.g(), c.b(), c.a()); }
-
-// The camera of the preview: orbit around kTarget
-struct View {
-    Vec3 eye, right, up, forward;
-    float focal = 1.0f;
-    ImVec2 center;
-    bool project(Vec3 p, ImVec2& out, float& depth) const {
-        const Vec3 d{p.x - eye.x, p.y - eye.y, p.z - eye.z};
-        depth = d.x * forward.x + d.y * forward.y + d.z * forward.z;
-        if (depth < 0.05f) return false;
-        const float x = d.x * right.x + d.y * right.y + d.z * right.z, y = d.x * up.x + d.y * up.y + d.z * up.z;
-        out = ImVec2(center.x + x * focal / depth, center.y - y * focal / depth);
-        return true;
-    }
-};
-
-View makeView(float yaw, float pitch, float distance, ImVec2 a, ImVec2 b) {
-    View v;
-    const float cp = std::cos(pitch);
-    v.eye = Vec3{kTarget.x + distance * cp * std::sin(yaw), kTarget.y + distance * std::sin(pitch), kTarget.z + distance * cp * std::cos(yaw)};
-    Vec3 f{kTarget.x - v.eye.x, kTarget.y - v.eye.y, kTarget.z - v.eye.z};
-    const float fl = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
-    v.forward = Vec3{f.x / fl, f.y / fl, f.z / fl};
-    Vec3 r{-v.forward.z, 0.0f, v.forward.x}; // forward x world up
-    const float rl = std::max(1e-4f, std::sqrt(r.x * r.x + r.z * r.z));
-    v.right = Vec3{r.x / rl, 0.0f, r.z / rl};
-    v.up = Vec3{v.right.y * v.forward.z - v.right.z * v.forward.y, v.right.z * v.forward.x - v.right.x * v.forward.z,
-                v.right.x * v.forward.y - v.right.y * v.forward.x};
-    v.center = ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
-    v.focal = (b.y - a.y) * 0.5f / std::tan(kFov * 0.5f);
-    return v;
 }
 
 } // namespace
@@ -145,9 +110,13 @@ void App::buildCommands() {
         {.name = trn("Delete effect"), .chord = kDelete, .enabled = has,
          .run = [this] {
              m_uses = countProjectUses(m_project, current()->name);
+             m_derived = static_cast<int>(std::count_if(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.fx.base == current()->name; }));
              m_deleteOpen = true;
          },
          .keysApply = [this] { return m_listFocused; }},
+        {.name = trn("Copy emitter"), .chord = ImGuiMod_Ctrl | ImGuiKey_C, .enabled = [this] { return current() && !current()->fx.emitters.empty(); }, .run = [this] { copyEmitter(); }},
+        {.name = trn("Paste emitters"), .chord = ImGuiMod_Ctrl | ImGuiKey_V, .enabled = has, .run = [this] { pasteEmitter(); }, .flags = mkkit::kRepeat},
+        {.name = trn("Save as preset"), .enabled = [this] { return current() && !m_userDir.empty(); }, .run = [this] { askName(NameFor::Preset); }},
         {.name = trn("Search"), .chord = kFind,
          .run = [this] {
              m_shell.dock.show("Effects");
@@ -158,6 +127,23 @@ void App::buildCommands() {
         {.name = trn("Clear particles"), .chord = ImGuiKey_Escape, .run = [this] { m_sim.clear(); },
          .keysApply = [] { return !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId); }},
         {.name = trn("Pause"), .chord = ImGuiKey_P, .run = [this] { m_paused = !m_paused; }},
+        {.name = trn("Compare with A"), .chord = ImGuiKey_B, .enabled = has, .run = [this] { m_showA = !m_showA; }},
+        {.name = trn("Keep this as A"), .enabled = has,
+         .run = [this] {
+             m_keptA.insert_or_assign(current()->name, current()->fx);
+             m_showA = false;
+             m_notices.add(tr("Kept as A: Compare with A shows it again"));
+         }},
+        {.name = trn("Go back to A"), .enabled = has,
+         .run = [this] {
+             const auto kept = m_keptA.find(current()->name);
+             beforeEdit();
+             current()->fx = kept != m_keptA.end() ? kept->second : current()->saved;
+             m_showA = false;
+         }},
+        {.name = trn("Show edits in the game"), .run = [this] { m_live = !m_live; }},
+        {.name = trn("Play in the game"), .chord = ImGuiMod_Ctrl | ImGuiKey_F5, .enabled = [this] { return current() && m_livePreview.report().games > 0; },
+         .run = [this] { m_livePreview.play(current()->name); }},
         {.name = trn("Repeat bursts"), .chord = ImGuiKey_L, .run = [this] { m_loop = !m_loop; }},
         {.name = trn("Guides"), .run = [this] { m_guides = !m_guides; }},
         {.name = trn("Grid"), .chord = ImGuiKey_G, .run = [this] { m_grid = !m_grid; }},
@@ -170,6 +156,7 @@ void App::buildCommands() {
         {.name = trn("Effects"), .run = [this] { m_shell.dock.show("Effects"); }, .section = trn("View")},
         {.name = trn("Preview"), .run = [this] { m_shell.dock.show("Preview"); }},
         {.name = trn("Effect"), .run = [this] { m_shell.dock.show("Effect"); }},
+        {.name = trn("Timeline"), .run = [this] { m_shell.dock.show("Timeline"); }},
         {.name = trn("Reset layout"), .run = [this] { m_resetLayout = true; }},
     });
     m_shell.shortcuts.fixedTitle = trn("Preview");
@@ -233,20 +220,18 @@ void App::readDoc(Doc& doc) {
     doc.saved = Effect{};
     doc.onDisk = mkcontract::readFile(path, text);
     if (doc.onDisk) {
-        if (!parse(text, doc.saved, &doc.problems)) doc.saved = Effect{};
+        if (!parse(text, doc.saved, &doc.problems, nullptr, baseFiles(m_project))) doc.saved = Effect{};
         doc.time = writeTime(path);
     }
+    doc.savedBase.reset();
+    if (Effect base; !doc.saved.base.empty() && mkcontract::readFile(effectPath(doc.saved.base), text) && parse(text, base, nullptr, nullptr, baseFiles(m_project)))
+        doc.savedBase = standalone(base);
     doc.fx = doc.saved;
+    doc.base = doc.savedBase;
 }
 
 void App::scan() {
-    std::vector<std::string> names;
-    std::error_code ec;
-    for (fs::directory_iterator it(mkcontract::pathOf(m_folder), ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec) || it->path().extension() != kExtension) continue;
-        names.push_back(mkcontract::utf8Of(it->path().stem()));
-    }
-    std::sort(names.begin(), names.end());
+    const std::vector<std::string> names = effectNames(m_project);
     const std::string selectedName = current() ? current()->name : std::string();
     std::vector<Doc> docs;
     for (const std::string& name : names) {
@@ -274,16 +259,11 @@ void App::pollFiles(double dt) {
     m_pollTimer += dt;
     if (m_pollTimer < 1.0) return;
     m_pollTimer = 0.0;
-    bool listChanged = false;
-    std::error_code ec;
-    size_t onDisk = 0;
-    for (fs::directory_iterator it(mkcontract::pathOf(m_folder), ec), end; !ec && it != end; it.increment(ec))
-        if (it->is_regular_file(ec) && it->path().extension() == kExtension) {
-            ++onDisk;
-            const std::string name = mkcontract::utf8Of(it->path().stem());
-            if (std::none_of(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name; })) listChanged = true;
-        }
-    if (onDisk != static_cast<size_t>(std::count_if(m_docs.begin(), m_docs.end(), [](const Doc& d) { return d.onDisk; }))) listChanged = true;
+    std::vector<std::string> known;
+    for (const Doc& d : m_docs)
+        if (d.onDisk) known.push_back(d.name);
+    std::sort(known.begin(), known.end());
+    const bool listChanged = known != effectNames(m_project);
     if (listChanged) {
         scan();
         return;
@@ -304,13 +284,14 @@ void App::pollFiles(double dt) {
 
 bool App::save(Doc& doc) {
     std::error_code ec;
-    fs::create_directories(mkcontract::pathOf(m_folder), ec);
     const std::string path = effectPath(doc.name);
-    if (!mkcontract::writeFile(path, write(doc.fx))) {
+    fs::create_directories(mkcontract::pathOf(path).parent_path(), ec);
+    if (!mkcontract::writeFile(path, textOf(doc))) {
         m_notices.add(trf("Cannot write %s", path.c_str()), true);
         return false;
     }
     doc.saved = doc.fx;
+    doc.savedBase = doc.base;
     doc.onDisk = true;
     doc.problems.clear();
     doc.time = writeTime(path);
@@ -332,7 +313,13 @@ bool App::anyDirty() const {
 void App::select(const std::string& name) {
     std::string n = name;
     const fs::path p = mkcontract::pathOf(name);
-    if (p.has_extension() && p.extension() == kExtension) n = mkcontract::utf8Of(p.stem());
+    if (p.has_extension() && p.extension() == kExtension) { // a path to one, or its name with the extension
+        std::error_code ec;
+        const fs::path in = fs::absolute(p, ec).lexically_relative(mkcontract::pathOf(m_folder));
+        fs::path of = !in.empty() && *in.begin() != ".." ? in : p;
+        n = mkcontract::utf8Of(of.replace_extension());
+        std::replace(n.begin(), n.end(), '\\', '/');
+    }
     for (int i = 0; i < static_cast<int>(m_docs.size()); ++i)
         if (m_docs[static_cast<size_t>(i)].name == n) {
             m_selected = i;
@@ -368,9 +355,11 @@ void App::askName(NameFor what) {
     m_nameFocus = true;
     m_nameFor = what;
     m_uses = what == NameFor::Rename ? countProjectUses(m_project, current()->name) : 0;
+    if (what == NameFor::New) loadPresets();
     m_preset = 0;
     std::string name = what == NameFor::New ? presets()[0].id : current()->name;
-    if (what != NameFor::Rename) name = freeName(name);
+    if (what == NameFor::Preset) name = name.substr(name.rfind('/') + 1); // npos + 1: all of it
+    else if (what != NameFor::Rename) name = freeName(name);
     m_offered = name;
     std::snprintf(m_name, sizeof(m_name), "%s", name.c_str());
 }
@@ -381,6 +370,10 @@ void App::applyName(const std::string& name) {
         Doc* d = current();
         if (!d || d->name == name) return;
         const std::string from = d->name;
+        if (std::any_of(m_docs.begin(), m_docs.end(), [&](const Doc& x) { return x.fx.base == from && x.dirty(); })) { // its file is changed too
+            m_notices.add(tr("Save the effects that start from it first."), true);
+            return;
+        }
         const Renamed done = renameEffect(m_project, from, name);
         if (!done.ok) {
             m_notices.add(done.taken ? std::string(tr("An effect has this name."))
@@ -389,19 +382,37 @@ void App::applyName(const std::string& name) {
             return;
         }
         d->name = name;
+        for (Doc& x : m_docs)
+            if (x.fx.base == from) {
+                x.fx.base = x.saved.base = name;
+                x.time = writeTime(effectPath(x.name));
+            }
         m_history.clear(); // the steps before know the file by its old name
         sortDocs();
         selectName(name);
         m_previewOf = m_selected; // the same effect: its particles go on
-        m_notices.add(done.lines ? trf("Renamed %s to %s, also in %d feedback line(s)", from.c_str(), name.c_str(), done.lines)
+        if (done.effects) m_notices.add(trf("Renamed %s to %s, also in %d effect(s) that start from it", from.c_str(), name.c_str(), done.effects));
+        else m_notices.add(done.lines ? trf("Renamed %s to %s, also in %d feedback line(s)", from.c_str(), name.c_str(), done.lines)
                                  : trf("Renamed %s to %s", from.c_str(), name.c_str()));
+        return;
+    }
+    if (m_nameFor == NameFor::Preset) {
+        const fs::path folder = mkcontract::pathOf(m_userDir) / "presets";
+        std::error_code ec;
+        fs::create_directories(folder, ec);
+        const std::string path = mkcontract::utf8Of(folder / mkcontract::pathOf(name + kExtension));
+        const bool ok = mkcontract::writeFile(path, write(standalone(current()->fx)));
+        m_notices.add(ok ? trf("Saved the preset %s: New effect offers it, in every project", name.c_str()) : trf("Cannot write %s", path.c_str()), !ok);
         return;
     }
     beforeEdit();
     Doc doc;
     doc.name = name;
-    if (m_nameFor == NameFor::Duplicate && current()) doc.fx = current()->fx;
-    if (m_nameFor == NameFor::New) doc.fx = presets()[static_cast<size_t>(m_preset)].fx;
+    if (m_nameFor == NameFor::Duplicate && current()) doc.fx = current()->fx, doc.base = current()->base;
+    if (m_nameFor == NameFor::New) {
+        const size_t preset = static_cast<size_t>(m_preset), own = preset - std::min(preset, presets().size());
+        doc.fx = preset < presets().size() ? presets()[preset].fx : m_ownPresets[own].second;
+    }
     m_docs.push_back(doc);
     sortDocs();
     selectName(name);
@@ -443,21 +454,61 @@ void App::undo(bool redo) {
     if (m_selected < 0 && !m_docs.empty()) m_selected = 0;
 }
 
-// The preview's simulation holds one effect, number 0; an edit changes the particles already in flight
-void App::showInPreview(const Effect& fx) {
-    if (!m_shown) m_sim.add(fx);
-    else if (*m_shown == fx) return;
-    else m_sim.set(0, fx);
-    m_shown = fx;
+void App::noteEdit(bool changed, std::vector<Doc>&& before) {
+    if (changed && !m_editOpen) { // the state before its first change
+        m_history.push(std::move(before));
+        m_editOpen = true;
+    }
+    if (!changed && !ImGui::IsAnyItemActive()) m_editOpen = false;
 }
 
-void App::play() {
+void App::copyEmitter() {
+    const Doc* d = current();
+    if (!d || m_emitter >= static_cast<int>(d->fx.emitters.size())) return;
+    ImGui::SetClipboardText(copyEmitters(d->fx, {static_cast<size_t>(m_emitter)}).c_str());
+    m_notices.add(trf("Copied %s: paste it into any effect", d->fx.emitters[static_cast<size_t>(m_emitter)].name.c_str()));
+}
+
+void App::pasteEmitter() {
     Doc* d = current();
-    if (!d) return;
-    showInPreview(d->fx);
-    m_sim.spawn(0, Vec3{}, m_strength);
-    m_sinceBurst = 0.0f;
-    m_previewOf = m_selected;
+    const char* text = ImGui::GetClipboardText();
+    if (!d || !text) return;
+    std::vector<Doc> before = m_docs;
+    const int first = pasteEmitters(d->fx, text, d->fx.emitters.empty() ? 0 : static_cast<size_t>(m_emitter) + 1);
+    if (first < 0) {
+        m_notices.warn(tr("There is no emitter in the clipboard."));
+        return;
+    }
+    m_history.push(std::move(before));
+    m_emitter = first;
+    m_emitterOf = d->name;
+}
+
+void App::loadPresets() {
+    m_ownPresets.clear();
+    if (m_userDir.empty()) return;
+    std::error_code ec;
+    for (fs::directory_iterator it(mkcontract::pathOf(m_userDir) / "presets", ec), end; !ec && it != end; it.increment(ec)) {
+        std::string text;
+        Effect fx;
+        if (it->path().extension() == kExtension && mkcontract::readFile(mkcontract::utf8Of(it->path()), text) && parse(text, fx))
+            m_ownPresets.emplace_back(mkcontract::utf8Of(it->path().stem()), std::move(fx));
+    }
+    std::sort(m_ownPresets.begin(), m_ownPresets.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+}
+
+// Unsaved effects go to the running games of the project, whole, so that they don't need a base that isn't saved either
+void App::updateLive() {
+    if (m_userDir.empty()) return; // a --frames run stays out of running games
+    if (m_time >= m_liveCheck) {
+        m_liveCheck = m_time + 1.0;
+        m_games = m_project.empty() ? std::vector<mkcontract::live::Instance>{} : mkcontract::live::findInstances(m_project);
+    }
+    LivePreview::Texts texts;
+    if (m_live)
+        for (const Doc& d : m_docs)
+            if (d.dirty()) texts.emplace(d.name, write(standalone(d.fx)));
+    m_livePreview.want(m_games, std::move(texts));
 }
 
 std::string App::title() const {
@@ -469,6 +520,7 @@ std::string App::title() const {
 }
 
 void App::shutdown() {
+    m_livePreview.stop(); // the games go back to their files
     m_recovery.close();
     for (auto& [step, texture] : m_discs) SDL_DestroyTexture(texture);
     m_discs.clear();
@@ -511,7 +563,10 @@ void App::frame(double dt) {
     if (!m_layoutDone || m_resetLayout) layoutDocks(dockspace);
     drawList();
     drawPreview(dt);
+    drawTimeline();
     drawInspector();
+    followBases(m_docs); // an effect shows the edits of the one it starts from
+    updateLive();
     drawNameDialog();
     drawDeleteDialog();
     keepUnsaved(dt);
@@ -539,7 +594,9 @@ void App::layoutDocks(unsigned dockspace) {
     const ImGuiID left = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.18f, nullptr, &rest);
     const ImGuiID right = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.34f, nullptr, &rest);
     ImGui::DockBuilderDockWindow("###Effects", left);
+    const ImGuiID below = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Down, 0.24f, nullptr, &rest);
     ImGui::DockBuilderDockWindow("###Preview", rest);
+    ImGui::DockBuilderDockWindow("###Timeline", below);
     ImGui::DockBuilderDockWindow("###Effect", right);
     ImGui::DockBuilderFinish(dockspace);
 }
@@ -556,7 +613,7 @@ void App::drawMenu() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Edit"))) {
-        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Rename effect", "Delete effect", "Search"}) c.menuItem(name);
+        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Rename effect", "Delete effect", "Copy emitter", "Paste emitters", "Save as preset", "Search"}) c.menuItem(name);
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Preview"))) {
@@ -564,6 +621,13 @@ void App::drawMenu() {
         c.menuItem("Clear particles");
         c.menuItem("Pause", m_paused);
         c.menuItem("Repeat bursts", m_loop);
+        ImGui::Separator();
+        c.menuItem("Compare with A", m_showA);
+        c.menuItem("Keep this as A");
+        c.menuItem("Go back to A");
+        ImGui::Separator();
+        c.menuItem("Show edits in the game", m_live);
+        c.menuItem("Play in the game");
         ImGui::Separator();
         c.menuItem("Guides", m_guides);
         c.menuItem("Grid", m_grid);
@@ -574,7 +638,7 @@ void App::drawMenu() {
         c.menuItem("Command Palette");
         c.menuItem("Keyboard Shortcuts");
         ImGui::Separator();
-        m_shell.panelItems({"Effects", "Preview", "Effect"});
+        m_shell.panelItems({"Effects", "Preview", "Timeline", "Effect"});
         ImGui::Separator();
         c.menuItem("Maximize Panel", m_shell.dock.maximized());
         c.menuItem("Reset layout");
@@ -626,14 +690,24 @@ void App::drawStatusBar() {
         cost.tooltip = trf("How much the effect draws over itself at its worst moment, seen from %.0f m: 1 screen is every pixel once. Above %.0f it can slow the game down; fewer or smaller particles help.",
                            static_cast<double>(kCostDistance), static_cast<double>(kHeavyScreens));
     }
+    mkkit::StatusItem live;
+    if (const LivePreview::Report r = m_livePreview.report(); r.games + r.old > 0) {
+        live.text = r.games ? trf("%d game(s) connected", r.games) : std::string(tr("The game is too old for a preview"));
+        live.tooltip = !r.error.empty() ? r.error : m_live ? tr("Unsaved edits show in the running game and editor of this project.") : tr("Unsaved edits aren't shown in the game (Preview menu).");
+        if (!r.error.empty() || !r.games) live.color = mkkit::warning();
+    }
     mkkit::statusBar({mkkit::unsavedStatus(dirty, [this] { saveAll(); }), std::move(bad),
                       {.text = d ? std::string("assets/effects/") + d->name + kExtension : std::string()}},
-                     {std::move(cost), {.text = trf("%d particles", static_cast<int>(m_sim.particles().size()))}});
+                     {std::move(live), std::move(cost), {.text = trf("%d particles", static_cast<int>(m_sim.particles().size()))}});
 }
 
 std::string App::effectDetail(const Effect& fx) {
     uint32_t count = 0;
-    for (const Emitter& e : fx.emitters) count += resolved(e, fx.params).count;
+    for (const Emitter& raw : fx.emitters) { // of one round
+        const Emitter e = resolved(raw, fx.params);
+        count += e.count + static_cast<uint32_t>(std::clamp(e.rate * e.duration, 0.0f, static_cast<float>(kMaxParticles)));
+        for (const Burst& b : e.bursts) count += b.count;
+    }
     const std::string text = trf("%d particles, %.2g s", static_cast<int>(std::min(count, kMaxParticles)), static_cast<double>(playLength(fx)));
     return fx.emitters.size() == 1 ? text : trf("%d emitters", static_cast<int>(fx.emitters.size())) + ", " + text;
 }
@@ -644,7 +718,14 @@ void App::drawList() {
     if (!open) return;
     if (ImGui::Begin(panelTitle(kIconEffects, "Effects").c_str(), open)) {
         m_listFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
-        const auto matches = [this](const Doc& d) { return !m_search[0] || mkkit::fuzzyScore(d.name, m_search) > 0; };
+        std::set<std::string> tags; // of all effects
+        for (const Doc& d : m_docs) tags.insert(d.fx.tags.begin(), d.fx.tags.end());
+        std::erase_if(m_tagsOn, [&](const std::string& t) { return !tags.contains(t); });
+        const auto matches = [this](const Doc& d) {
+            const auto has = [&](const std::string& tag) { return std::find(d.fx.tags.begin(), d.fx.tags.end(), tag) != d.fx.tags.end(); };
+            if (!std::all_of(m_tagsOn.begin(), m_tagsOn.end(), has)) return false;
+            return !m_search[0] || mkkit::fuzzyScore(d.name, m_search) > 0 || has(m_search);
+        };
         const int shown = static_cast<int>(std::count_if(m_docs.begin(), m_docs.end(), matches));
         mkkit::searchField("##search", trf("Search (%s)", m_shell.commands.shortcutOf("Search").c_str()).c_str(), m_search, sizeof(m_search),
                            {.shown = shown, .total = static_cast<int>(m_docs.size()), .focus = std::exchange(m_focusSearch, false)});
@@ -665,38 +746,31 @@ void App::drawList() {
         if (mkkit::iconButton(kIconDelete, tr("Delete effect"), {.iconFont = iconFont})) c.run("Delete effect");
         context("##delctx", "Delete effect", kIconDelete);
         ImGui::EndDisabled();
+        bool firstTag = true;
+        for (const std::string& tag : tags) {
+            if (!std::exchange(firstTag, false)) form::sameLineIfFits(ImGui::CalcTextSize(tag.c_str()).x + ImGui::GetFrameHeight());
+            bool on = m_tagsOn.contains(tag);
+            if (form::chip(tag.c_str(), &on)) {
+                if (on) m_tagsOn.insert(tag);
+                else m_tagsOn.erase(tag);
+            }
+        }
         if (m_docs.empty())
             mkkit::emptyState(tr("No effects in assets/effects yet."), [this] {
                 if (mkkit::actionButton(kIconAdd, tr("New effect"), {.primary = true, .iconFont = iconFont})) askName(NameFor::New);
             });
         else if (shown == 0)
             mkkit::noMatches();
+        // The ones in no folder, then folder by folder
+        std::map<std::string, std::vector<int>> folders;
         for (int i = 0; i < static_cast<int>(m_docs.size()); ++i) {
             const Doc& d = m_docs[static_cast<size_t>(i)];
-            if (!matches(d)) continue;
-            ImGui::PushID(i);
-            const int ignored = static_cast<int>(d.problems.size());
-            const std::string tooltip = ignored ? trf("%d line(s) the game ignores", ignored) : std::string();
-            if (mkkit::listRow({.id = "effect", .name = d.name,
-                                .detail = effectDetail(d.fx),
-                                .state = ignored ? trf("%d ignored", ignored) : std::string(), .stateColor = mkkit::warning(),
-                                .picture = [&](ImDrawList& draw, ImVec2 min, float size) { effectPicture(draw, min, size, d.name, d.fx); },
-                                .selected = i == m_selected, .unsaved = d.dirty(), .tooltip = tooltip.c_str()})) {
-                m_selected = i;
-                play();
-            }
-            if (ImGui::BeginPopupContextItem("##effectctx")) {
-                m_selected = i; // the commands act on the selected effect
-                c.menuItem("Play", false, kIconPlay);
-                c.menuItem("Duplicate effect", false, kIconCopy);
-                c.menuItem("Rename effect", false, kIconRename);
-                c.menuItem("Delete effect", false, kIconDelete);
-                ImGui::Separator();
-                c.menuItem("Save");
-                c.menuItem("Reload from disk");
-                ImGui::EndPopup();
-            }
-            ImGui::PopID();
+            const size_t slash = d.name.rfind('/');
+            if (matches(d)) folders[slash == std::string::npos ? std::string() : d.name.substr(0, slash)].push_back(i);
+        }
+        for (const auto& [folder, list] : folders) {
+            if (!folder.empty() && !form::foldSection(folder.c_str(), trf("%d effect(s)", static_cast<int>(list.size())).c_str(), true)) continue;
+            for (const int i : list) drawEffectRow(i);
         }
         if (ImGui::BeginPopupContextWindow("##effectsctx", ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
             c.menuItem("New effect", false, kIconAdd);
@@ -704,6 +778,36 @@ void App::drawList() {
         }
     }
     ImGui::End();
+}
+
+void App::drawEffectRow(int i) {
+    const Doc& d = m_docs[static_cast<size_t>(i)];
+    mkkit::Commands& c = m_shell.commands;
+    ImGui::PushID(i);
+    const int ignored = static_cast<int>(d.problems.size());
+    std::string tooltip = ignored ? trf("%d line(s) the game ignores", ignored) : std::string();
+    if (!d.fx.base.empty()) tooltip += (tooltip.empty() ? "" : "\n") + trf("Starts from %s", d.fx.base.c_str());
+    for (size_t k = 0; k < d.fx.tags.size(); ++k) tooltip += (k ? ", " : tooltip.empty() ? "" : "\n") + d.fx.tags[k];
+    if (mkkit::listRow({.id = "effect", .name = d.name.substr(d.name.rfind('/') + 1),
+                        .detail = effectDetail(d.fx),
+                        .state = ignored ? trf("%d ignored", ignored) : std::string(), .stateColor = mkkit::warning(),
+                        .picture = [&](ImDrawList& draw, ImVec2 min, float size) { effectPicture(draw, min, size, d.name, d.fx); },
+                        .selected = i == m_selected, .unsaved = d.dirty(), .tooltip = tooltip.empty() ? nullptr : tooltip.c_str()})) {
+        m_selected = i;
+        play();
+    }
+    if (ImGui::BeginPopupContextItem("##effectctx")) {
+        m_selected = i; // the commands act on the selected effect
+        c.menuItem("Play", false, kIconPlay);
+        c.menuItem("Duplicate effect", false, kIconCopy);
+        c.menuItem("Rename effect", false, kIconRename);
+        c.menuItem("Delete effect", false, kIconDelete);
+        ImGui::Separator();
+        c.menuItem("Save");
+        c.menuItem("Reload from disk");
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
 }
 
 // A small picture of the effect: a burst seen from the front, a third into its life, on the preview's dark
@@ -802,6 +906,22 @@ void App::drawPreviewOptions() {
     ImGui::SetItemTooltip("%s", tr("The feedback row's strength: scales the particle count"));
     row(tr("Speed"));
     form::slider("##speed", &m_timeScale, 0.05f, 2.0f, "%.2fx");
+    row(tr("Quality"));
+    if (form::slider("##quality", &m_quality, 0.0f, 1.0f, "%.2f")) m_states.clear();
+    ImGui::SetItemTooltip("%s", tr("Share of the particles, as a low graphics preset of the game leaves them"));
+    row(tr("Moves"));
+    form::beginSegments();
+    const char* motions[] = {trn("Still"), trn("In a circle"), trn("To and fro")};
+    for (int i = 0; i < 3; ++i)
+        if (form::segment(tr(motions[i]), static_cast<int>(m_motion) == i)) m_motion = static_cast<Motion>(i), m_states.clear();
+    form::endSegments();
+    if (m_motion != Motion::Still) {
+        row(tr("Moving speed"));
+        if (form::slider("##motion", &m_motionSpeed, 0.1f, 20.0f, "%.1f m/s")) m_states.clear();
+    }
+    row(tr("Height"));
+    if (form::slider("##height", &m_height, 0.0f, 3.0f, "%.2f m")) m_states.clear();
+    ImGui::SetItemTooltip("%s", tr("Above the ground, which particles that collide with the world bounce off"));
     row(tr("Background"));
     form::beginSegments();
     const char* backgrounds[] = {trn("Dark"), trn("Gray"), trn("Light")};
@@ -822,15 +942,15 @@ void App::drawPreview(double dt) {
     // The particles follow the selected effect; another one selected: start over with it
     if (m_previewOf != m_selected) {
         m_sim.clear();
+        m_scrubbed = false;
         m_previewOf = m_selected;
         m_sinceBurst = 1e9f;
     }
     if (d && !m_paused) {
         const float step = static_cast<float>(std::min(dt, 0.1)) * m_timeScale; // the engine clamps a frame to 0.1 s too
-        showInPreview(d->fx);
-        m_sim.step(step);
-        m_sinceBurst += step;
-        if (m_loop && m_sinceBurst >= std::max(m_interval, 0.05f)) play();
+        showInPreview(previewed(*d));
+        advance(step);
+        if (m_loop && m_sinceBurst >= std::max(m_interval, 0.05f) && !(loops(*m_shown) && m_sim.alive(m_handle))) play();
     }
     if (!visible) {
         ImGui::End();
@@ -864,6 +984,7 @@ void App::drawPreview(double dt) {
     };
     toggle(kIconPause, "Pause", tr("Pause"), m_paused);
     toggle(kIconRepeat, "Repeat bursts", tr("Repeat bursts"), m_loop);
+    toggle(kIconCompare, "Compare with A", tr("Compare with A (the saved file, or what Keep this as A kept)"), m_showA);
     ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f);
     ImGui::Dummy(ImVec2(0.0f, 0.0f));
     toggle(kIconGuides, "Guides", tr("Guides"), m_guides);
@@ -885,7 +1006,8 @@ void App::drawPreview(double dt) {
     }
     const ImVec2 b(a.x + size.x, a.y + size.y);
     ImGui::InvisibleButton("##viewport", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    if (ImGui::IsItemActive()) {
+    const bool hovered = ImGui::IsItemHovered();
+    if (ImGui::IsItemActive() && m_held.what == ViewHandle::None) {
         const ImVec2 delta = ImGui::GetIO().MouseDelta;
         m_yaw -= delta.x * 0.008f;
         m_pitch = std::clamp(m_pitch + delta.y * 0.008f, -1.45f, 1.45f);
@@ -905,33 +1027,16 @@ void App::drawPreview(double dt) {
         float dp, dq;
         if (view.project(p, sp, dp) && view.project(q, sq, dq)) draw->AddLine(sp, sq, color, width);
     };
-    if (m_grid) // 1 m ground grid, 10 m across, at the emitter's height
+    if (m_grid) // 1 m ground grid, 10 m across
         for (int i = -5; i <= 5; ++i) {
-            line(Vec3{static_cast<float>(i), 0, -5}, Vec3{static_cast<float>(i), 0, 5}, lineColor, i == 0 ? 2.0f : 1.0f);
-            line(Vec3{-5, 0, static_cast<float>(i)}, Vec3{5, 0, static_cast<float>(i)}, lineColor, i == 0 ? 2.0f : 1.0f);
+            line(Vec3{static_cast<float>(i), -m_height, -5}, Vec3{static_cast<float>(i), -m_height, 5}, lineColor, i == 0 ? 2.0f : 1.0f);
+            line(Vec3{-5, -m_height, static_cast<float>(i)}, Vec3{5, -m_height, static_cast<float>(i)}, lineColor, i == 0 ? 2.0f : 1.0f);
         }
-    if (d && m_guides) // each emitter's start sphere (three circles) and main direction, the selected one's stronger
-        for (int index = 0; index < static_cast<int>(d->fx.emitters.size()); ++index) {
-            const Emitter& e = d->fx.emitters[static_cast<size_t>(index)];
-            const int alpha = index == m_emitter ? 150 : 50;
-            const ImU32 guide = IM_COL32(110, 150, 255, alpha);
-            const float r = std::max(e.radius, 0.0f);
-            for (int axis = 0; axis < 3 && r > 0.0f; ++axis)
-                for (int i = 0; i < 32; ++i) {
-                    const float t0 = i * 2.0f * kPi / 32, t1 = (i + 1) * 2.0f * kPi / 32;
-                    const auto at = [&](float t) {
-                        const float c = std::cos(t) * r, s = std::sin(t) * r;
-                        return axis == 0 ? Vec3{c, s, 0} : axis == 1 ? Vec3{c, 0, s} : Vec3{0, c, s};
-                    };
-                    line(at(t0), at(t1), guide, 1.0f);
-                }
-            const float len = std::sqrt(e.direction.x * e.direction.x + e.direction.y * e.direction.y + e.direction.z * e.direction.z);
-            if (len > 1e-4f) line(Vec3{}, Vec3{e.direction.x / len, e.direction.y / len, e.direction.z / len}, IM_COL32(255, 200, 80, alpha + 50), 2.0f);
-        }
+    if (d && m_guides) drawGuides(*draw, view, m_showA ? previewed(*d) : d->fx);
     // Particles in spawn order, like the engine's one draw call (no sorting)
     m_drawn.clear();
     if (d) {
-        showInPreview(d->fx);
+        showInPreview(previewed(*d));
         m_sim.draw(m_drawn);
     }
     for (const Drawn& p : m_drawn) {
@@ -942,11 +1047,16 @@ void App::drawPreview(double dt) {
         if (half < 0.25f) continue;
         drawParticle(*draw, p, c, half);
     }
+    if (d) drawHandles(*draw, view, *d, hovered);
     const ImU32 textColor = m_background == 2 ? IM_COL32(0, 0, 0, 160) : IM_COL32(255, 255, 255, 150);
     if (!d) {
         const char* hint = tr("Select or add an effect.");
         const ImVec2 ts = ImGui::CalcTextSize(hint);
         draw->AddText(ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), textColor, hint);
+    }
+    if (d && m_showA) {
+        const char* what = m_keptA.contains(d->name) ? tr("A: the kept state") : tr("A: the saved file");
+        draw->AddText(ImVec2(a.x + pad, a.y + pad), textColor, what);
     }
     draw->PopClipRect();
     ImGui::End();
@@ -957,46 +1067,62 @@ void App::drawPresets() {
     ImGui::TextUnformatted(tr("Start from:"));
     const float dpi = form::dpi(), tile = 84.0f * dpi, picture = 60.0f * dpi;
     ImDrawList& draw = *ImGui::GetWindowDrawList();
-    for (int i = 0; i < static_cast<int>(presets().size()); ++i) {
-        const Preset& preset = presets()[static_cast<size_t>(i)];
+    const int built = static_cast<int>(presets().size());
+    int remove = -1;
+    for (int i = 0; i < built + static_cast<int>(m_ownPresets.size()); ++i) {
+        const bool own = i >= built;
+        const std::string id = own ? m_ownPresets[static_cast<size_t>(i - built)].first : presets()[static_cast<size_t>(i)].id;
+        const Effect& fx = own ? m_ownPresets[static_cast<size_t>(i - built)].second : presets()[static_cast<size_t>(i)].fx;
         if (i % 4) ImGui::SameLine();
         ImGui::PushID(i);
-        const char* name = tr(preset.name);
+        const char* name = own ? id.c_str() : tr(presets()[static_cast<size_t>(i)].name);
         const ImVec2 min = ImGui::GetCursorScreenPos(), size(tile, picture + ImGui::GetTextLineHeight() + 20.0f * dpi), max(min.x + size.x, min.y + size.y);
         if (ImGui::Selectable("##preset", i == m_preset, ImGuiSelectableFlags_NoAutoClosePopups, size)) {
             m_preset = i;
             if (m_offered == m_name) {
-                m_offered = freeName(preset.id);
+                m_offered = freeName(id);
                 std::snprintf(m_name, sizeof(m_name), "%s", m_offered.c_str());
             }
         }
-        effectPicture(draw, ImVec2(min.x + (tile - picture) * 0.5f, min.y + 8.0f * dpi), picture, std::string("?") + preset.id, preset.fx); // "?": no effect has it
-        const float text = ImGui::CalcTextSize(name).x;
+        effectPicture(draw, ImVec2(min.x + (tile - picture) * 0.5f, min.y + 8.0f * dpi), picture, std::string(own ? "?own " : "?") + id, fx); // "?": no effect has it
+        const float text = std::min(ImGui::CalcTextSize(name).x, tile);
         draw.AddText(ImVec2(min.x + (tile - text) * 0.5f, min.y + picture + 12.0f * dpi), ImGui::GetColorU32(i == m_preset ? ImGuiCol_Text : ImGuiCol_TextDisabled), name);
         if (i == m_preset) draw.AddRect(min, max, ImGui::GetColorU32(form::accent()), ImGui::GetStyle().FrameRounding, 0, 2.0f * dpi);
+        if (own && ImGui::BeginPopupContextItem("##presetctx")) {
+            if (ImGui::MenuItem(tr("Delete preset"))) remove = i - built;
+            ImGui::EndPopup();
+        }
         ImGui::PopID();
+    }
+    if (remove >= 0) {
+        std::error_code ec;
+        const std::string name = m_ownPresets[static_cast<size_t>(remove)].first;
+        fs::remove(mkcontract::pathOf(m_userDir) / "presets" / mkcontract::pathOf(name + kExtension), ec);
+        if (ec) m_notices.add(trf("Cannot delete %s: %s", name.c_str(), ec.message().c_str()), true);
+        loadPresets();
+        m_preset = 0;
     }
     ImGui::Spacing();
 }
 
 void App::drawNameDialog() {
     if (m_nameOpen) ImGui::OpenPopup("###name");
-    const bool renaming = m_nameFor == NameFor::Rename;
-    const char* heading = renaming ? tr("Rename effect") : m_nameFor == NameFor::Duplicate ? tr("Duplicate effect") : tr("New effect");
+    const bool renaming = m_nameFor == NameFor::Rename, preset = m_nameFor == NameFor::Preset;
+    const char* heading = renaming ? tr("Rename effect") : m_nameFor == NameFor::Duplicate ? tr("Duplicate effect") : m_nameFor == NameFor::Preset ? tr("Save as preset") : tr("New effect");
     if (ImGui::BeginPopupModal((std::string(heading) + "###name").c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         if (m_nameFor == NameFor::New) drawPresets();
-        ImGui::TextUnformatted(tr("Name (letters, digits, _ and -):"));
+        ImGui::TextUnformatted(preset ? tr("Name (letters, digits, _ and -):") : tr("Name (letters, digits, _ and -; fire/torch is in the folder fire):"));
         if (std::exchange(m_nameFocus, false)) ImGui::SetKeyboardFocusHere();
         ImGui::SetNextItemWidth(260.0f * form::dpi());
         ImGui::InputText("##name", m_name, sizeof(m_name));
         const std::string name = m_name;
-        const bool taken = std::any_of(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name && !(renaming && &d == current()); });
-        const bool ok = validName(name) && !taken;
+        const bool taken = !preset && std::any_of(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name && !(renaming && &d == current()); });
+        const bool valid = preset ? validName(name) : validEffectName(name), ok = valid && !taken;
         if (taken) ImGui::TextDisabled("%s", tr("An effect has this name."));
-        else if (!validName(name)) ImGui::TextDisabled("%s", tr("Use letters, digits, _ and - only."));
+        else if (!valid) ImGui::TextDisabled("%s", tr("Use letters, digits, _ and - only."));
         if (m_uses > 0) ImGui::TextDisabled("%s", trf("%d feedback line(s) use it and get the new name.", m_uses).c_str());
         ImGui::BeginDisabled(!ok);
-        const bool create = mkkit::actionButton(renaming ? kIconRename : kIconAdd, renaming ? tr("Rename") : tr("Create"), {.primary = true, .iconFont = iconFont}) || (ok && mkkit::confirmPressed());
+        const bool create = mkkit::actionButton(renaming ? kIconRename : preset ? kIconSave : kIconAdd, renaming ? tr("Rename") : preset ? tr("Save") : tr("Create"), {.primary = true, .iconFont = iconFont}) || (ok && mkkit::confirmPressed());
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (mkkit::actionButton(kIconCancel, tr("Cancel"), {.iconFont = iconFont}) || mkkit::cancelPressed()) {
@@ -1026,6 +1152,11 @@ void App::drawDeleteDialog() {
         ImGui::TextUnformatted(trf("%d feedback line(s) use it and will show nothing.", m_uses).c_str());
         ImGui::PopStyleColor();
     }
+    if (m_derived > 0) {
+        ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
+        ImGui::TextUnformatted(trf("%d effect(s) start from it and will lose what they take from it.", m_derived).c_str());
+        ImGui::PopStyleColor();
+    }
     ImGui::TextDisabled("%s", tr("Undo brings it back until you close MkFx or open another project."));
     ImGui::Spacing();
     const bool yes = mkkit::actionButton(kIconDelete, tr("Delete"), {.primary = true, .iconFont = iconFont}) || mkkit::confirmPressed();
@@ -1045,7 +1176,7 @@ void App::keepUnsaved(double dt) {
     const bool ok = m_recovery.update(m_time, [&] {
         std::vector<mkkit::RecoveryFile> files;
         for (const Doc& d : m_docs)
-            if (d.dirty()) files.push_back({folder + d.name + kExtension, write(d.fx)});
+            if (d.dirty()) files.push_back({folder + d.name + kExtension, textOf(d)});
         return files;
     });
     if (!ok) m_notices.warn(mkkit::recoveryWriteProblem());
@@ -1053,16 +1184,24 @@ void App::keepUnsaved(double dt) {
     beforeEdit();
     std::string first;
     for (const mkkit::RecoveryFile& f : m_recovery.take()) {
-        const std::string name = mkcontract::utf8Of(mkcontract::pathOf(f.path).stem());
+        const std::string name = f.path.substr(folder.size(), f.path.size() - folder.size() - std::string_view(kExtension).size());
         Effect fx;
         std::vector<Problem> problems;
-        parse(f.text, fx, &problems);
+        const auto bases = [this](const std::string& base, std::string& text) { // as they are open here
+            const Doc* d = findDoc(m_docs, base);
+            if (d) text = write(standalone(d->fx));
+            return d != nullptr;
+        };
+        parse(f.text, fx, &problems, nullptr, bases);
+        const Doc* from = fx.base.empty() ? nullptr : findDoc(m_docs, fx.base);
+        const std::optional<Effect> base = from ? std::optional(standalone(from->fx)) : std::nullopt;
         const auto doc = std::find_if(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return d.name == name; });
-        if (doc != m_docs.end()) doc->fx = fx;
+        if (doc != m_docs.end()) doc->fx = fx, doc->base = base;
         else { // a new effect, or its file is gone
             Doc d;
             d.name = name;
             d.fx = fx;
+            d.base = base;
             m_docs.push_back(std::move(d));
         }
         if (first.empty()) first = name;

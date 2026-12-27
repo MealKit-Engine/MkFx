@@ -28,6 +28,18 @@
 
 namespace {
 
+// The effects a file's `base` line names are beside it, or above it when it is in a folder: assets/effects/<name>.fx
+mkfx::FindBase basesOf(const std::string& file) {
+    std::error_code ec;
+    std::filesystem::path folder = std::filesystem::absolute(mkcontract::pathOf(file), ec).parent_path();
+    for (std::filesystem::path up = folder; up.has_relative_path(); up = up.parent_path())
+        if (up.filename() == mkfx::kFolder && up.parent_path().filename() == "assets") {
+            folder = up;
+            break;
+        }
+    return [folder](const std::string& name, std::string& text) { return mkcontract::readFile(mkcontract::utf8Of(folder / mkcontract::pathOf(name + mkfx::kExtension)), text); };
+}
+
 int check(const std::vector<std::string>& files) {
     int bad = 0;
     for (const std::string& file : files) {
@@ -39,7 +51,7 @@ int check(const std::vector<std::string>& files) {
         }
         mkfx::Effect fx;
         std::vector<mkfx::Problem> problems, outOfRange;
-        const bool ok = mkfx::parse(text, fx, &problems, &outOfRange);
+        const bool ok = mkfx::parse(text, fx, &problems, &outOfRange, basesOf(file));
         problems.insert(problems.end(), outOfRange.begin(), outOfRange.end());
         std::stable_sort(problems.begin(), problems.end(), [](const mkfx::Problem& a, const mkfx::Problem& b) { return a.line < b.line; });
         for (const mkfx::Problem& p : problems) std::printf("%s(%d): %s\n", file.c_str(), p.line, p.message.c_str());
@@ -75,14 +87,14 @@ int rename(const std::string& project, const std::string& from, const std::strin
         return 1;
     };
     if (project.empty()) return fail("--project <folder> is missing");
-    if (!mkfx::validName(from) || !mkfx::validName(to)) return fail("a name has letters, digits, _ and - only");
+    if (!mkfx::validEffectName(from) || !mkfx::validEffectName(to)) return fail("a name has letters, digits, _ and - only, and / after a folder");
     if (!mkcontract::pathExists(mkcontract::joinPath(project, std::string("assets/") + mkfx::kFolder + "/" + from + mkfx::kExtension)))
         return fail("no such effect in " + project + "/assets/effects");
     if (from == to) return fail("this is its name already");
     const mkfx::tool::Renamed done = mkfx::tool::renameEffect(project, from, to);
     if (done.taken) return fail("an effect named " + to + " is there already");
     if (!done.ok) return fail("cannot change " + done.file + (done.message.empty() ? "" : ": " + done.message));
-    std::printf("RENAME ok %s -> %s, %d feedback line(s)\n", from.c_str(), to.c_str(), done.lines);
+    std::printf("RENAME ok %s -> %s, %d feedback line(s), %d effect(s) that start from it\n", from.c_str(), to.c_str(), done.lines, done.effects);
     return 0;
 }
 
@@ -92,15 +104,12 @@ int costs(const std::string& project, const std::string& only, float maxScreens)
         mkfx::Cost cost;
     };
     std::vector<Line> lines;
-    std::error_code ec;
     int bad = 0;
-    for (std::filesystem::directory_iterator it(mkcontract::pathOf(project) / "assets" / mkfx::kFolder, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->path().extension() != mkfx::kExtension) continue;
-        const std::string name = mkcontract::utf8Of(it->path().stem());
+    for (const std::string& name : mkfx::tool::effectNames(project)) {
         if (!only.empty() && name != only) continue;
         std::string text;
         mkfx::Effect fx;
-        if (!mkcontract::readFile(mkcontract::utf8Of(it->path()), text) || !mkfx::parse(text, fx)) {
+        if (!mkcontract::readFile(mkfx::tool::effectFile(project, name), text) || !mkfx::parse(text, fx, nullptr, nullptr, mkfx::tool::baseFiles(project))) {
             std::printf("COST FAIL %s: cannot read\n", name.c_str());
             ++bad;
             continue;
@@ -162,8 +171,11 @@ int main(int argc, char** argv) {
     // --file with a path and no --project: the project is the folder above assets/effects
     if (project.empty() && !file.empty()) {
         const std::filesystem::path p = mkcontract::pathOf(file);
-        if (p.has_parent_path() && p.parent_path().filename() == "effects" && p.parent_path().parent_path().filename() == "assets")
-            project = mkcontract::utf8Of(p.parent_path().parent_path().parent_path());
+        for (std::filesystem::path up = p.parent_path(); up.has_relative_path(); up = up.parent_path()) // it may be in a folder of effects/
+            if (up.filename() == "effects" && up.parent_path().filename() == "assets") {
+                project = mkcontract::utf8Of(up.parent_path().parent_path());
+                break;
+            }
     }
     mkfx::tool::App app;
     mkkit::SdlAppHooks hooks;

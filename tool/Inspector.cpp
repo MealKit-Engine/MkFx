@@ -1,5 +1,6 @@
 // The [Effect] panel: the emitters of the selected effect, its parameters, and the fields of the selected emitter
 #include "App.h"
+#include "ProjectFiles.h"
 #include "Strings.h"
 
 #include <mkkit/Controls.h>
@@ -24,7 +25,12 @@ constexpr const char* kIconUp = "\xEF\x86\x9B";        // arrow_up
 constexpr const char* kIconDown = "\xEF\x85\x88";      // arrow_down
 
 // The words of Kind::Choice fields on screen (mkfx/Effect.cpp has the words in the file)
-constexpr std::pair<const char*, const char*> kChoiceLabels[] = {{"add", trn("Add (glow)")}, {"alpha", trn("Alpha (cover)")}};
+constexpr std::pair<const char*, const char*> kChoiceLabels[] = {
+    {"add", trn("Add (glow)")}, {"alpha", trn("Alpha (cover)")}, {"no", trn("No")}, {"yes", trn("Yes")},
+    {"birth", trn("When it is born")}, {"death", trn("When it is gone")}, {"collision", trn("When it hits something")},
+    {"sphere", trn("Sphere")}, {"cone", trn("Cone")}, {"box", trn("Box")}, {"ring", trn("Ring")}, {"edge", trn("Edge")}, {"mesh", trn("Model surface")},
+    {"world", trn("World")}, {"local", trn("Local")}, {"none", trn("Nothing")}, {"floor", trn("Floor")},
+};
 const char* choiceLabel(const char* word) {
     for (const auto& [key, label] : kChoiceLabels)
         if (std::string_view(key) == word) return tr(label);
@@ -33,12 +39,81 @@ const char* choiceLabel(const char* word) {
 
 } // namespace
 
-bool App::drawEmitters(Effect& fx) {
+// What the whole effect has: where it starts from, tags, and what happens when there is too much of it
+bool App::drawEffectFields(Doc& doc) {
+    Effect& fx = doc.fx;
+    bool changed = false;
+    form::label(tr("Starts from"), tr("Another effect: this one has all of it, and keeps only what you change here. An edit of the other one shows here too."));
+    if (ImGui::BeginCombo("##base", fx.base.empty() ? tr("nothing") : fx.base.c_str())) {
+        std::string to = fx.base;
+        if (ImGui::Selectable(tr("nothing"), fx.base.empty())) to.clear();
+        for (const Doc& d : m_docs)
+            if (!startsFrom(m_docs, d.name, doc.name) && ImGui::Selectable(d.name.c_str(), d.name == fx.base)) to = d.name;
+        ImGui::EndCombo();
+        if (to != fx.base) {
+            if (to.empty()) fx.base.clear(), doc.base.reset(); // what it had of the other one is its own now
+            else {
+                Effect own = standalone(fx);
+                if (!fx.base.empty() || (own.emitters.size() == 1 && own.emitters[0] == Emitter{})) { // only its own changes move to the new base
+                    parse(write(fx, doc.base ? &*doc.base : nullptr), own, nullptr, nullptr, [](const std::string&, std::string&) { return false; });
+                    if (fx.base.empty()) own.emitters.clear(); // a new effect as it was made: nothing of its own yet
+                }
+                const Doc* from = findDoc(m_docs, to);
+                own.base = to;
+                doc.base = standalone(from->fx);
+                fx = rebased(own, std::nullopt, doc.base);
+            }
+            changed = true;
+        }
+    }
+    std::string tags;
+    for (const std::string& t : fx.tags) tags += (tags.empty() ? "" : " ") + t;
+    if (const std::string of = doc.name + ":" + tags; m_tagsOf != of) m_tagsOf = of, std::snprintf(m_tags, sizeof(m_tags), "%s", tags.c_str());
+    form::label(tr("Tags"), tr("Words to find it by in the list, with spaces between them"));
+    ImGui::InputText("##tags", m_tags, sizeof(m_tags));
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        std::vector<std::string> list;
+        std::string word;
+        for (const char* c = m_tags;; ++c) {
+            if (*c && *c != ' ' && *c != ',') {
+                word += *c;
+                continue;
+            }
+            if (validName(word) && std::find(list.begin(), list.end(), word) == list.end()) list.push_back(word);
+            word.clear();
+            if (!*c) break;
+        }
+        if (list != fx.tags) fx.tags = std::move(list), changed = true;
+        m_tagsOf.clear();
+    }
+    std::string summary;
+    const auto add = [&](const std::string& text) { summary += (summary.empty() ? "" : ", ") + text; };
+    if (fx.priority) add(trf("priority %d", fx.priority));
+    if (fx.cap) add(trf("at most %u", fx.cap));
+    if (fx.reachNone > 0.0f) add(trf("up to %g m", static_cast<double>(fx.reachNone)));
+    if (!form::foldSection(tr("Limits"), summary.empty() ? tr("none") : summary.c_str())) return changed;
+    form::label(tr("Priority"), tr("When there are more particles than the game can hold, effects of a lower priority lose theirs first"));
+    changed |= form::slider("##priority", &fx.priority, -5, 5, "%d");
+    form::label(tr("Most particles"), tr("Of this effect at once, all of its plays together (0: no limit)"));
+    int cap = static_cast<int>(fx.cap);
+    if (form::slider("##cap", &cap, 0, 4096, "%d", ImGuiSliderFlags_Logarithmic)) fx.cap = static_cast<uint32_t>(std::max(cap, 0)), changed = true;
+    const float half = (form::label(tr("Reach"), tr("From the camera (m): all particles up to the first distance, none from the second one on (0 and 0: everywhere)")) - ImGui::GetStyle().ItemInnerSpacing.x) * 0.5f;
+    ImGui::SetNextItemWidth(half);
+    changed |= ImGui::DragFloat("##full", &fx.reachFull, 0.2f, 0.0f, 10000.0f, "%.3g", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+    ImGui::SetNextItemWidth(half);
+    changed |= ImGui::DragFloat("##noneat", &fx.reachNone, 0.2f, 0.0f, 10000.0f, "%.3g", ImGuiSliderFlags_AlwaysClamp);
+    if (changed && fx.reachNone > 0.0f) fx.reachNone = std::max(fx.reachNone, fx.reachFull);
+    return changed;
+}
+
+bool App::drawEmitters(Doc& doc) {
+    Effect& fx = doc.fx;
     bool changed = false;
     std::vector<Emitter>& list = fx.emitters;
     form::section(tr("Emitters"));
     // Edits of the list run after it is drawn
-    enum class Do { Nothing, Add, Duplicate, Remove, Up, Down } what = Do::Nothing;
+    enum class Do { Nothing, Add, Duplicate, Remove, Up, Down, Reset } what = Do::Nothing;
     const int count = static_cast<int>(list.size());
     const auto item = [&](const char* glyph, const char* name, Do action, bool enabled) {
         ImGui::BeginDisabled(!enabled);
@@ -58,7 +133,15 @@ bool App::drawEmitters(Effect& fx) {
         Effect alone; // its picture without the others
         alone.params = fx.params;
         alone.emitters = {e};
+        alone.emitters[0].from.clear(); // it would never play
+        // With a base: whose emitter it is
+        const Emitter* source = nullptr;
+        if (doc.base)
+            for (const Emitter& b : doc.base->emitters)
+                if (b.name == e.name) source = &b;
+        const bool own = source && !(*source == e);
         if (mkkit::listRow({.id = "emitter", .name = e.name, .detail = effectDetail(alone),
+                            .state = !source ? std::string() : own ? tr("changed") : tr("from the base"),
                             .picture = [&](ImDrawList& draw, ImVec2 min, float size) { effectPicture(draw, min, size, "?e" + std::to_string(i), alone); },
                             .selected = i == m_emitter}))
             m_emitter = i;
@@ -67,7 +150,10 @@ bool App::drawEmitters(Effect& fx) {
             const auto entry = [&](const char* name, Do action, bool enabled) {
                 if (ImGui::MenuItem(tr(name), nullptr, false, enabled)) what = action;
             };
+            m_shell.commands.menuItem("Copy emitter");
+            m_shell.commands.menuItem("Paste emitters");
             entry(trn("Duplicate emitter"), Do::Duplicate, true);
+            if (source) entry(trn("Take the base's values"), Do::Reset, own);
             entry(trn("Remove emitter"), Do::Remove, true);
             entry(trn("Move up (drawn earlier, behind)"), Do::Up, i > 0);
             entry(trn("Move down (drawn later, in front)"), Do::Down, i + 1 < count);
@@ -89,6 +175,10 @@ bool App::drawEmitters(Effect& fx) {
     case Do::Remove:
         list.erase(list.begin() + m_emitter);
         m_emitter = std::max(std::min(m_emitter, count - 2), 0);
+        break;
+    case Do::Reset:
+        for (const Emitter& b : doc.base->emitters)
+            if (b.name == list[at].name) list[at] = b;
         break;
     case Do::Up: std::swap(list[at], list[at - 1]), --m_emitter; break;
     case Do::Down: std::swap(list[at], list[at + 1]), ++m_emitter; break;
@@ -163,12 +253,13 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
     ImGui::InputText("##name", m_emitterName, sizeof(m_emitterName));
     if (ImGui::IsItemDeactivatedAfterEdit()) {
         const std::string name = m_emitterName;
-        if (validName(name) && freeEmitterName(fx, name) == name) e.name = name, changed = true;
+        if (validName(name) && freeEmitterName(fx, name) == name) renameEmitter(fx, static_cast<size_t>(m_emitter), name), changed = true;
         else if (name != e.name) m_notices.warn(tr("An emitter's name has letters, digits, _ and - and is there once."));
         m_naming.clear();
     }
     const char* group = nullptr;
     for (const Field& f : fields()) {
+        if (!shown(e, f)) continue;
         if (!group || std::string_view(group) != f.group) form::section(tr(group = f.group));
         const std::string of = effect + "." + e.name + "." + f.key;
         ImGui::PushID(f.key);
@@ -181,6 +272,30 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
             form::label(tr(f.label), tr(f.tooltip));
             changed |= ImGui::DragFloat3("##v", &static_cast<Vec3*>(at(e, f))->x, 0.01f, f.lo, f.hi, "%.2f");
             break;
+        case Kind::Text: {
+            std::string& v = *static_cast<std::string*>(at(e, f));
+            const bool emitter = std::string_view(f.key) == "from";
+            form::label(tr(f.label), tr(f.tooltip));
+            if (ImGui::BeginCombo("##v", !v.empty() ? v.c_str() : emitter ? tr("the effect") : tr("nothing"))) {
+                if (ImGui::Selectable(emitter ? tr("the effect") : tr("nothing"), v.empty())) v.clear(), changed = true;
+                if (emitter) {
+                    for (const Emitter& other : fx.emitters)
+                        if (other.name != e.name && ImGui::Selectable(other.name.c_str(), v == other.name)) v = other.name, changed = true;
+                } else {
+                    if (ImGui::IsWindowAppearing()) m_assetNames = assetFiles(m_project, {".glb", ".gltf"});
+                    for (const std::string& file : m_assetNames)
+                        if (ImGui::Selectable(file.c_str(), v == file)) v = file, changed = true;
+                }
+                ImGui::EndCombo();
+            }
+            if (emitter && sourceMissing(fx, static_cast<size_t>(m_emitter))) {
+                ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
+                ImGui::TextWrapped("%s", tr("It never plays: that emitter isn't there, or they go around in a circle."));
+                ImGui::PopStyleColor();
+            }
+            break;
+        }
+        case Kind::Bursts: changed |= burstRows(e, f, iconFont); break;
         case Kind::Choice: {
             form::label(tr(f.label), tr(f.tooltip));
             uint32_t& v = *static_cast<uint32_t*>(at(e, f));
@@ -221,15 +336,11 @@ void App::drawInspector() {
         }
         std::vector<Doc> before = m_docs; // what undo goes back to if something changes this frame
         m_emitter = std::clamp(m_emitter, 0, std::max(static_cast<int>(d->fx.emitters.size()) - 1, 0)); // an undo step may have taken some
-        bool changed = drawEmitters(d->fx);
+        bool changed = drawEffectFields(*d);
+        changed |= drawEmitters(*d);
         changed |= drawParams(d->fx);
         if (!d->fx.emitters.empty()) changed |= drawFields(d->fx, d->name);
-        // One undo step per drag, typed value or picker session: the state before its first change
-        if (changed && !m_editOpen) {
-            m_history.push(std::move(before));
-            m_editOpen = true;
-        }
-        if (!changed && !ImGui::IsAnyItemActive()) m_editOpen = false;
+        noteEdit(changed, std::move(before));
     }
     ImGui::End();
 }

@@ -26,6 +26,8 @@ inline constexpr uint32_t kMaxParticles = kMaxCount;
 inline constexpr float kMaxPrewarm = 60.0f; // seconds
 
 Vec3 rotate(Quat q, Vec3 v);
+// The emitter's direction (length 1, up when it has none) and the two axes across it that its cone, ring and vortex lie in
+void shapeAxes(const Emitter& emitter, Vec3& direction, Vec3& u, Vec3& v);
 
 // A play of an effect that somebody holds. Stays harmless after its effect is over
 struct Handle {
