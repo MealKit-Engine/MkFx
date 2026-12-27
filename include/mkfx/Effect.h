@@ -221,6 +221,9 @@ void bindParam(Emitter& emitter, std::string_view field, std::string_view param)
 // The emitter with its parameters multiplied in, as the simulation uses it. params: the values to use (an effect's own when they are its)
 Emitter resolved(const Emitter& emitter, const std::vector<Param>& params);
 
+// One number at the start of the text, with a point whatever the user's language says. Where it ends, or null: there is none, or it is out of range
+const char* readFloat(const char* text, const char* end, float& out);
+
 enum class Kind { UInt, Float, Vec3, Curve, Gradient, Choice, Text, Bursts };
 
 // One emitter field: the key in the file, texts (English; a tool shows them through tr()), the inspector group and the slider range

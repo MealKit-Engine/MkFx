@@ -20,8 +20,8 @@ std::string_view trimmed(std::string_view s) {
 
 bool readNumber(std::string_view text, float& out) {
     float v = 0.0f;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), v);
-    if (error != std::errc() || end != text.data() + text.size() || !std::isfinite(v)) return false;
+    const char* const end = text.data() + text.size();
+    if (readFloat(text.data(), end, v) != end || !std::isfinite(v)) return false;
     out = v;
     return true;
 }

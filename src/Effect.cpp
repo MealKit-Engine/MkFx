@@ -13,7 +13,32 @@
 #include <system_error>
 #include <utility>
 
+#ifdef __APPLE__
+#include <cerrno>
+#include <xlocale.h>
+#endif
+
 namespace mkfx {
+
+const char* readFloat(const char* text, const char* end, float& out) {
+#ifdef __APPLE__ // the libc++ of Xcode 16.4 has no std::from_chars for float
+    const char* stop = text; // from_chars takes no space, + or hexadecimal number
+    while (stop < end && *stop != ' ' && *stop != '\t' && *stop != 'x' && *stop != 'X') ++stop;
+    if (stop == text || *text == '+') return nullptr;
+    const std::string word(text, stop);
+    static const locale_t plain = newlocale(LC_ALL_MASK, "C", nullptr);
+    char* last = nullptr;
+    errno = 0;
+    const float v = strtof_l(word.c_str(), &last, plain);
+    if (last == word.c_str() || (errno == ERANGE && (v == 0.0f || v > 1.0f || v < -1.0f))) return nullptr; // too small or too big; a denormal is fine
+    out = v;
+    return text + (last - word.c_str());
+#else
+    const std::from_chars_result r = std::from_chars(text, end, out);
+    return r.ec == std::errc{} ? r.ptr : nullptr;
+#endif
+}
+
 namespace {
 
 #define MKFX_FIELD(key, kind, label, tip, group, lo, hi, log) {#key, Kind::kind, label, tip, group, lo, hi, log, offsetof(Emitter, key), {}}
@@ -36,9 +61,8 @@ bool parseFloats(std::string_view text, float* out, int count) {
     for (int i = 0; i < count; ++i) {
         while (p < end && (*p == ' ' || *p == '\t')) ++p;
         if (p < end && *p == '+') ++p;
-        const std::from_chars_result r = std::from_chars(p, end, out[i]);
-        if (r.ec != std::errc{}) return false;
-        p = r.ptr;
+        p = readFloat(p, end, out[i]);
+        if (!p) return false;
     }
     while (p < end && (*p == ' ' || *p == '\t')) ++p;
     return p == end;
