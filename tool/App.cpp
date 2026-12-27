@@ -34,19 +34,8 @@ constexpr const char* kIconPlay = "\xEF\x98\x85";       // play
 constexpr const char* kIconCancel = "\xEF\x8D\xA9"; // dismiss
 constexpr const char* kIconRename = "\xEF\x8F\x9D"; // edit
 constexpr const char* kIconDelete = "\xEF\x8D\x8C"; // delete
-constexpr const char* kIconPause = "\xEF\x96\xA1"; // pause
-constexpr const char* kIconRepeat = "\xEF\x85\xB1"; // arrow_repeat_all
-constexpr const char* kIconCompare = "\xEE\xAD\xA0"; // split_vertical: A/B
 constexpr const char* kIconSave = "\xEF\x99\xBF"; // save
-constexpr const char* kIconGuides = "\xEF\x9E\x81"; // target: start sphere and direction
-constexpr const char* kIconGrid = "\xEE\x86\x9C"; // border_all
-constexpr const char* kIconMore = "\xEE\xA0\xA4"; // more_horizontal
-constexpr const char* kIconStop = "\xEF\x9C\xAA";       // stop: clear the particles
 constexpr const char* kIconEffects = "\xEF\x9E\xAE";    // text_bullet_list_tree: Effects (list)
-constexpr const char* kIconPreview = "\xEF\x8D\x99";    // desktop: Preview
-
-constexpr int kSoftSteps = 32;           // disc textures per softness step
-constexpr int kDiscSize = 64;
 
 long long writeTime(const std::string& path) {
     std::error_code ec;
@@ -124,7 +113,7 @@ void App::buildCommands() {
          },
          .flags = mkkit::kWhileTyping},
         {.name = trn("Play"), .chord = ImGuiKey_F5, .chord2 = ImGuiKey_Space, .enabled = has, .run = [this] { play(); }, .section = trn("Preview")},
-        {.name = trn("Clear particles"), .chord = ImGuiKey_Escape, .run = [this] { m_sim.clear(); },
+        {.name = trn("Clear particles"), .chord = ImGuiKey_Escape, .run = [this] { clearPreview(); },
          .keysApply = [] { return !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId); }},
         {.name = trn("Pause"), .chord = ImGuiKey_P, .run = [this] { m_paused = !m_paused; }},
         {.name = trn("Compare with A"), .chord = ImGuiKey_B, .enabled = has, .run = [this] { m_showA = !m_showA; }},
@@ -147,6 +136,10 @@ void App::buildCommands() {
         {.name = trn("Repeat bursts"), .chord = ImGuiKey_L, .run = [this] { m_loop = !m_loop; }},
         {.name = trn("Guides"), .run = [this] { m_guides = !m_guides; }},
         {.name = trn("Grid"), .chord = ImGuiKey_G, .run = [this] { m_grid = !m_grid; }},
+        {.name = trn("Overdraw"), .chord = ImGuiKey_O, .enabled = [this] { return m_view.ready() && !m_simple; }, .run = [this] { m_overdraw = !m_overdraw; }},
+        {.name = trn("Play the reaction"), .chord = ImGuiKey_R, .run = [this] { m_reactionOn = !m_reactionOn, m_reacting.clear(), m_sound.stop(); }},
+        {.name = trn("Sound"), .chord = ImGuiKey_M, .run = [this] { m_soundOn = !m_soundOn, m_sound.stop(); }},
+        {.name = trn("Import pictures"), .enabled = [this] { return current() && !current()->fx.emitters.empty(); }, .run = [this] { browsePictures(); }, .section = trn("File")},
         {.name = trn("Reset camera"), .chord = ImGuiKey_Home,
          .run = [this] {
              m_yaw = 0.6f;
@@ -203,6 +196,13 @@ bool App::openProject(const std::string& folder) {
     m_history.clear();
     m_selected = -1;
     m_sim.clear();
+    m_shapes.setProject(m_project);
+    m_view.setProject(m_project);
+    m_sound.setProject(m_project);
+    m_reacting.clear();
+    m_reactionsOf.clear();
+    m_behind = ViewSettings::Behind::Nothing, m_behindFile.clear();
+    clearPictures();
     scan();
     if (!m_docs.empty()) m_selected = 0;
     m_recovery.open(m_userDir, m_project);
@@ -524,6 +524,11 @@ void App::shutdown() {
     m_recovery.close();
     for (auto& [step, texture] : m_discs) SDL_DestroyTexture(texture);
     m_discs.clear();
+    clearPictures();
+    for (SDL_Texture** t : {&m_picture, &m_packedTexture})
+        if (*t) SDL_DestroyTexture(std::exchange(*t, nullptr));
+    m_sound.stop();
+    m_view.shutdown();
     m_icons.clear();
 }
 
@@ -539,6 +544,7 @@ void App::frame(double dt) {
         }
         if (!folder.empty()) requestProject(folder);
     }
+    takePictures();
     pollFiles(dt);
     m_shell.frame(
         [this](const char* query, const mkkit::Palette::Add& add) {
@@ -550,7 +556,7 @@ void App::frame(double dt) {
                 }, mkkit::fuzzyScore(name, query));
             }
         },
-        m_nameOpen || m_deleteOpen);
+        m_nameOpen || m_deleteOpen || m_importOpen);
     drawMenu();
     if (m_project.empty()) {
         drawStart();
@@ -569,6 +575,7 @@ void App::frame(double dt) {
     updateLive();
     drawNameDialog();
     drawDeleteDialog();
+    drawImportDialog();
     keepUnsaved(dt);
     drawUnsavedDialog();
     drawToasts();
@@ -609,7 +616,7 @@ void App::drawMenu() {
     if (!ImGui::BeginMainMenuBar()) return;
     mkkit::Commands& c = m_shell.commands;
     if (ImGui::BeginMenu(tr("File"))) {
-        for (const char* name : {"Open project folder", "Save", "Save all", "Reload from disk", "Quit"}) c.menuItem(name);
+        for (const char* name : {"Open project folder", "Save", "Save all", "Reload from disk", "Import pictures", "Quit"}) c.menuItem(name);
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Edit"))) {
@@ -629,8 +636,12 @@ void App::drawMenu() {
         c.menuItem("Show edits in the game", m_live);
         c.menuItem("Play in the game");
         ImGui::Separator();
+        c.menuItem("Play the reaction", m_reactionOn);
+        c.menuItem("Sound", m_soundOn);
+        ImGui::Separator();
         c.menuItem("Guides", m_guides);
         c.menuItem("Grid", m_grid);
+        c.menuItem("Overdraw", m_overdraw);
         c.menuItem("Reset camera");
         ImGui::EndMenu();
     }
@@ -808,258 +819,6 @@ void App::drawEffectRow(int i) {
         ImGui::EndPopup();
     }
     ImGui::PopID();
-}
-
-// A small picture of the effect: a burst seen from the front, a third into its life, on the preview's dark
-void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx) {
-    Thumb& t = m_thumbs[key];
-    if (!t.made || !(t.fx == fx)) {
-        t.made = true;
-        t.fx = fx;
-        t.drawn.clear();
-        Effect few = fx;
-        for (Emitter& e : few.emitters) e.count = std::clamp(e.count, 1u, 64u);
-        Simulation sim;
-        sim.spawn(sim.add(few), Vec3{});
-        const float life = std::min(playLength(few) * 0.35f, 10.0f);
-        const int steps = std::clamp(static_cast<int>(life * 60.0f), 1, 120);
-        for (int i = 0; i < steps; ++i) sim.step(life / static_cast<float>(steps));
-        sim.draw(t.drawn);
-        float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
-        for (const Drawn& p : t.drawn) {
-            const float at[2] = {p.position.x, p.position.y}, half = p.size * 0.35f; // the soft edge may be cut
-            for (int k = 0; k < 2; ++k) lo[k] = std::min(lo[k], at[k] - half), hi[k] = std::max(hi[k], at[k] + half);
-        }
-        t.center[0] = (lo[0] + hi[0]) * 0.5f, t.center[1] = (lo[1] + hi[1]) * 0.5f;
-        t.extent = std::max({hi[0] - lo[0], hi[1] - lo[1], 0.05f});
-    }
-    const ImVec2 max(min.x + size, min.y + size);
-    draw.AddRectFilled(min, max, IM_COL32(18, 20, 26, 255), size * 0.14f);
-    draw.PushClipRect(min, max, true);
-    const float scale = size * 0.94f / t.extent;
-    for (const Drawn& p : t.drawn) {
-        const ImVec2 c(min.x + size * 0.5f + (p.position.x - t.center[0]) * scale, min.y + size * 0.5f - (p.position.y - t.center[1]) * scale);
-        drawParticle(draw, p, c, std::max(p.size * 0.5f * scale, 0.6f));
-    }
-    draw.PopClipRect();
-}
-
-void App::drawParticle(ImDrawList& draw, const Drawn& p, ImVec2 c, float half) {
-    SDL_Texture* tex = discTexture(p.softness, p.blend == Blend::Add);
-    if (!tex) return;
-    const float s = std::sin(p.rotation), co = std::cos(p.rotation);
-    ImVec2 q[4];
-    const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
-    for (int i = 0; i < 4; ++i) {
-        const float x = corners[i][0] * co - corners[i][1] * s, y = corners[i][0] * s + corners[i][1] * co;
-        q[i] = ImVec2(c.x + x * half, c.y - y * half);
-    }
-    const float alpha = p.color.a() / 255.0f;
-    const ImU32 col = IM_COL32(static_cast<int>(p.color.r() * alpha + 0.5f), static_cast<int>(p.color.g() * alpha + 0.5f),
-                               static_cast<int>(p.color.b() * alpha + 0.5f), p.color.a());
-    draw.AddImageQuad(ImTextureRef(static_cast<void*>(tex)), q[0], q[1], q[2], q[3], ImVec2(0, 1), ImVec2(1, 1), ImVec2(1, 0), ImVec2(0, 0), col);
-}
-
-SDL_Texture* App::discTexture(float softness, bool additive) {
-    const int step = std::clamp(static_cast<int>(std::lround(softness * kSoftSteps)), 0, kSoftSteps) * 2 + (additive ? 1 : 0);
-    if (const auto it = m_discs.find(step); it != m_discs.end()) return it->second;
-    if (!renderer) return nullptr;
-    // Particle.hlsl: alpha = 1 - smoothstep(1 - max(softness, 0.02), 1, d), nothing outside d = 1. White, premultiplied
-    std::vector<uint32_t> pixels(kDiscSize * kDiscSize);
-    const float edge = std::max(static_cast<float>(step / 2) / kSoftSteps, 0.02f);
-    for (int y = 0; y < kDiscSize; ++y)
-        for (int x = 0; x < kDiscSize; ++x) {
-            const float u = (x + 0.5f) / kDiscSize * 2.0f - 1.0f, v = (y + 0.5f) / kDiscSize * 2.0f - 1.0f;
-            const float d = std::sqrt(u * u + v * v);
-            float a = 0.0f;
-            if (d < 1.0f) {
-                const float t = std::clamp((d - (1.0f - edge)) / edge, 0.0f, 1.0f);
-                a = 1.0f - t * t * (3.0f - 2.0f * t);
-            }
-            const uint32_t b = static_cast<uint32_t>(a * 255.0f + 0.5f);
-            // Additive: alpha 0 in the texture, so the blend adds (ImGui drops a vertex color with alpha 0, so it can't carry it)
-            pixels[static_cast<size_t>(y * kDiscSize + x)] = b | (b << 8) | (b << 16) | (additive ? 0u : (b << 24));
-        }
-    SDL_Texture* t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, kDiscSize, kDiscSize);
-    if (!t) return nullptr;
-    SDL_UpdateTexture(t, nullptr, pixels.data(), kDiscSize * 4);
-    // The engine's one premultiplied blend: normal particles carry their alpha, additive ones alpha 0
-    const SDL_BlendMode premultiplied = SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
-                                                                   SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD);
-    if (!SDL_SetTextureBlendMode(t, premultiplied)) SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
-    SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
-    m_discs[step] = t;
-    return t;
-}
-
-void App::drawPreviewOptions() {
-    const auto row = [](const char* name) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(name);
-        ImGui::SameLine(110.0f * form::dpi());
-        ImGui::SetNextItemWidth(180.0f * form::dpi());
-    };
-    row(tr("Repeat every"));
-    form::slider("##interval", &m_interval, 0.1f, 5.0f, "%.2f s");
-    row(tr("Strength"));
-    form::slider("##strength", &m_strength, 0.0f, 1.0f, "%.2f");
-    ImGui::SetItemTooltip("%s", tr("The feedback row's strength: scales the particle count"));
-    row(tr("Speed"));
-    form::slider("##speed", &m_timeScale, 0.05f, 2.0f, "%.2fx");
-    row(tr("Quality"));
-    if (form::slider("##quality", &m_quality, 0.0f, 1.0f, "%.2f")) m_states.clear();
-    ImGui::SetItemTooltip("%s", tr("Share of the particles, as a low graphics preset of the game leaves them"));
-    row(tr("Moves"));
-    form::beginSegments();
-    const char* motions[] = {trn("Still"), trn("In a circle"), trn("To and fro")};
-    for (int i = 0; i < 3; ++i)
-        if (form::segment(tr(motions[i]), static_cast<int>(m_motion) == i)) m_motion = static_cast<Motion>(i), m_states.clear();
-    form::endSegments();
-    if (m_motion != Motion::Still) {
-        row(tr("Moving speed"));
-        if (form::slider("##motion", &m_motionSpeed, 0.1f, 20.0f, "%.1f m/s")) m_states.clear();
-    }
-    row(tr("Height"));
-    if (form::slider("##height", &m_height, 0.0f, 3.0f, "%.2f m")) m_states.clear();
-    ImGui::SetItemTooltip("%s", tr("Above the ground, which particles that collide with the world bounce off"));
-    row(tr("Background"));
-    form::beginSegments();
-    const char* backgrounds[] = {trn("Dark"), trn("Gray"), trn("Light")};
-    for (int i = 0; i < 3; ++i)
-        if (form::segment(tr(backgrounds[i]), m_background == i)) m_background = i;
-    form::endSegments();
-    ImGui::Separator();
-    m_shell.commands.menuItem("Reset camera");
-}
-
-void App::drawPreview(double dt) {
-    bool* open = m_shell.dock.panel("Preview"); // nullptr: closed
-    if (!open) return;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    const bool visible = ImGui::Begin(panelTitle(kIconPreview, "Preview").c_str(), open);
-    ImGui::PopStyleVar();
-    Doc* d = current();
-    // The particles follow the selected effect; another one selected: start over with it
-    if (m_previewOf != m_selected) {
-        m_sim.clear();
-        m_scrubbed = false;
-        m_previewOf = m_selected;
-        m_sinceBurst = 1e9f;
-    }
-    if (d && !m_paused) {
-        const float step = static_cast<float>(std::min(dt, 0.1)) * m_timeScale; // the engine clamps a frame to 0.1 s too
-        showInPreview(previewed(*d));
-        advance(step);
-        if (m_loop && m_sinceBurst >= std::max(m_interval, 0.05f) && !(loops(*m_shown) && m_sim.alive(m_handle))) play();
-    }
-    if (!visible) {
-        ImGui::End();
-        return;
-    }
-    const float pad = ImGui::GetStyle().WindowPadding.x;
-    // Toolbar
-    ImGui::SetCursorPos(ImVec2(pad, ImGui::GetCursorPosY() + pad * 0.5f));
-    ImGui::BeginDisabled(!d);
-    if (mkkit::iconButton(kIconPlay, tr("Play"), {.iconFont = iconFont})) play();
-    if (ImGui::BeginPopupContextItem("##playctx")) {
-        m_shell.commands.menuItem("Play", false, kIconPlay);
-        ImGui::EndPopup();
-    }
-    ImGui::SameLine();
-    if (mkkit::iconButton(kIconStop, tr("Clear particles"), {.iconFont = iconFont})) m_sim.clear();
-    if (ImGui::BeginPopupContextItem("##clearctx")) {
-        m_shell.commands.menuItem("Clear particles", false, kIconStop);
-        ImGui::EndPopup();
-    }
-    ImGui::EndDisabled();
-    const auto toggle = [this](const char* glyph, const char* command, const char* name, bool on) {
-        ImGui::SameLine();
-        if (mkkit::iconButton(glyph, name, {.iconFont = iconFont, .shortcut = m_shell.commands.shortcutOf(command).c_str(), .active = on})) m_shell.commands.run(command);
-        ImGui::PushID(command);
-        if (ImGui::BeginPopupContextItem("##ctx")) {
-            m_shell.commands.menuItem(command, on, glyph);
-            ImGui::EndPopup();
-        }
-        ImGui::PopID();
-    };
-    toggle(kIconPause, "Pause", tr("Pause"), m_paused);
-    toggle(kIconRepeat, "Repeat bursts", tr("Repeat bursts"), m_loop);
-    toggle(kIconCompare, "Compare with A", tr("Compare with A (the saved file, or what Keep this as A kept)"), m_showA);
-    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f);
-    ImGui::Dummy(ImVec2(0.0f, 0.0f));
-    toggle(kIconGuides, "Guides", tr("Guides"), m_guides);
-    toggle(kIconGrid, "Grid", tr("Grid"), m_grid);
-    // What is set now and then waits behind one button at the right end
-    ImGui::SameLine(ImGui::GetWindowWidth() - pad - ImGui::GetFrameHeight());
-    if (mkkit::iconButton(kIconMore, tr("Preview options"), {.iconFont = iconFont})) ImGui::OpenPopup("##options");
-    if (ImGui::BeginPopup("##options")) {
-        drawPreviewOptions();
-        ImGui::EndPopup();
-    }
-
-    // Viewport
-    const ImVec2 a = ImGui::GetCursorScreenPos();
-    const ImVec2 size = ImGui::GetContentRegionAvail();
-    if (size.x < 8.0f || size.y < 8.0f) {
-        ImGui::End();
-        return;
-    }
-    const ImVec2 b(a.x + size.x, a.y + size.y);
-    ImGui::InvisibleButton("##viewport", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    const bool hovered = ImGui::IsItemHovered();
-    if (ImGui::IsItemActive() && m_held.what == ViewHandle::None) {
-        const ImVec2 delta = ImGui::GetIO().MouseDelta;
-        m_yaw -= delta.x * 0.008f;
-        m_pitch = std::clamp(m_pitch + delta.y * 0.008f, -1.45f, 1.45f);
-    }
-    if (ImGui::IsItemHovered()) {
-        const float wheel = ImGui::GetIO().MouseWheel;
-        if (wheel != 0.0f) m_distance = std::clamp(m_distance * std::pow(0.88f, wheel), 0.5f, 60.0f);
-    }
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->PushClipRect(a, b, true);
-    const ImU32 backgroundColor[] = {IM_COL32(18, 20, 26, 255), IM_COL32(92, 96, 104, 255), IM_COL32(214, 218, 224, 255)};
-    draw->AddRectFilled(a, b, backgroundColor[m_background]);
-    const View view = makeView(m_yaw, m_pitch, m_distance, a, b);
-    const ImU32 lineColor = m_background == 2 ? IM_COL32(0, 0, 0, 40) : IM_COL32(255, 255, 255, 28);
-    const auto line = [&](Vec3 p, Vec3 q, ImU32 color, float width) {
-        ImVec2 sp, sq;
-        float dp, dq;
-        if (view.project(p, sp, dp) && view.project(q, sq, dq)) draw->AddLine(sp, sq, color, width);
-    };
-    if (m_grid) // 1 m ground grid, 10 m across
-        for (int i = -5; i <= 5; ++i) {
-            line(Vec3{static_cast<float>(i), -m_height, -5}, Vec3{static_cast<float>(i), -m_height, 5}, lineColor, i == 0 ? 2.0f : 1.0f);
-            line(Vec3{-5, -m_height, static_cast<float>(i)}, Vec3{5, -m_height, static_cast<float>(i)}, lineColor, i == 0 ? 2.0f : 1.0f);
-        }
-    if (d && m_guides) drawGuides(*draw, view, m_showA ? previewed(*d) : d->fx);
-    // Particles in spawn order, like the engine's one draw call (no sorting)
-    m_drawn.clear();
-    if (d) {
-        showInPreview(previewed(*d));
-        m_sim.draw(m_drawn);
-    }
-    for (const Drawn& p : m_drawn) {
-        ImVec2 c;
-        float depth;
-        if (!view.project(p.position, c, depth)) continue;
-        const float half = p.size * 0.5f * view.focal / depth;
-        if (half < 0.25f) continue;
-        drawParticle(*draw, p, c, half);
-    }
-    if (d) drawHandles(*draw, view, *d, hovered);
-    const ImU32 textColor = m_background == 2 ? IM_COL32(0, 0, 0, 160) : IM_COL32(255, 255, 255, 150);
-    if (!d) {
-        const char* hint = tr("Select or add an effect.");
-        const ImVec2 ts = ImGui::CalcTextSize(hint);
-        draw->AddText(ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), textColor, hint);
-    }
-    if (d && m_showA) {
-        const char* what = m_keptA.contains(d->name) ? tr("A: the kept state") : tr("A: the saved file");
-        draw->AddText(ImVec2(a.x + pad, a.y + pad), textColor, what);
-    }
-    draw->PopClipRect();
-    ImGui::End();
 }
 
 // Starting points, four in a row. Picking one offers its name too, unless a name was typed

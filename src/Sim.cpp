@@ -515,6 +515,7 @@ void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float la
         }
         p.lifetime = std::max(0.01f, e.lifetime * (1.0f - std::clamp(e.lifetimeRandom, 0.0f, 1.0f) * m_rng.next01()));
         p.rotation = m_rng.range(0.0f, kTwoPi);
+        if (e.upright == YesNo::Yes) p.rotation = 0.0f; // the number is drawn either way: the others stay what they are
         p.turn = (m_rng.next() & 1) ? 1.0f : -1.0f;
         if (seeded) p.seed = m_rng.next(); // only then: an effect without "a | b" keeps the numbers it had in format 1
         p.instance = index;

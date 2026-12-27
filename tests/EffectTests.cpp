@@ -1,6 +1,9 @@
 // mkfx: .fx text of both formats (tests/data holds format 1 files the engine wrote), curves, and the particle update.
 #include "Doc.h"
+#include "Images.h"
+#include "Model.h"
 #include "ProjectFiles.h"
+#include "Reaction.h"
 #include "mkfx/Effect.h"
 #include "mkfx/Presets.h"
 #include "mkfx/Sim.h"
@@ -928,6 +931,99 @@ void graphicsCard() {
     CHECK(cost.particles > 18000 && cost.particles < 22000);
 }
 
+// The tool's side: pictures, models and reactions
+void pictures() {
+    using namespace mkfx::tool;
+    const auto frame = [](uint32_t w, uint32_t h, uint8_t value) {
+        Image i{w, h, {}};
+        i.rgba.assign(static_cast<size_t>(w) * h * 4, value);
+        return i;
+    };
+    const auto pixel = [](const Image& i, uint32_t x, uint32_t y) { return i.rgba[(static_cast<size_t>(y) * i.width + x) * 4]; };
+    Packed p;
+    std::string error;
+    CHECK(packFlipbook({frame(8, 8, 10), frame(8, 8, 20), frame(8, 8, 30), frame(8, 8, 40), frame(8, 8, 50)}, {}, p, error));
+    CHECK(p.columns == 3 && p.rows == 2 && p.cells == 5 && p.image.width == 24 && p.image.height == 16);
+    CHECK(pixel(p.image, 4, 4) == 10 && pixel(p.image, 20, 4) == 30 && pixel(p.image, 12, 12) == 50 && pixel(p.image, 20, 12) == 0); // row by row, the last one empty
+    PackOptions options;
+    options.columns = 5;
+    CHECK(packFlipbook({frame(8, 8, 10), frame(8, 8, 20)}, options, p, error) && p.columns == 2 && p.rows == 1); // not more than there are
+    CHECK(!packFlipbook({}, {}, p, error) && !error.empty());
+
+    // From files, in the order people expect
+    const std::string folder = std::string(MKFX_TEST_SCRATCH) + "/pictures";
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const auto file = [&](int i) { return folder + "/smoke_" + std::to_string(i) + ".png"; };
+    std::vector<std::string> files;
+    for (const int i : {10, 2, 1}) {
+        CHECK(saveImage(file(i), frame(4, 4, static_cast<uint8_t>(i))));
+        files.push_back(file(i));
+    }
+    options.columns = 3;
+    CHECK(packFiles(files, options, p, error) && pixel(p.image, 1, 1) == 1 && pixel(p.image, 5, 1) == 2 && pixel(p.image, 9, 1) == 10);
+    CHECK(pictureName(files) == "smoke" && pictureName({"/x/My Fire 3.png"}) == "My_Fire_3" && pictureName({"1.png", "2.png"}) == "picture");
+    options.blackIsClear = true;
+    CHECK(packFiles({file(10)}, options, p, error) && p.cells == 1 && p.image.rgba[3] < 255);
+    CHECK(!packFiles({folder + "/none.png"}, {}, p, error) && error.find("none.png") != std::string::npos);
+    Image back;
+    CHECK(loadImage(file(2), back, error) && back == frame(4, 4, 2));
+
+    uint8_t heat[3];
+    heatColor(0, heat);
+    CHECK(heat[0] == 0 && heat[2] == 0);
+    heatColor(8, heat);
+    CHECK(heat[1] == 180);
+    heatColor(1000, heat);
+    CHECK(heat[0] == 255 && heat[2] == 255);
+}
+
+void projectParts() {
+    using namespace mkfx::tool;
+    const std::string golden = MKFX_GOLDEN;
+    CHECK(shaderNames(golden) == std::vector<std::string>{"rings"});
+    CHECK(shaderNames(golden + "/none").empty());
+    Model model;
+    std::string error;
+    CHECK(loadModel(golden + "/assets/models/shard.glb", model, error) && !model.indices.empty() && model.indices.size() % 3 == 0);
+    for (const uint32_t i : model.indices) CHECK(i < model.vertices.size());
+    CHECK(!loadModel(golden + "/assets/textures/flame.png", model, error) && !error.empty());
+    ShapeMeshes shapes;
+    shapes.setProject(golden);
+    const mkfx::Mesh* mesh = shapes.get("models/shard.glb");
+    CHECK(mesh && !mesh->positions.empty() && shapes.get("models/shard.glb") == mesh && !shapes.get("models/none.glb"));
+
+    // What a .feedback file plays with an effect, as the engine reads it
+    const std::vector<Reaction> list = readReactions("@format feedback 1\nreaction hit\n  event game.Hit\n  effect sparks\n  sound hit\n  positionFrom\n  shake 0.5\n"
+                                                     "  light 4\n  lightColor #FF0000\n  shake much\n  hitStop 0.1\n\n# no\nreaction fall\n  effect dust\n");
+    CHECK(list.size() == 2 && list[0].name == "hit" && list[0].effect == "sparks" && list[0].sound == "hit" && list[0].shake == 0.5f && list[0].positionFrom.empty());
+    if (list.size() != 2) return;
+    CHECK(list[1].positionFrom == "position" && list[1].shake == 0.0f);
+    ReactionPlayer player;
+    player.play(list[0], {1, 0, 0}, 1.0f);
+    CHECK(player.stopped() && !player.idle());
+    ReactionFrame f = player.frame({});
+    CHECK(f.lights.size() == 1 && f.lights[0].color.x == 4.0f && f.lights[0].color.y == 0.0f && f.lights[0].position.x == 1.0f);
+    player.step(0.11f);
+    CHECK(!player.stopped() && player.frame({}).lights.size() == 1 && player.frame({}).lights[0].color.x < 4.0f); // it fades
+    player.step(1.0f);
+    CHECK(player.idle() && player.frame({}).lights.empty() && player.frame({}).shake == mkfx::Vec3{});
+}
+
+void upright() {
+    mkfx::Effect fx;
+    fx.emitters.resize(1);
+    mkfx::Simulation turned, straight;
+    turned.play(turned.add(fx), {});
+    fx.emitters[0].upright = mkfx::YesNo::Yes;
+    straight.play(straight.add(fx), {});
+    turned.step(0.1f), straight.step(0.1f);
+    std::vector<mkfx::Drawn> a, b;
+    turned.draw(a), straight.draw(b);
+    CHECK(!a.empty() && a.size() == b.size());
+    for (size_t i = 0; i < a.size(); ++i) CHECK(b[i].rotation == 0.0f && a[i].rotation != 0.0f && a[i].position == b[i].position); // all else is the same
+}
+
 } // namespace
 
 int main() {
@@ -949,6 +1045,9 @@ int main() {
     bases();
     cost();
     presets();
+    pictures();
+    projectParts();
+    upright();
     undoAfterSave();
     openBases();
     looks();

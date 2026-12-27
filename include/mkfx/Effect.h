@@ -182,6 +182,7 @@ struct Emitter {
     float softness = 0.6f;
     float softDepth = 0.0f;
     Curve spin{0.0f};
+    YesNo upright = YesNo::No; // starts as its picture is drawn, not turned by chance
     Blend blend = Blend::Add;
     Sort sort = Sort::Birth;
     float light = 0.0f; // each particle gives light: strength

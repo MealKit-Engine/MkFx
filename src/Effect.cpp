@@ -349,7 +349,7 @@ const std::vector<Field>& fields() {
     static const std::vector<Field> list = {
         MKFX_FIELD(from, Text, "Played by", "Another emitter: this one plays at each of its particles instead of with the effect", "Emission", 0, 0, false),
         {"when", Kind::Choice, "When", "The moment of the other emitter's particles that plays this one", "Emission", 0, 0, false, offsetof(Emitter, when), {"birth", "death", "collision"}, "from"},
-        MKFX_CHOICE(gpu, "On the graphics card", "Moved there, for thousands of particles (up to 262144). View only: they bounce off what the camera sees, and play no other emitters", "Emission", "no", "yes"),
+        MKFX_CHOICE(gpu, "GPU particles", "Moved by the graphics card, for thousands of particles (up to 262144). View only: they bounce off what the camera sees, and play no other emitters", "Emission", "no", "yes"),
         MKFX_FIELD(count, UInt, "Count", "Particles at full strength", "Emission", 0, 512, true),
         MKFX_FIELD(delay, Float, "Delay", "Starts this long after the effect (s)", "Emission", 0, 5, false),
         MKFX_FIELD(rate, Float, "Rate", "Particles per second while it runs", "Emission", 0, 200, false),
@@ -407,9 +407,10 @@ const std::vector<Field>& fields() {
         MKFX_FIELD(softness, Float, "Softness", "Edge softness (0 to 1)", "Look", 0, 1, false),
         MKFX_FIELD(softDepth, Float, "Soft depth", "Soft depth fade (m, 0: hard where it meets a surface)", "Look", 0, 2, false),
         MKFX_FIELD(spin, Curve, "Spin", "Spin (turns per second, random sign)", "Look", 0, 5, false),
+        MKFX_CHOICE(upright, "Upright", "Particles start the way their picture or model is drawn, like a flame; no: each is turned by chance", "Look", "no", "yes"),
         MKFX_CHOICE(blend, "Blend", "How particles mix with what is behind them: add glows, alpha covers, multiply darkens", "Look", "add", "alpha", "multiply"),
         MKFX_CHOICE(sort, "Sort", "What is in front: the ones born later, or the ones nearer to the camera", "Look", "birth", "distance"),
-        MKFX_FIELD(light, Float, "Light", "Each particle lights what is around it in its color (0: no). The game takes the strongest ones", "Look", 0, 5, false),
+        MKFX_FIELD(light, Float, "Gives light", "Each particle lights what is around it in its color (0: no). The game takes the strongest ones", "Look", 0, 5, false),
         MKFX_FIELD_IF(lightRange, Float, "Light range", "How far the light reaches (m)", "Look", 0.1f, 15, false, "light"),
     };
     return list;

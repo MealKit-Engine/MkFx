@@ -1,12 +1,20 @@
 // MkFx executable: SDL3 window + SDL_Renderer + Dear ImGui (docking), through MkKit. The screen is App.
 //   MkFx [--project <MealKit project folder>] [--file <effect name or .fx path>] [--emitter <name>] [--lang ko|en] [--command <name>]
 //        [--palette <text>] [--frames N --capture <png>]
+//        [--import <picture>]...   opens with the import of these pictures into the emitter
 //   MkFx --check <file.fx>...   reads each file like the engine and prints its problems and the values out of range (exit code 1 if any)
 //   MkFx --convert <file.fx>...   writes each file again in the newest format (one that is there already stays as it is)
 //   MkFx --rename <effect> <new name> --project <folder>   the .fx file and the .feedback lines that use it
 //   MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   what one burst of each effect costs, heaviest first (mkfx/Sim.h
 //        Cost); exit code 1 when one draws more than n screens (none given: only prints)
+//   MkFx --pack <out.png> [--columns <n>] [--cell <pixels>] [--black-is-clear] <picture>...   frames into one picture, row by row (a flipbook); one
+//        picture: only converted. Says the columns and rows for the effect
+//   MkFx --picture <out.png> --project <folder> --file <effect> [--at <s>] [--size <w>x<h>] [--behind floor|<scene or model of assets>] [--fog <density>]
+//        [--overdraw]   a moment of an effect as the game's renderer draws it
+//   MkFx --golden --project <folder> [--file <effect>] [--update]   compares every effect with <folder>/tests/effects/<effect>.png (--update writes
+//        them); exit code 1 when one looks different. No graphics card: says SKIP and passes
 #include "App.h"
+#include "Pictures.h"
 #include "ProjectFiles.h"
 
 #include "mkfx/Sim.h"
@@ -98,6 +106,21 @@ int rename(const std::string& project, const std::string& from, const std::strin
     return 0;
 }
 
+int pack(const std::string& out, const std::vector<std::string>& files, const mkfx::tool::PackOptions& options) {
+    mkfx::tool::Packed packed;
+    std::string error;
+    if (out.empty() || files.empty()) error = "--pack <out.png> <picture>...";
+    else if (mkfx::tool::packFiles(files, options, packed, error) && !mkfx::tool::saveImage(out, packed.image)) error = "cannot write " + out;
+    if (!error.empty()) {
+        std::printf("PACK FAIL %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("PACK ok %s: %u x %u pixels, columns %u, rows %u, %u picture(s)\n", out.c_str(), packed.image.width, packed.image.height, packed.columns, packed.rows, packed.cells);
+    if (const unsigned empty = packed.columns * packed.rows - packed.cells)
+        std::printf("PACK note: the last %u cell(s) are empty, and a flipbook shows them too. --columns <n> with a number that fits avoids it\n", empty);
+    return 0;
+}
+
 int costs(const std::string& project, const std::string& only, float maxScreens) {
     struct Line {
         std::string name;
@@ -134,9 +157,12 @@ int costs(const std::string& project, const std::string& only, float maxScreens)
 
 int main(int argc, char** argv) {
     std::string project, file, emitter, renameFrom, renameTo;
-    std::vector<std::string> checks;
+    std::vector<std::string> checks, imports;
     bool checking = false, converting = false, costing = false, renaming = false;
     float maxScreens = 0.0f;
+    bool packing = false, golden = false, update = false;
+    mkfx::tool::PackOptions packOptions;
+    mkfx::tool::PictureJob picture;
     mkkit::CommonArgs common; // --frames, --capture, --lang, --select, --command, --palette (mkkit/AppFrame.h)
     for (int i = 1; i < argc; ++i) {
         if (checking || converting) {
@@ -159,6 +185,21 @@ int main(int argc, char** argv) {
             renaming = true;
         } else if (std::strcmp(argv[i], "--cost") == 0) costing = true;
         else if (std::strcmp(argv[i], "--max-screens") == 0 && i + 1 < argc) maxScreens = static_cast<float>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--pack") == 0 && i + 1 < argc) packing = true, picture.out = argv[++i];
+        else if (std::strcmp(argv[i], "--columns") == 0 && i + 1 < argc) packOptions.columns = static_cast<uint32_t>(std::max(std::atoi(argv[++i]), 0));
+        else if (std::strcmp(argv[i], "--cell") == 0 && i + 1 < argc) packOptions.cell = static_cast<uint32_t>(std::max(std::atoi(argv[++i]), 0));
+        else if (std::strcmp(argv[i], "--black-is-clear") == 0) packOptions.blackIsClear = true;
+        else if (std::strcmp(argv[i], "--import") == 0 && i + 1 < argc) imports.push_back(argv[++i]);
+        else if (std::strcmp(argv[i], "--picture") == 0 && i + 1 < argc) picture.out = argv[++i];
+        else if (std::strcmp(argv[i], "--golden") == 0) golden = true;
+        else if (std::strcmp(argv[i], "--update") == 0) update = true;
+        else if (std::strcmp(argv[i], "--at") == 0 && i + 1 < argc) picture.at = static_cast<float>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--fog") == 0 && i + 1 < argc) picture.view.fog = static_cast<float>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--overdraw") == 0) picture.view.overdraw = true;
+        else if (std::strcmp(argv[i], "--behind") == 0 && i + 1 < argc) {
+            picture.view.file = argv[++i];
+            picture.view.behind = picture.view.file == "floor" ? mkfx::tool::ViewSettings::Behind::Floor : mkfx::tool::ViewSettings::Behind::File;
+        } else if (packing && argv[i][0] != '-') checks.push_back(argv[i]);
         else if (std::strcmp(argv[i], "--version") == 0) {
             SDL_Log("MkFx %s", MKFX_VERSION);
             return 0;
@@ -167,6 +208,12 @@ int main(int argc, char** argv) {
     if (checking) return check(checks);
     if (converting) return convert(checks);
     if (renaming) return rename(project, renameFrom, renameTo);
+    if (packing) return pack(picture.out, checks, packOptions);
+    if (golden || !picture.out.empty()) {
+        picture.project = project, picture.effect = file;
+        if (common.width >= 16 && common.height >= 16) picture.width = static_cast<uint32_t>(std::min(common.width, 4096)), picture.height = static_cast<uint32_t>(std::min(common.height, 4096));
+        return golden ? mkfx::tool::checkPictures(picture, update) : mkfx::tool::takePicture(picture);
+    }
     if (costing) return costs(project, file, maxScreens);
     // --file with a path and no --project: the project is the folder above assets/effects
     if (project.empty() && !file.empty()) {
@@ -177,6 +224,9 @@ int main(int argc, char** argv) {
                 break;
             }
     }
+#ifdef __linux__
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland"); // the game's renderer draws to X11 windows (XWayland)
+#endif
     mkfx::tool::App app;
     mkkit::SdlAppHooks hooks;
     hooks.start = [&](const mkkit::SdlAppHost& host) {
@@ -189,6 +239,7 @@ int main(int argc, char** argv) {
         if (!file.empty()) app.select(file);
         else if (!common.select.empty()) app.select(common.select);
         if (!emitter.empty()) app.selectEmitter(emitter);
+        if (!imports.empty()) app.importPictures(imports);
     };
     hooks.requestQuit = [&] { app.requestQuit(); };
     hooks.done = [&] { return app.canQuit(); };

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -54,6 +55,17 @@ std::vector<std::string> assetFiles(const std::string& project, const std::vecto
         std::string text = mkcontract::utf8Of(it->path().lexically_relative(folder));
         std::replace(text.begin(), text.end(), '\\', '/');
         names.push_back(std::move(text));
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+std::vector<std::string> shaderNames(const std::string& project) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (fs::directory_iterator it(mkcontract::pathOf(project) / "assets" / "shaders", ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string file = mkcontract::utf8Of(it->path().filename());
+        if (file.ends_with(kShaderSuffix)) names.push_back(file.substr(0, file.size() - std::string_view(kShaderSuffix).size()));
     }
     std::sort(names.begin(), names.end());
     return names;

@@ -1,0 +1,4250 @@
+#include "mkrender/Renderer.h"
+
+#include "mkrender/DrawList.h"
+#include "mkrender/LightCluster.h"
+#include "mkrhi/Log.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#if MKRENDER_DEBUG_VIEWS
+#include "g_ForwardDebugPS.h"
+#endif
+#include "g_LightCullCS.h"
+#include "g_ForwardMagicPS.h"
+#include "g_ForwardPbrPS.h"
+#include "g_ForwardToonPS.h"
+#include "g_ForwardUnlitPS.h"
+#include "g_ForwardVS.h"
+#include "g_ContactShadowsPS.h"
+#include "g_ContactShadowsHalfPS.h"
+#include "g_ContactShadowsVS.h"
+#include "g_EdgeOutlinePS.h"
+#include "g_EdgeOutlineVS.h"
+#include "g_OutlinePS.h"
+#include "g_OutlineVS.h"
+#include "g_ForwardSkinVS.h"
+#include "g_OutlineSkinVS.h"
+#include "g_ShadowPS.h"
+#include "g_VelocityObjPS.h"
+#include "g_VelocitySkinVS.h"
+#include "g_NormalPS.h"
+#include "g_SsrVS.h"
+#include "g_SsrMarchPS.h"
+#include "g_SsrCompositePS.h"
+#include "g_VelocityVS.h"
+#include "g_ShadowSkinVS.h"
+#include "g_ShadowVS.h"
+#include "g_SkyPS.h"
+#include "g_SkyVS.h"
+#include "g_ParticlePS.h"
+#include "g_ParticleVS.h"
+#include "g_ParticleLookPS.h"
+#include "g_ParticleLookVS.h"
+#include "g_ParticleGpuVS.h"
+#include "g_GpuParticlesCS.h"
+#include "g_DecalPS.h"
+#include "g_DecalVS.h"
+#include "g_SpritePS.h"
+#include "g_SpriteVS.h"
+#include "g_BloomDownPS.h"
+#include "g_BloomUpPS.h"
+#include "g_PostVS.h"
+#include "g_SsaoAoPS.h"
+#include "g_SsaoBlurPS.h"
+#include "g_DofCocPS.h"
+#include "g_FogApplyPS.h"
+#include "g_ProbeGiCS.h"
+#include "g_FogCS.h"
+#include "g_FogVS.h"
+#include "g_MotionBlurPS.h"
+#include "g_MotionBlurVS.h"
+#include "g_DofGatherPS.h"
+#include "g_DofVS.h"
+#include "g_TaaResolvePS.h"
+#include "g_TaaVS.h"
+#include "g_TaaVelocityPS.h"
+#include "g_SsaoGtaoPS.h"
+#include "g_SsaoCompositePS.h"
+#include "g_SsaoVS.h"
+#include "g_ShaftCompositePS.h"
+#include "g_ShaftMarchPS.h"
+#include "g_ShaftVS.h"
+#include "g_UberPS.h"
+#include "g_UiPS.h"
+#include "g_UiVS.h"
+
+namespace mkrender {
+namespace {
+
+// Same layout as FrameConstants in shaders/Forward.hlsl (written to the upload ring and read by the shader with Load)
+struct FrameConstants {
+    f32 viewProj[16];
+    f32 cameraPos[4];
+    f32 sunDir[4];
+    f32 sunColor[4];
+    f32 skyColor[4];
+    f32 groundColor[4];
+    f32 fogColor[4];
+    f32 screenTint[4];
+    u32 materials[4]; // material table ring offset, count, 0, 0
+    f32 wind[4];      // horizontal direction x, z, strength, view time
+    u32 style[4];     // toon ramp texture (bindless), hatch spacing (float bits), hatch strength, hatch threshold (0 strength = off)
+    f32 invViewProj[16]; // skybox: screen → world direction
+    u32 env[4];          // sky cube, reflection cube (g_cubes index), reflection mip count, present (1)
+    f32 envParams[4];    // intensity, cos(rotation), sin(rotation), 0
+    f32 sh[9][4];        // ambient SH (rgb, 0)
+    u32 probes[4];       // 0, reflection probe count, 0, 0 (the CPU picks a probe per instance: drawInstances)
+    u32 lights[4];       // point light table ring offset, count, local shadow table ring offset, local shadow atlas texture (bindless, 0 = none) (light table: 64 bytes per light: position xyz, range, color rgb, cookie texture, direction xyz, cone, shadow slot, 3 spare; shadow table: 96 bytes per tile)
+    f32 shadowViewProj[kMaxShadowCascades][16]; // per cascade world → shadow clip (row-major)
+    f32 shadowForward[4]; // camera forward direction xyz (cascade selection: forward distance), 0
+    f32 shadowSplits[4];  // cascade 0 end distance, last cascade end distance, world size of cascade 0/1 texels (normal offset)
+    u32 shadow[4];        // shadow map texture (bindless), cascade count (0 = no shadows), size of one cascade, tan of the sun's angular radius (float bits, 0 = plain filter)
+    f32 depthParams[4];   // scene depth → view depth (soft particles, linearDepthParams): perspective: x = a, y = b, w = 1 (b / (z - a)); orthographic: z = 1 / scale, w = 0 (-z / scale)
+    f32 heightFog[4];     // density at the base height (0 = off), base height (world y), falloff (1/m), max opacity
+    u32 cluster[4];       // Forward+: cluster list buffer (g_buffers index + 1, 0 = off), tiles x, tiles y, slices
+    f32 clusterView[4];   // Forward+: scene viewport origin x, y (target pixels), near depth, far depth
+    u32 cluster2[4];      // Forward+: tile size in pixels, lights kept per cluster, 0, 0
+    f32 giOrigin[4];      // probe volume GI: min corner xyz, intensity
+    f32 giSpacing[4];     // distance between probes xyz, 0
+    u32 giGrid[4];        // probe buffer (g_buffers index + 1, 0 = off), probes along x, y, z
+    f32 shadowOrigin[4];  // the camera the sun shadow cascades were planned for (cascade selection: forward distance from here), 0. The probe faces use the main view's
+    u32 water[4];         // water ripple table ring offset, count, water area table ring offset, count
+    f32 waterView[4];     // the view's viewport in scene target pixels x, y, width, height (water refraction)
+    u32 water2[4];        // planar reflection texture (bindless index + 1, 0 = none), 0, 0, 0
+    f32 waterPlane[4];    // planar reflection: mirror height, 1 in the mirrored pass (pixels below the height are dropped), 0, 0
+};
+static_assert(sizeof(FrameConstants) == 880);
+
+// Push constants of shaders/LightCull.hlsl (CullPush)
+struct CullPush {
+    u32 ring, frameOffset, lightOffset, lightCount, outBuffer, tilesX, tilesY, slices, tilePx, maxPerCluster, width, height;
+    f32 zNear, zFar;
+    u32 pad0, pad1;
+};
+static_assert(sizeof(CullPush) == 64);
+
+// Depth buffer value → view depth in meters, from viewProj alone (row vectors: clip.z = p·col2 + m32, clip.w = p·col3 + m33).
+// Perspective: col2.xyz = (P22/P23)·col3.xyz, so z = a + b / w with a = col2·col3 / |col3|², b = m32 − a·m33, and w / |col3| is the
+// view depth. Orthographic (col3.xyz = 0): z changes by |col2| per meter, reversed-Z (farther = smaller), so −z / |col2| up to a constant
+void linearDepthParams(const f32 m[4][4], f32 out[4]) {
+    const f32 c2[3] = {m[0][2], m[1][2], m[2][2]}, c3[3] = {m[0][3], m[1][3], m[2][3]};
+    const f32 c3c3 = c3[0] * c3[0] + c3[1] * c3[1] + c3[2] * c3[2];
+    const f32 c2c2 = c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2];
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    if (c3c3 > 1e-12f) {
+        const f32 a = (c2[0] * c3[0] + c2[1] * c3[1] + c2[2] * c3[2]) / c3c3;
+        out[0] = a;
+        out[1] = (m[3][2] - a * m[3][3]) / std::sqrt(c3c3);
+        out[3] = 1.0f;
+    } else if (c2c2 > 1e-12f) {
+        out[2] = 1.0f / std::sqrt(c2c2);
+    }
+}
+
+// 4×4 inverse (row-major, row vector convention kept). Identity for singular matrices
+void invert(const f32 m[16], f32 out[16]) {
+    f32 inv[16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    const f32 det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (std::abs(det) < 1e-30f) {
+        for (int i = 0; i < 16; ++i) out[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+        return;
+    }
+    for (int i = 0; i < 16; ++i) out[i] = inv[i] / det;
+}
+
+// shaders/Forward.hlsl Material (208 bytes)
+struct MaterialGpu {
+    f32 baseColor[4];
+    f32 emissive[3];
+    f32 alphaCutoff;
+    f32 metallic, roughness, normalScale;
+    u32 features;    // kMaterial* bits
+    u32 textures[4]; // baseColor, normal, metallicRoughness, emissive (bindless indices, kNoTexture = none)
+    f32 outlineColor[3];
+    f32 outlineWidth;
+    f32 rimColor[3];
+    f32 rimStrength;
+    f32 dissolveColor[3];
+    f32 dissolveEdge;
+    f32 windStrength;
+    f32 glowDepth, glowSpeed, glowFlicker; // kMaterialGlow
+    f32 subsurfaceTint[3];                 // kMaterialSubsurface
+    f32 subsurfaceWrap;
+    f32 surfaceParams[kSurfaceParamFloats]; // setMaterialSurfaceParams
+};
+static_assert(sizeof(MaterialGpu) == 208);
+
+// Pixel shader variants (LightingModel order, mkrender_shader LIGHTING_MODEL=n in CMakeLists.txt)
+const mkrhi::ShaderCode kLightingPS[kLightingModelCount] = {
+    {g_ForwardPbrPS, sizeof(g_ForwardPbrPS)}, {g_ForwardToonPS, sizeof(g_ForwardToonPS)}, {g_ForwardUnlitPS, sizeof(g_ForwardUnlitPS)}};
+const char* const kLightingDefines[kLightingModelCount] = {"LIGHTING_MODEL=0", "LIGHTING_MODEL=1", "LIGHTING_MODEL=2"};
+
+// Toon ramp texture width. Project images are resampled (down or up) to this width with nearest pixels: step edges don't blur
+constexpr u32 kToonRampWidth = 256;
+
+constexpr u32 kAllSurfaces = 0xFFFFFFFFu; // = Forward.hlsl
+// A material flag the renderer sets itself (not in Mesh.h, which a host may replace): its surface shader moves vertices
+constexpr u32 kMaterialSurfaceVertex = 128u;
+
+struct ForwardPush {
+    u32 ring = 0;
+    u32 frameOffset = 0;
+    u32 instanceOffset = 0;
+    u32 debugView = 0;   // render::DebugView (Forward.hlsl PSMain)
+    u32 lightOffset = 0; // ring offset of the per-instance picks (InstancePicks, 12 bytes) (read only when the frame has lights or probes)
+    u32 paletteOffset = 0; // skinned meshes: ring offset of the palette (48 bytes per joint)
+    u32 highlight = 0;   // material table index + 1 to tint (Forward.hlsl PSMain), 0 = none
+    u32 surface = 0; // Forward.hlsl pc.surface (kAllSurfaces in debug views)
+    f32 boxCenter[4] = {}; // mesh draws: quantization box (GpuVertex position = center + snorm * extent)
+    f32 boxExtent[4] = {};
+};
+
+// GPU vertex (24 bytes, 32 with SkinWeights): Vertex quantized at upload. The CPU Vertex (36 bytes) stays as is
+// (asset caches, physics hull points), so only the GPU copy loses precision
+struct GpuVertex {
+    i16 position[4]; // snorm in the mesh box (w = 0)
+    i16 normal[2];   // octahedral snorm
+    u32 color;
+    u32 uv;
+    u16 material;
+    u16 reserved;
+};
+static_assert(sizeof(GpuVertex) == 24);
+constexpr u32 kGpuSkinnedVertexStride = sizeof(GpuVertex) + sizeof(SkinWeights);
+
+i16 toSnorm16(f32 v) { return static_cast<i16>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)); }
+
+GpuVertex quantize(const Vertex& v, Vec3 center, Vec3 invExtent) {
+    GpuVertex g{};
+    const Vec3 p = v.position - center;
+    g.position[0] = toSnorm16(p.x * invExtent.x);
+    g.position[1] = toSnorm16(p.y * invExtent.y);
+    g.position[2] = toSnorm16(p.z * invExtent.z);
+    // Octahedral normal: project onto the octahedron, fold the lower half over (decoded in Forward.hlsl decodeOctahedral)
+    Vec3 n = v.normal;
+    const f32 l1 = std::abs(n.x) + std::abs(n.y) + std::abs(n.z);
+    n = l1 > 0.0f ? n * (1.0f / l1) : Vec3{0.0f, 1.0f, 0.0f};
+    f32 ox = n.x, oy = n.y;
+    if (n.z < 0.0f) {
+        ox = (1.0f - std::abs(n.y)) * (n.x >= 0.0f ? 1.0f : -1.0f);
+        oy = (1.0f - std::abs(n.x)) * (n.y >= 0.0f ? 1.0f : -1.0f);
+    }
+    g.normal[0] = toSnorm16(ox);
+    g.normal[1] = toSnorm16(oy);
+    g.color = v.color;
+    g.uv = v.uv;
+    g.material = v.material;
+    return g;
+}
+
+struct UiPush {
+    f32 screenSize[2] = {};
+    u32 ring = 0;
+    u32 quadOffset = 0;
+    u32 glyphAtlas = 0;
+    u32 imageAtlas = 0;
+    u32 firstQuad = 0; // where this draw starts in the list
+    u32 pad = 0;
+};
+
+// shaders/Post.hlsl PostPush (48 bytes)
+struct PostPush {
+    u32 ring = 0;
+    u32 constOffset = 0;
+    u32 source = 0;
+    u32 first = 0;
+    f32 rect[4] = {};
+    f32 texel[2] = {};
+    f32 scale[2] = {};
+};
+
+// shaders/Ssao.hlsl SsaoPush (push constants, 64 bytes)
+struct SsaoPush {
+    u32 ring = 0;
+    u32 frameOffset = 0;
+    u32 depthTexture = 0;
+    u32 source = 0;
+    f32 viewport[4] = {};
+    f32 params[4] = {}; // world radius, strength, bias, taps
+    f32 aoSize[2] = {};
+    f32 blurDir[2] = {};
+};
+static_assert(sizeof(SsaoPush) == 64);
+
+// shaders/Shafts.hlsl ShaftPush (push constants, 64 bytes)
+struct ShaftPush {
+    u32 ring = 0;
+    u32 frameOffset = 0;
+    u32 depthTexture = 0;
+    u32 source = 0;
+    f32 viewport[4] = {};
+    f32 params[4] = {}; // sun screen position x, y (0..1 across the viewport), intensity, length
+    f32 targetSize[2] = {};
+    f32 fade[2] = {};
+};
+static_assert(sizeof(ShaftPush) == 64);
+
+// shaders/Outline.hlsl OutlinePush (push constants, 64 bytes)
+struct OutlinePush {
+    u32 ring = 0;
+    u32 frameOffset = 0;
+    u32 depthTexture = 0;
+    u32 pad = 0;
+    f32 viewport[4] = {};
+    f32 color[4] = {};  // linear ink rgb, opacity
+    f32 params[4] = {}; // width in pixels, threshold
+};
+static_assert(sizeof(OutlinePush) == 64);
+
+// shaders/ContactShadows.hlsl ContactPush (push constants, 48 bytes)
+struct ContactPush {
+    u32 ring = 0;
+    u32 frameOffset = 0;
+    u32 depthTexture = 0;
+    u32 steps = 16;
+    f32 viewport[4] = {};
+    f32 params[4] = {}; // ray length, strength, thickness
+};
+static_assert(sizeof(ContactPush) == 48);
+
+// shaders/Taa.hlsl TaaPush (push constants, 64 bytes)
+struct TaaPush {
+    u32 ring = 0;
+    u32 constOffset = 0;
+    u32 depthTexture = 0;
+    u32 current = 0;
+    f32 viewport[4] = {};
+    u32 textures[4] = {}; // history, velocity, frame constants offset, 0
+    f32 params[4] = {};   // feedback, history valid, target width, height
+};
+static_assert(sizeof(TaaPush) == 64);
+
+// shaders/Dof.hlsl DofPush (push constants, 64 bytes)
+struct DofPush {
+    u32 ring = 0;
+    u32 frameOffset = 0;
+    u32 depthTexture = 0;
+    u32 current = 0;
+    f32 viewport[4] = {};
+    u32 textures[4] = {}; // circle of confusion target, 0, 0, 0
+    f32 params[4] = {};   // focus distance, max blur px, sharp zone, 0
+};
+static_assert(sizeof(DofPush) == 64);
+
+// shaders/Fog.hlsl FogPush (push constants, 64 bytes). The volume is a fixed 160 x 90 columns x 32 slices packed into one 1280 x 360 atlas
+struct FogPush {
+    u32 ring = 0;
+    u32 frameOffset = 0;
+    u32 atlas = 0;
+    u32 depthTexture = 0;
+    f32 viewport[4] = {};
+    f32 params[4] = {};  // density, anisotropy, max distance, height falloff
+    f32 params2[4] = {}; // ambient amount, base height, intensity, 0
+};
+static_assert(sizeof(FogPush) == 64);
+// shaders/GpuParticles.hlsl GpuPush
+struct GpuPush {
+    u32 ring = 0, frameOffset = 0, emitter = 0, state = 0;
+    u32 depthTexture = 0, pad[3] = {};
+    f32 viewport[4] = {};
+};
+constexpr u32 kGpuParticleBytes = 48;
+constexpr u32 kFogAtlasWidth = 160 * 8, kFogAtlasHeight = 90 * 4;
+
+// shaders/ProbeGi.hlsl GiPush (push constants, 20 bytes). The probe volume is a fixed 8 x 4 x 8 grid of ambient cubes (6 float4 each), refreshed from 32 x 32 face renders
+constexpr u32 kGiDimX = 8, kGiDimY = 4, kGiDimZ = 8, kGiFaceSize = 32;
+struct GiPush {
+    u32 ring = 0;      // g_ring index
+    u32 table = 0;     // byte offset in the upload ring of the table: per probe of this frame 8 words (probe index, six face textures, 0)
+    u32 outBuffer = 0; // g_rwBuffers index of the probe buffer
+    f32 blend = 1.0f;  // weight of the new value
+    u32 size = kGiFaceSize;
+};
+static_assert(sizeof(GiPush) == 20);
+// shaders/Ssr.hlsl SsrPush (push constants, 64 bytes)
+struct SsrPush {
+    u32 ring = 0;
+    u32 frameOffset = 0;
+    u32 depthTexture = 0;
+    u32 current = 0;
+    u32 normalTexture = 0;
+    u32 hitTexture = 0;
+    u32 pad[2] = {};
+    f32 viewport[4] = {};
+    f32 params[4] = {}; // intensity, maximum distance, steps, roughest reflecting surface
+};
+static_assert(sizeof(SsrPush) == 64);
+constexpr u32 kMaxNormalDraws = 1024; // opaque meshes per frame that the SSR normal pass draws again
+constexpr u32 kMaxVelocityDraws = 256; // meshes with moving instances per frame that the velocity pass draws
+constexpr u32 kGiMaxPerFrame = 16; // probes refreshed in one frame (one compute dispatch: a group each)
+// The six face cameras (+X -X +Y -Y +Z -Z): forward and up, the same basis as ProbeGi.hlsl kForward / kUp
+static const Vec3 kGiForward[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+static const Vec3 kGiUp[6] = {{0, 1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, 1, 0}};
+
+// shaders/MotionBlur.hlsl MbPush (push constants, 64 bytes)
+struct MbPush {
+    u32 ring = 0;
+    u32 pad0 = 0;
+    u32 current = 0;
+    u32 velocity = 0;
+    f32 viewport[4] = {};
+    f32 params[4] = {}; // shutter fraction, max length px
+    f32 pad1[4] = {};
+};
+static_assert(sizeof(MbPush) == 64);
+
+// Halton sequence (radical inverse in the given base), the sub-pixel jitter of the TAA
+static f32 halton(u32 index, u32 base) {
+    f32 result = 0.0f, f = 1.0f;
+    while (index > 0) {
+        f /= static_cast<f32>(base);
+        result += f * static_cast<f32>(index % base);
+        index /= base;
+    }
+    return result;
+}
+
+// shaders/Post.hlsl PostConstants (upload ring, 96 bytes)
+struct PostConstants {
+    f32 exposure[4]; // exposure scale, bloom strength, vignette strength, vignette softness
+    f32 effects[4];  // grain, chromatic aberration, time, sharpening
+    u32 textures[4]; // top of the bloom chain, LUT, flags, 0 (none = kNoTexture)
+    f32 bloom[4];    // bloom color, threshold
+    f32 region[4];   // scene region uv
+    f32 sceneSize[4];
+};
+static_assert(sizeof(PostConstants) == 96);
+constexpr u32 kPostToneMap = 1u, kPostFxaa = 2u, kPostDither = 4u, kPostSharpen = 8u, kPostPunchy = 16u; // Post.hlsl kPost*
+constexpr u32 kLutWidth = kLutSize * kLutSize; // 32³ as a horizontal strip 1024 × 32 (32 cells per blue slice)
+
+// Color blindness correction (Fidaner-style daltonize): simulates the colors that person sees from linear RGB with Machado 2009 (severity 1.0),
+// and moves the differences they can't see into channels they can. Input and output are 0..1 sRGB values (LUT cells)
+void daltonize(ColorBlindMode mode, f32 c[3]) {
+    static const f32 kSimulate[3][9] = {
+        {0.152286f, 1.052583f, -0.204868f, 0.114503f, 0.786281f, 0.099216f, -0.003882f, -0.048116f, 1.051998f},  // protanopia (red)
+        {0.367322f, 0.860646f, -0.227968f, 0.280085f, 0.672501f, 0.047413f, -0.011820f, 0.042940f, 0.968881f},   // deuteranopia (green)
+        {1.255528f, -0.076749f, -0.178779f, -0.078411f, 0.930809f, 0.147602f, 0.004733f, 0.691367f, 0.303900f}}; // tritanopia (blue)
+    if (mode == ColorBlindMode::Off) return;
+    const f32* s = kSimulate[static_cast<u32>(mode) - 1];
+    f32 lin[3];
+    for (u32 i = 0; i < 3; ++i) lin[i] = c[i] <= 0.04045f ? c[i] / 12.92f : std::pow((c[i] + 0.055f) / 1.055f, 2.4f);
+    f32 err[3];
+    for (u32 i = 0; i < 3; ++i) err[i] = lin[i] - (s[i * 3] * lin[0] + s[i * 3 + 1] * lin[1] + s[i * 3 + 2] * lin[2]);
+    const f32 out[3] = {lin[0], lin[1] + 0.7f * err[0] + err[1], lin[2] + 0.7f * err[0] + err[2]};
+    for (u32 i = 0; i < 3; ++i) {
+        const f32 v = std::clamp(out[i], 0.0f, 1.0f);
+        c[i] = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+    }
+}
+
+constexpr u32 kRingAlignment = 16;
+
+struct GpuMesh {
+    mkrhi::Buffer vertexBuffer;
+    mkrhi::Buffer indexBuffer;
+    u32 indexCount = 0;
+    BoundingSphere bounds;
+    bool outline = false; // at least one outline material: drawn once more with the outline pass
+    bool skinned = false; // 32-byte vertices (GpuVertex + SkinWeights), drawn with the skin pipeline
+    bool water = false;   // a kMaterialWater material: drawn with the scene depth readable (Forward.hlsl waterShade)
+    bool blend = false;   // a kMaterialBlend material (static meshes only): PSMagic pipeline, drawn last back to front, no shadow
+    bool doubleSided = false; // a kMaterialDoubleSided material: drawn with the no-cull pipeline (the pixel shader drops back faces of the other materials)
+    bool alphaClip = false; // an alpha mask or dissolve material (discard turns off early depth: DrawList draws it last)
+    std::vector<u16> materials; // material indices its vertices use (updateMaterial recomputes outline/alphaClip)
+    Vec3 boxCenter, boxExtent; // GpuVertex position quantization box (ForwardPush)
+    u32 stride() const { return skinned ? kGpuSkinnedVertexStride : sizeof(GpuVertex); }
+    void setBox(ForwardPush& push) const {
+        push.boxCenter[0] = boxCenter.x, push.boxCenter[1] = boxCenter.y, push.boxCenter[2] = boxCenter.z;
+        push.boxExtent[0] = boxExtent.x, push.boxExtent[1] = boxExtent.y, push.boxExtent[2] = boxExtent.z;
+    }
+};
+
+// Skin pipeline: the same desc with the vertex shader (SKINNED=1) and two joint attributes, 32-byte vertex stride
+mkrhi::PipelineDesc skinnedDesc(mkrhi::PipelineDesc d, mkrhi::ShaderCode vs) {
+    d.vs = vs;
+    d.vertexAttributes.push_back({"JOINTS", mkrhi::VertexFormat::Uint8x4, sizeof(GpuVertex)});
+    d.vertexAttributes.push_back({"WEIGHTS", mkrhi::VertexFormat::Unorm8x4, sizeof(GpuVertex) + 4});
+    d.vertexStride = kGpuSkinnedVertexStride;
+    return d;
+}
+
+} // namespace
+
+struct SurfaceShader {
+    std::vector<u8> code[kLightingModelCount]; // the pipeline descs point here
+    mkrhi::PipelineDesc desc[2][2][kLightingModelCount]; // [skinned][two sided][lighting]
+    mkrhi::Pipeline pipeline[2][2][kLightingModelCount];
+    // With surfOffset: the other passes need its vertex shader too ([skinned]; normal = the SSR pass, static meshes only)
+    bool vertex = false;
+    f32 maxOffset = 0.0f;
+    std::vector<u8> vsCode[3][2]; // main, outline, velocity
+    mkrhi::PipelineDesc outlineDesc[2], shadowDesc[2], velocityDesc[2], normalDesc;
+    mkrhi::Pipeline outline[2], shadow[2], velocity[2], normal;
+};
+
+struct Renderer::Impl {
+    mkrhi::Device device;
+    std::vector<std::unique_ptr<SurfaceShader>> surfaces; // id - 1
+    CullScratch shadowCull; // drawShadows' per-cascade culling buffers (reused between frames)
+    mkrhi::Pipeline forward[kLightingModelCount]; // one per lighting model (init builds all: switching doesn't hitch)
+    mkrhi::Pipeline outline;                      // outline pass (inverted hull)
+    mkrhi::Pipeline magic;                        // translucent magic meshes (PSMagic: premultiplied blend, no depth writes, both faces)
+    mkrhi::PipelineDesc magicDesc;
+    // Skinned mesh variants (only the vertex shader differs: SKINNED=1). The two view modes only in debug UI builds
+    mkrhi::Pipeline forwardTwo[kLightingModelCount], forwardTwoSkin[kLightingModelCount]; // same shaders, back faces not culled (meshes with a double-sided material)
+    mkrhi::PipelineDesc forwardTwoDesc[kLightingModelCount], forwardTwoSkinDesc[kLightingModelCount];
+    mkrhi::Pipeline forwardSkin[kLightingModelCount], outlineSkin, shadowSkin, wireSkin, overdrawSkin;
+    mkrhi::PipelineDesc forwardSkinDesc[kLightingModelCount], outlineSkinDesc, shadowSkinDesc;
+    mkrhi::Pipeline forwardWire, forwardOverdraw; // editor view modes (debug UI builds only, PBR shader)
+#if MKRENDER_DEBUG_VIEWS
+    mkrhi::Pipeline forwardDebug, forwardDebugSkin; // DebugView::BaseColor and later: the PBR shader with DEBUG_VIEWS=1 (g_ForwardDebugPS)
+    mkrhi::PipelineDesc forwardDebugDesc, forwardDebugSkinDesc;
+#endif
+    mkrhi::Pipeline ui, uiInvert, uiAdd, uiMultiply, uiScreen; // one per blend of a quad (kUiBlendMask)
+    // shaders/ParticleLook.hlsl: [0] blends, [1] multiplies, [2] and [3] the same for GPU particles. [0] of the list is the built-in shader, then createParticleShader's
+    struct LookShader {
+        mkrhi::Pipeline pipeline[4];
+        mkrhi::PipelineDesc desc[4];
+        std::vector<u8> code;
+    };
+    std::vector<std::unique_ptr<LookShader>> lookShaders;
+    bool buildLook(LookShader& s, const mkrhi::ShaderCode& ps);
+    struct GpuParticleBuffer {
+        mkrhi::Buffer state;
+        u32 capacity = 0;
+        u64 stepped = 0; // gpuFrame of its last step
+    };
+    std::vector<GpuParticleBuffer> gpuParticles; // id - 1; a destroyed one has capacity 0
+    u32 gpuParticlesAlive = 0;
+    mkrhi::Pipeline gpuParticlesCs;
+    std::vector<ParticleLook> lookScratch; // plain particles in the overdraw view
+    mkrhi::Pipeline particles; // shaders/Particle.hlsl (after opaque 3D, no depth writes)
+    mkrhi::PipelineDesc particleDesc;
+    mkrhi::Pipeline sprites; // shaders/Sprite.hlsl (after opaque 3D, before particles, no depth writes)
+    mkrhi::PipelineDesc spriteDesc;
+    mkrhi::Pipeline decalPipe; // shaders/Decal.hlsl (after opaque 3D, before sprites; far box faces, no depth test, reads the scene depth)
+    mkrhi::PipelineDesc decalDesc;
+    // Quality level (setQualityLevel): 2 = every feature as set, 1 = Medium, 0 = Low. A frame runs with the opt-in features cut down (beginFrame saves what the setters
+    // stored and switches off what the level excludes, endFrame puts it back), so the setters keep their values and nothing else reads the level
+    u32 quality = 2;
+    struct QualitySaved {
+        bool taa, dof, motionBlur, volFog, ssao, gtao, contact, shafts, gi, ssr;
+        ShadowSettings shadows;
+    } qualitySaved{};
+    bool qualityApplied = false;
+    void applyQuality();
+    void restoreQuality();
+    // Volumetric fog (setVolumetricFog): the compute march (before the scene pass) writes the atlas, the apply draw blends it over the scene
+    // Probe volume GI (setProbeGi): a fixed grid of ambient cubes refreshed a few per frame from six small renders of the scene (after the main view, in beginOverlay)
+    bool giOn = false;
+    Vec3 giCenter{}, giExtent{4.0f, 2.0f, 4.0f};
+    u32 giPerFrame = 2, giNext = 0;
+    f32 giStrength = 1.0f, giBlend = 0.2f;
+    mkrhi::Buffer giBuffer;
+    mkrhi::RenderTarget giFaces[kGiMaxPerFrame * 6]; // six faces for each probe slot of a frame (created when a slot is first used)
+    u64 giHash = 0;      // what the probe renders see (instances, lights, sky), to stop refreshing a still scene
+    u32 giStable = 0;    // frames the hash has stayed the same
+    FrameConstants mainShadowFc{}; // the main view's sun shadow fields of this frame, which the probe faces read (the map is still valid in beginOverlay)
+    bool mainShadowValid = false;
+    mkrhi::Pipeline giCs;
+    const DrawList* giList = nullptr; // the main view's list of this frame (DrawList::submit)
+    bool inOffscreen = false, probeFace = false, overlayBegun = false; // probeFace: drawToTarget leaves the post pass out (the probe faces are read as HDR)
+    // overlayBegun: the probe renders ran in beginOverlay (else endFrame runs them)
+    void ensureGi();
+    bool volFog = false, volFogDispatched = false;
+    f32 volFogParams[8] = {0.02f, 0.5f, 60.0f, 0.0f, 0.15f, 0.0f, 1.0f, 0.0f};
+    mkrhi::Texture volFogAtlas; // created on first use (the RHI frees no storage textures: one fixed size)
+    mkrhi::Pipeline fogCs, fogApply;
+    mkrhi::PipelineDesc fogApplyDesc;
+    u32 volFogFrame = 0;
+    void dispatchFog();
+    mkrhi::Pipeline mbPipe; // shaders/MotionBlur.hlsl
+    mkrhi::PipelineDesc mbDesc;
+    mkrhi::Pipeline dofCoc, dofGather; // shaders/Dof.hlsl
+    mkrhi::PipelineDesc dofCocDesc, dofGatherDesc;
+    mkrhi::Pipeline taaVelocity, taaResolve; // shaders/Taa.hlsl
+    mkrhi::PipelineDesc taaVelocityDesc, taaResolveDesc;
+    mkrhi::Pipeline ssaoGtao;
+    mkrhi::PipelineDesc ssaoGtaoDesc;
+    mkrhi::Pipeline ssaoAo, ssaoBlur, ssaoComposite; // shaders/Ssao.hlsl (the first two draw into half resolution targets, the last multiplies into the scene)
+    mkrhi::PipelineDesc ssaoAoDesc, ssaoBlurDesc, ssaoCompositeDesc;
+    mkrhi::Pipeline shaftMarch, shaftComposite; // shaders/Shafts.hlsl (quarter resolution march, additive composite into the scene)
+    mkrhi::PipelineDesc shaftMarchDesc, shaftCompositeDesc;
+    mkrhi::Pipeline edgePipe; // shaders/Outline.hlsl (one fullscreen draw into the scene)
+    mkrhi::PipelineDesc edgeDesc;
+    mkrhi::Pipeline contactHalf;
+    mkrhi::PipelineDesc contactHalfDesc;
+    mkrhi::Pipeline contactPipe; // shaders/ContactShadows.hlsl (one fullscreen draw into the scene)
+    mkrhi::PipelineDesc contactDesc;
+    mkrhi::Pipeline sky; // skybox (fullscreen triangle, before 3D without depth)
+    mkrhi::PipelineDesc skyDesc;
+    struct Environment {
+        u32 sky = 0, reflect = 0, reflectMips = 0; // g_cubes indices
+        f32 sh[9][3] = {};
+    };
+    std::vector<Environment> environments; // createEnvironment index - 1
+    std::vector<u32> probes;               // createProbe index - 1 → cube index | mip count << 24
+    std::vector<PointLight> frameLights;   // point lights written to this frame's constants (drawInstances picks per instance)
+    struct ProbePick {
+        Vec3 position, halfExtents;
+        u32 cube; // cube index | mip count << 24 (the probe table's value)
+    };
+    std::vector<ProbePick> frameProbes;    // reflection probes in this frame's table (drawInstances picks the nearest per instance)
+    u32 lightsPerObject = 4;
+    // Forward+ (setForwardPlus): the compute pass writes per-cluster light lists into clusterBuffer before the main scene pass
+    ForwardPlusSettings forwardPlus;
+    mkrhi::Pipeline cullPipeline;          // shaders/LightCull.hlsl (none where compute is not available)
+    mkrhi::Buffer clusterBuffer;
+    u64 clusterBytes = 0;
+    std::vector<mkrhi::Buffer> retiredClusterBuffers; // replaced by a larger one during a frame; destroyed at the next beginFrame
+    bool fpActive = false;                 // this frame's main view is lit through the clusters
+    bool fpAutoOn = false;                 // automatic mode: the last main view had more lights than the threshold (with hysteresis)
+    bool lightLimitWarned = false;         // the "lights dropped" warning was logged and the count hasn't gone back under the limit
+    Renderer::LightStats lightStatsLast;   // last main view
+    ClusterGrid fpGrid;
+    u32 fpLightCount = 0, fpMaxPerCluster = 0;
+    u64 fpLightOffset = 0;                 // ring offset of the light table
+    bool ensureClusterBuffer(u64 bytes);
+    void dispatchLightCull();
+    std::vector<u8> instancePicks;         // drawInstances work buffer (kInstancePickBytes per instance)
+
+    // Sun shadows: one depth atlas with the cascades side by side (cascade i at x = i × size)
+    ShadowSettings shadowSettings;
+    mkrhi::RenderTarget shadowTarget;
+    u32 shadowTargetSize = 0, shadowTargetCascades = 0;
+    mkrhi::Pipeline shadowPipeline;
+    mkrhi::PipelineDesc shadowDesc;
+    // Instances that carry a previous transform (kInstancePrev), seen while the main view's meshes were drawn: the velocity pass of TAA and motion blur draws them again
+    struct VelocityDraw {
+        MeshId mesh;
+        u32 offset, count; // the copy of the moving instances in the upload ring
+        u32 palette = 0, prevPalette = 0; // skinned meshes: this and last frame's palettes (ring offsets), one instance
+    };
+    u32 prevPaletteOffset = ~0u; // set by drawSkinned around drawMesh when the caller gave last frame's palette
+    std::vector<VelocityDraw> velocityDraws;
+    std::vector<InstanceData> velocityScratch;
+    mkrhi::Pipeline velObj, velObjSkin;
+    mkrhi::PipelineDesc velObjDesc, velObjSkinDesc;
+    // Screen space reflections (setScreenSpaceReflections, shaders/Ssr.hlsl): the opaque meshes drawn again into a normal / roughness / metalness target, a march target, a composite
+    struct NormalDraw {
+        MeshId mesh;
+        u32 offset, count, lightOffset; // the instances and picks of the main draw (the same ring offsets)
+    };
+    bool ssr = false;
+    f32 ssrIntensity = 1.0f, ssrDistance = 20.0f, ssrRoughMax = 0.6f;
+    std::vector<NormalDraw> normalDraws;
+    mkrhi::Pipeline ssrNormal, ssrMarch, ssrComposite;
+    mkrhi::PipelineDesc ssrNormalDesc, ssrMarchDesc, ssrCompositeDesc;
+    mkrhi::RenderTarget ssrNormalT, ssrHitT, ssrOut;
+    u32 ssrSize[2] = {};
+    u32 shadowCascades = 0;                    // this frame (0 = not drawn)
+    Mat4 shadowViewProj[kMaxShadowCascades];
+    u64 shadowFrameOffsets[kMaxShadowCascades] = {}; // per cascade, frame constants with only viewProj changed
+    bool shadowPending = false;                // this frame's shadow map hasn't been drawn yet
+    // Shadow cache (setShadowCache): a hash of everything the shadow passes draw (casters, palettes, materials, light space matrices, wind) per atlas; the same hash as the
+    // last drawn frame keeps the atlas as it is (0 = nothing cached: first frame, atlas recreated)
+    bool shadowCache = false;
+    u64 sunShadowKey = 0, localShadowKey = 0;
+    f32 lastWind[4] = {};
+    u32 shadowFramesSkipped = 0;
+    // Local (spot and point) light shadows: one depth atlas 4 tiles wide, a spot light takes one tile and a point light six (the cube faces, +x -x +y -y +z -z)
+    struct LocalShadow {
+        Mat4 viewProj;
+        u32 tile = 0;      // index in the atlas (column tile % 4, row tile / 4)
+        f32 texelPerMeter; // world size of a texel one meter from the light
+        f32 zNear = 0.0f, zFar = 0.0f;
+        u64 frameOffset = 0; // frame constants with only viewProj changed (vertex shader of the shadow pass)
+    };
+    std::vector<LocalShadow> localShadows; // this frame's
+    mkrhi::RenderTarget localTarget;
+    u32 localTargetSize = 0, localTargetSlots = 0;
+    void planLocalShadows(const FrameParams& p, std::vector<u32>& slotOf);
+    void computeCascades(const FrameParams& p, FrameConstants& fc);
+
+    // Post-processing (shaders/Post.hlsl): HDR scene target + bloom chain (halving from half res, created on first use).
+    // The main view is window size (beginFrame matches it); offscreen has a pair of the same size per output target (Ldr)
+    static constexpr u32 kBloomLevels = 5;
+    struct PostChain {
+        mkrhi::RenderTarget scene;
+        mkrhi::RenderTarget display; // the target post reads instead of scene when set (the TAA resolve output; main view, this frame only)
+        mkrhi::RenderTarget bloom[kBloomLevels];
+        mkrhi::RenderTarget refraction; // the scene color as it was before a water draw (made when water is first drawn in this chain)
+        mkrhi::RenderTarget reflection; // the mirrored scene of planar reflection, half size (main view, made when first asked for)
+        u32 width = 0, height = 0;
+        u32 bloomSize[kBloomLevels][2] = {};
+        f32 exposureScale = 1.0f; // the last runPost: what pixelInspect reports
+        f32 sampleScale = 1.0f;   // and the render scale (output pixel × scale = scene texel)
+    };
+    PostChain mainChain;
+    struct Offscreen {
+        mkrhi::RenderTarget output; // Ldr target given by createRenderTarget (0 = this index is another target)
+        PostChain chain;
+    };
+    std::vector<Offscreen> offscreen; // by RenderTarget::id
+    mkrhi::Pipeline bloomDown, bloomUp, uber;
+    mkrhi::PipelineDesc bloomDownDesc, bloomUpDesc, uberDesc;
+    PostOptions postOptions;
+    struct Lut {
+        std::vector<f32> rgb; // kLutSize³ × 3 (recombined when color blindness correction changes)
+        mkrhi::Texture texture; // kLutWidth × kLutSize RGBA8
+    };
+    std::vector<Lut> luts; // 0 = identity (for color blindness correction only)
+    void uploadLut(u32 index);
+    void resizeChain(PostChain& chain, u32 width, u32 height); // outside a frame (old targets are deleted)
+    void ensureBloom(PostChain& chain);
+    // Scene target (chain.scene, finished through endTarget) to output (or the rect area of the back buffer if none). timed: measured as GPU pass Post
+    // scale: the scene is in the rect × scale area (dynamic resolution; the uber pass stretches it to rect)
+    void runPost(PostChain& chain, const PostParams& post, const f32 rect[4], mkrhi::RenderTarget output, bool timed, f32 time,
+                 f32 scale = 1.0f);
+    // Dynamic resolution (main view only): beginFrame picks the scale from GPU time
+    ResolutionSettings resolution;
+    f32 renderScale = 1.0f;  // scale chosen by the controller
+    f32 sceneScale = 1.0f;   // this frame (1 for view modes)
+    f32 gpuAverage = 0.0f;   // exponential average of GPU frame time
+    u32 scaleCooldown = 0;   // frames to wait after changing the scale (GPU time lags by kFramesInFlight)
+    void updateResolution();
+    bool sceneResolved = false; // the main view was sent to the back buffer via post (no main view 3D after this)
+    void resolveScene();        // after ensureScene
+
+    // The main view 3D target is bound on first draw (so the shadow pass can draw to another target first)
+    bool sceneBound = false;
+    // Soft particles (opt-in, Renderer::setSoftParticles): the scene pass keeps its depth so the particle pass can read it
+    bool softParticles = false;
+    bool decals = false; // setDecals: the scene pass keeps its depth for the decal pass (like softParticles)
+    std::vector<Distortion> distortions; // this frame's main view (drawDistortions), read by runPost
+    bool ssao = false; // setAmbientOcclusion: the scene pass keeps its depth for the occlusion passes
+    f32 ssaoRadius = 0.6f, ssaoStrength = 1.0f;
+    u32 ssaoSamples = 8;
+    // TAA (setTaa): jittered main view projection, velocity + resolve passes in resolveScene, a ping-pong history
+    // Depth of field (setDepthOfField): a circle of confusion target and a gathered output (both full size, made on first use)
+    bool motionBlur = false; // setMotionBlur: camera motion from the velocity pass
+    f32 mbShutter = 0.5f, mbMaxPx = 20.0f;
+    mkrhi::RenderTarget mbOut;
+    bool dof = false;
+    f32 dofFocus = 6.0f, dofBlur = 6.0f, dofSharp = 0.15f;
+    mkrhi::RenderTarget dofCocTarget, dofOut;
+    u32 dofSize[2] = {};
+    bool taa = false;
+    f32 taaFeedback = 0.9f;
+    bool taaOn = false;           // this frame: enabled, supported, no dynamic resolution, no view mode (decided in writeFrameConstants)
+    f32 taaJitter[2] = {};
+    u32 taaFrame = 0;
+    bool taaHistoryValid = false;
+    Mat4 taaCurVP, taaPrevVP;     // unjittered
+    mkrhi::RenderTarget taaVel, taaOut[2];
+    u32 taaSize[2] = {};
+    u32 taaWrite = 0;             // the taaOut index written this frame (the other holds the history)
+    bool ssaoGtaoOn = false; // setAmbientOcclusion gtao: the horizon based estimator instead of the hemisphere one
+    mkrhi::RenderTarget ssaoTarget[2]; // half resolution of the main chain (created on first use, destroyed with the chain)
+    u32 ssaoSize[2] = {};
+    bool shafts = false; // setLightShafts: the scene pass keeps its depth for the march
+    f32 shaftIntensity = 0.5f, shaftLength = 0.8f;
+    mkrhi::RenderTarget shaftTarget; // quarter resolution of the main chain (created on first use, destroyed with the chain)
+    u32 shaftSize[2] = {};
+    bool edge = false; // setEdgeOutline: the scene pass keeps its depth for the edge pass
+    f32 edgeWidth = 1.0f, edgeThreshold = 0.5f, edgeOpacity = 1.0f;
+    Vec3 edgeColor{0.02f, 0.02f, 0.03f};
+    bool contact = false; // setContactShadows: the scene pass keeps its depth for the contact shadow pass
+    f32 contactLength = 0.6f, contactStrength = 0.7f, contactThickness = 0.4f;
+    u32 contactSteps = 12;
+    bool waterMaterials = false; // a kMaterialWater material exists: the scene pass keeps its depth for the water's depth color and foam
+    bool keepDepth() const { return waterMaterials || softParticles || gpuParticlesAlive || decals || ssao || shafts || edge || contact || taa || dof || motionBlur || volFog || ssr; }
+    mkrhi::RenderTarget depthTarget{}; // the bound scene target when its depth is kept (invalid otherwise)
+    f32 depthViewport[4] = {};         // its viewport in target pixels (x, y, width, height)
+    f32 sceneClear[4] = {};
+    f32 sceneViewport[4] = {};
+    PostChain* sceneChain = nullptr; // the chain whose scene target is being drawn
+    bool reflectionPending = false; // this frame's mirrored pass hasn't been drawn yet
+    bool reflectionClip = false;    // writeFrameConstants: the constants of the mirrored pass
+    u64 reflectionFrameOffset = 0, savedFrameOffset = 0;
+    Mat4 reflectionViewProj{};
+    Frustum savedFrustum{};
+    Vec3 savedCameraPos{}, savedCameraForward{};
+    bool savedClusters = false;
+    f32 viewRect[4] = {};            // the viewport of the next writeFrameConstants' view in scene target pixels (FrameConstants::waterView)
+    bool sceneSky = false;
+    FrameParams sceneParams; // environment seen by drawSky (pointer fields aren't used)
+    void ensureScene();
+    mkrhi::RenderTarget captureSource;       // captureTarget (this endFrame)
+    Image* captureOut = nullptr;
+    struct PixelRequest {
+        bool pending = false;
+        mkrhi::RenderTarget target; // none = the main view
+        u32 x = 0, y = 0;
+    } pixelRequest;
+    PixelInspect pixel;
+    CaptureFn captureFn = nullptr; // requestCapture (next endFrame)
+    void* captureUser = nullptr;
+    void drawSky(const FrameParams& p); // after writing frame constants, before 3D (sky HDRI, or the fog → sky color gradient)
+    LightingModel lighting = LightingModel::Pbr;
+    DebugView debugView = DebugView::None;
+    u32 highlight = 0; // FrameParams::highlightMaterial + 1 (0 = none)
+    // Shader hot reload swaps only the bytecode and rebuilds. The VS of every forwardDesc[n] is the same
+    mkrhi::PipelineDesc forwardDesc[kLightingModelCount], outlineDesc, uiDesc, uiInvertDesc, uiAddDesc, uiMultiplyDesc, uiScreenDesc;
+    ShaderReloadAdd shaderReloadAdd; // RendererDesc::shaderReload (host's hot reload)
+    ParallelFor parallelFor = nullptr;
+    bool debugViews = false; // RendererDesc::debugViews: view mode pipelines exist
+    std::vector<GpuMesh> meshes;
+    std::vector<u32> surfaceIds; // drawMesh scratch
+    std::vector<u32> movedIds;   // drawMoved scratch
+    std::vector<MaterialGpu> materials; // 0 = default white. Written to the upload ring every frame
+    std::vector<mkrhi::Texture> textures;
+    mkrhi::Texture toonRamp; // kToonRampWidth × 1, contents changed by setToonRamp
+    f32 hatchSpacing = 4.0f, hatchStrength = 0.0f, hatchThreshold = 0.6f; // setHatching (strength 0 = off)
+
+    // 2D UI (shaders/Ui.hlsl): glyph SDF atlas + image atlas
+    mkrhi::Texture uiAtlas[2];
+    struct TextureUpload {
+        mkrhi::Texture texture;
+        u32 bpp;
+        u32 x, y, w, h;
+        std::vector<u8> pixels;
+    };
+    std::vector<TextureUpload> uploads; // regions not yet uploaded to the GPU (UI atlases, toon ramp. In order)
+
+    u64 frameOffset = 0; // ring offset of this frame's FrameConstants
+    u64 materialOffset = 0; // ring offset of this frame's material table (shared by main view and offscreen)
+    // Writes to the upload ring and puts the position in offset. withShadows: main view (decides and fills sun shadow cascades)
+    void writeFrameConstants(const FrameParams& p, u64* offset, bool withShadows, bool mainView = false);
+    // Textures the scene shaders read that may not be pooled (mkrhi useTextures: WebGPU binds only those): shadow map, sky and
+    // reflection cubes, toon ramp. lastFrameTextures is the latest writeFrameConstants call's, sceneTextures the main view's
+    std::array<u32, 4> lastFrameTextures{kNoTexture, kNoTexture, kNoTexture, kNoTexture};
+    std::array<u32, 4> sceneTextures{kNoTexture, kNoTexture, kNoTexture, kNoTexture};
+    bool vsync = true;
+    bool inFrame = false;
+    u64 gpuFrame = 0; // frames begun, so an emitter of GPU particles steps once in each
+    bool uploadOverflowWarned = false;
+    RenderStats stats;
+    Frustum frustum;
+    Vec3 cameraPos; // this frame's (beginFrame)
+    Vec3 cameraForward{0.0f, 0.0f, 1.0f};
+    i32 openPass = -1; // pass whose GPU time is being measured now (GpuPass, -1 if none)
+
+    mkrhi::PipelineDesc wireDesc() const {
+        mkrhi::PipelineDesc d = forwardDesc[0];
+        d.wireframe = true;
+        d.cullBack = false;
+        return d;
+    }
+    mkrhi::PipelineDesc overdrawDesc() const {
+        mkrhi::PipelineDesc d = forwardDesc[0];
+        d.additiveBlend = true;
+        d.depthTest = false;
+        d.cullBack = false;
+        return d;
+    }
+
+    // View mode pipelines (wire/overdraw): built from the PBR shader (forwardDesc[0]). Skin variants use the skin vertex shader
+    void recreateViewModePipelines() {
+        if (!debugViews) return;
+        {
+        device.recreatePipeline(forwardWire, wireDesc());
+        device.recreatePipeline(forwardOverdraw, overdrawDesc());
+        device.recreatePipeline(wireSkin, skinnedDesc(wireDesc(), forwardSkinDesc[0].vs));
+        device.recreatePipeline(overdrawSkin, skinnedDesc(overdrawDesc(), forwardSkinDesc[0].vs));
+        }
+    }
+
+    // Shader hot reload (dev builds: the host recompiles and swaps when shaders/ changes; nothing without RendererDesc::shaderReload). One line per pipeline: put the new bytecode into the desc (the ShaderReloader holds the bytecode)
+    // and rebuild. When a PBR variant (normal/skinned) changes, the view mode pipelines derived from it are rebuilt too
+    void addShaderReloads() {
+        if (!shaderReloadAdd) return;
+        // Two defines on one line: "-D" between them
+        static const char* const kSkinDefines[kLightingModelCount] = {"LIGHTING_MODEL=0 -D SKINNED=1", "LIGHTING_MODEL=1 -D SKINNED=1",
+                                                                      "LIGHTING_MODEL=2 -D SKINNED=1"};
+        struct Reload {
+            const char* file;
+            mkrhi::Pipeline* pipeline;
+            mkrhi::PipelineDesc* desc;
+            const char* vs;
+            const char* ps;
+            const char* defines;
+        };
+        std::vector<Reload> reloads;
+        for (u32 i = 0; i < kLightingModelCount; ++i) {
+            reloads.push_back({"Forward.hlsl", &forward[i], &forwardDesc[i], "VSMain", "PSMain", kLightingDefines[i]});
+            reloads.push_back({"Forward.hlsl", &forwardSkin[i], &forwardSkinDesc[i], "VSMain", "PSMain", kSkinDefines[i]});
+            reloads.push_back({"Forward.hlsl", &forwardTwo[i], &forwardTwoDesc[i], "VSMain", "PSMain", kLightingDefines[i]});
+            reloads.push_back({"Forward.hlsl", &forwardTwoSkin[i], &forwardTwoSkinDesc[i], "VSMain", "PSMain", kSkinDefines[i]});
+        }
+        const Reload others[] = {
+            {"Forward.hlsl", &outline, &outlineDesc, "VSOutline", "PSOutline", ""},
+            {"Forward.hlsl", &magic, &magicDesc, "VSMain", "PSMagic", "LIGHTING_MODEL=1"},
+            {"Forward.hlsl", &outlineSkin, &outlineSkinDesc, "VSOutline", "PSOutline", "SKINNED=1"},
+            {"Forward.hlsl", &shadowPipeline, &shadowDesc, "VSShadow", "PSShadow", ""},
+            {"Forward.hlsl", &shadowSkin, &shadowSkinDesc, "VSShadow", "PSShadow", "SKINNED=1"},
+            {"Forward.hlsl", &sky, &skyDesc, "VSSky", "PSSky", ""},
+            {"Particle.hlsl", &particles, &particleDesc, "VSMain", "PSMain", ""},
+            {"ParticleLook.hlsl", &lookShaders[0]->pipeline[0], &lookShaders[0]->desc[0], "VSLook", "PSLook", ""},
+            {"ParticleLook.hlsl", &lookShaders[0]->pipeline[1], &lookShaders[0]->desc[1], "VSLook", "PSLook", ""},
+            {"ParticleLook.hlsl", &lookShaders[0]->pipeline[2], &lookShaders[0]->desc[2], "VSGpu", "PSLook", ""},
+            {"ParticleLook.hlsl", &lookShaders[0]->pipeline[3], &lookShaders[0]->desc[3], "VSGpu", "PSLook", ""},
+            {"Sprite.hlsl", &sprites, &spriteDesc, "VSMain", "PSMain", ""},
+            {"Decal.hlsl", &decalPipe, &decalDesc, "VSMain", "PSMain", ""},
+            {"Ssao.hlsl", &ssaoAo, &ssaoAoDesc, "VSMain", "PSAo", ""},
+            {"Ssao.hlsl", &ssaoGtao, &ssaoGtaoDesc, "VSMain", "PSGtao", ""},
+            {"Fog.hlsl", &fogApply, &fogApplyDesc, "VSMain", "PSApply", ""},
+            {"MotionBlur.hlsl", &mbPipe, &mbDesc, "VSMain", "PSBlur", ""},
+            {"Dof.hlsl", &dofCoc, &dofCocDesc, "VSMain", "PSCoc", ""},
+            {"Dof.hlsl", &dofGather, &dofGatherDesc, "VSMain", "PSGather", ""},
+            {"Taa.hlsl", &taaVelocity, &taaVelocityDesc, "VSMain", "PSVelocity", ""},
+            {"Forward.hlsl", &velObj, &velObjDesc, "VSVelocity", "PSVelocityObj", ""},
+            {"Forward.hlsl", &velObjSkin, &velObjSkinDesc, "VSVelocity", "PSVelocityObj", "SKINNED=1"},
+            {"Forward.hlsl", &ssrNormal, &ssrNormalDesc, "VSMain", "PSNormal", ""},
+            {"Ssr.hlsl", &ssrMarch, &ssrMarchDesc, "VSMain", "PSMarch", ""},
+            {"Ssr.hlsl", &ssrComposite, &ssrCompositeDesc, "VSMain", "PSComposite", ""},
+            {"Taa.hlsl", &taaResolve, &taaResolveDesc, "VSMain", "PSResolve", ""},
+            {"Ssao.hlsl", &ssaoBlur, &ssaoBlurDesc, "VSMain", "PSBlur", ""},
+            {"Ssao.hlsl", &ssaoComposite, &ssaoCompositeDesc, "VSMain", "PSComposite", ""},
+            {"Shafts.hlsl", &shaftMarch, &shaftMarchDesc, "VSMain", "PSMarch", ""},
+            {"Shafts.hlsl", &shaftComposite, &shaftCompositeDesc, "VSMain", "PSComposite", ""},
+            {"Outline.hlsl", &edgePipe, &edgeDesc, "VSMain", "PSMain", ""},
+            {"ContactShadows.hlsl", &contactPipe, &contactDesc, "VSMain", "PSMain", ""},
+            {"ContactShadows.hlsl", &contactHalf, &contactHalfDesc, "VSMain", "PSHalf", ""},
+            {"Ui.hlsl", &ui, &uiDesc, "VSMain", "PSMain", ""},
+            {"Ui.hlsl", &uiInvert, &uiInvertDesc, "VSMain", "PSMain", ""},
+            {"Ui.hlsl", &uiAdd, &uiAddDesc, "VSMain", "PSMain", ""},
+            {"Ui.hlsl", &uiMultiply, &uiMultiplyDesc, "VSMain", "PSMain", ""},
+            {"Ui.hlsl", &uiScreen, &uiScreenDesc, "VSMain", "PSMain", ""},
+            {"Post.hlsl", &bloomDown, &bloomDownDesc, "VSMain", "PSBloomDown", ""},
+            {"Post.hlsl", &bloomUp, &bloomUpDesc, "VSMain", "PSBloomUp", ""},
+            {"Post.hlsl", &uber, &uberDesc, "VSMain", "PSUber", ""},
+        };
+        reloads.insert(reloads.end(), std::begin(others), std::end(others));
+#if MKRENDER_DEBUG_VIEWS
+        if (debugViews) {
+            reloads.push_back({"Forward.hlsl", &forwardDebug, &forwardDebugDesc, "VSMain", "PSMain", "LIGHTING_MODEL=0 -D DEBUG_VIEWS=1"});
+            reloads.push_back({"Forward.hlsl", &forwardDebugSkin, &forwardDebugSkinDesc, "VSMain", "PSMain", "LIGHTING_MODEL=0 -D DEBUG_VIEWS=1 -D SKINNED=1"});
+        }
+#endif
+        for (const Reload& r : reloads) {
+            const bool viewModeSource = r.desc == &forwardDesc[0] || r.desc == &forwardSkinDesc[0];
+            shaderReloadAdd(r.file, r.vs, r.ps, r.defines, [this, r, viewModeSource](const mkrhi::ShaderCode& vs, const mkrhi::ShaderCode& ps) {
+                r.desc->vs = vs;
+                r.desc->ps = ps;
+                const bool ok = device.recreatePipeline(*r.pipeline, *r.desc);
+                if (ok && viewModeSource) recreateViewModePipelines();
+                return ok;
+            });
+        }
+    }
+
+    // Copies pending atlas regions into this frame's upload ring (next frame if there's no room)
+    void beginPass(GpuPass pass) {
+        endPass();
+        openPass = static_cast<i32>(pass);
+        device.cmd().beginTimer(static_cast<u32>(pass));
+    }
+    void endPass() {
+        if (openPass >= 0) device.cmd().endTimer(static_cast<u32>(openPass));
+        openPass = -1;
+    }
+
+    void flushUploads() {
+        mkrhi::CommandList& cmd = device.cmd();
+        size_t done = 0;
+        for (; done < uploads.size(); ++done) {
+            const TextureUpload& u = uploads[done];
+            const u32 pitch = device.copyPitch(u.w, u.bpp);
+            u64 offset = 0;
+            u8* dst = device.allocUpload(static_cast<u64>(pitch) * u.h, device.copyAlignment(), &offset);
+            if (!dst) break;
+            for (u32 row = 0; row < u.h; ++row)
+                std::memcpy(dst + static_cast<size_t>(row) * pitch, u.pixels.data() + static_cast<size_t>(row) * u.w * u.bpp,
+                            static_cast<size_t>(u.w) * u.bpp);
+            cmd.textureBarrier(u.texture, mkrhi::TextureState::ShaderRead, mkrhi::TextureState::CopyDst);
+            cmd.copyToTexture(u.texture, u.x, u.y, u.w, u.h, offset, pitch);
+            cmd.textureBarrier(u.texture, mkrhi::TextureState::CopyDst, mkrhi::TextureState::ShaderRead);
+        }
+        uploads.erase(uploads.begin(), uploads.begin() + static_cast<std::ptrdiff_t>(done));
+    }
+
+    mkrhi::Pipeline& scenePipeline(bool skinned = false, bool twoSided = false) {
+#if MKRENDER_DEBUG_VIEWS
+        if (debugView >= DebugView::BaseColor) return skinned ? forwardDebugSkin : forwardDebug;
+#endif
+        if (twoSided && debugView == DebugView::None) return skinned ? forwardTwoSkin[static_cast<u32>(lighting)] : forwardTwo[static_cast<u32>(lighting)];
+        if (skinned)
+            return debugView == DebugView::Wireframe ? wireSkin
+                   : debugView == DebugView::Overdraw ? overdrawSkin
+                   : debugView == DebugView::None     ? forwardSkin[static_cast<u32>(lighting)]
+                                                      : forwardSkin[0];
+        return debugView == DebugView::Wireframe ? forwardWire
+               : debugView == DebugView::Overdraw ? forwardOverdraw
+               : debugView == DebugView::None     ? forward[static_cast<u32>(lighting)]
+                                                  : forward[0]; // view modes use colors independent of lighting (inside the PBR shader)
+    }
+    bool buildSurface(SurfaceShader& s, const mkrhi::ShaderCode (&ps)[kLightingModelCount], const SurfaceVertexCode* vertex, bool create) {
+        const auto copy = [](const mkrhi::ShaderCode& from, std::vector<u8>& to) {
+            if (!from.data || !from.size) return false;
+            const u8* bytes = static_cast<const u8*>(from.data);
+            to.assign(bytes, bytes + from.size);
+            return true;
+        };
+        std::vector<u8> code[kLightingModelCount], vs[3][2];
+        for (u32 i = 0; i < kLightingModelCount; ++i)
+            if (!copy(ps[i], code[i])) return false;
+        for (u32 skin = 0; vertex && skin < 2; ++skin)
+            if (!copy(vertex->main[skin], vs[0][skin]) || !copy(vertex->outline[skin], vs[1][skin]) || !copy(vertex->velocity[skin], vs[2][skin]))
+                return false;
+        bool ok = true;
+        const auto make = [this, &ok, create](mkrhi::Pipeline& pipeline, const mkrhi::PipelineDesc& d) {
+            if (create || !pipeline) ok &= static_cast<bool>(pipeline = device.createPipeline(d));
+            else ok &= device.recreatePipeline(pipeline, d);
+        };
+        const auto shader = [](const std::vector<u8>& v) { return mkrhi::ShaderCode{v.data(), v.size()}; };
+        for (u32 i = 0; i < kLightingModelCount; ++i) {
+            const mkrhi::PipelineDesc* base[2][2] = {{&forwardDesc[i], &forwardTwoDesc[i]}, {&forwardSkinDesc[i], &forwardTwoSkinDesc[i]}};
+            for (u32 skin = 0; skin < 2; ++skin) {
+                for (u32 two = 0; two < 2; ++two) {
+                    mkrhi::PipelineDesc d = *base[skin][two];
+                    d.ps = shader(code[i]);
+                    if (vertex) d.vs = shader(vs[0][skin]);
+                    make(s.pipeline[skin][two][i], d);
+                    s.desc[skin][two][i] = d;
+                }
+            }
+        }
+        if (vertex) {
+            const mkrhi::PipelineDesc* outlineBase[2] = {&outlineDesc, &outlineSkinDesc};
+            const mkrhi::PipelineDesc* shadowBase[2] = {&shadowDesc, &shadowSkinDesc};
+            const mkrhi::PipelineDesc* velocityBase[2] = {&velObjDesc, &velObjSkinDesc};
+            for (u32 skin = 0; skin < 2; ++skin) {
+                s.outlineDesc[skin] = *outlineBase[skin], s.outlineDesc[skin].vs = shader(vs[1][skin]);
+                s.shadowDesc[skin] = *shadowBase[skin], s.shadowDesc[skin].vs = shader(vs[0][skin]);
+                s.velocityDesc[skin] = *velocityBase[skin], s.velocityDesc[skin].vs = shader(vs[2][skin]);
+                make(s.outline[skin], s.outlineDesc[skin]);
+                make(s.shadow[skin], s.shadowDesc[skin]);
+                make(s.velocity[skin], s.velocityDesc[skin]);
+            }
+            s.normalDesc = ssrNormalDesc, s.normalDesc.vs = shader(vs[0][0]);
+            make(s.normal, s.normalDesc);
+        }
+        // Moving keeps the buffers the descs point at
+        for (u32 i = 0; i < kLightingModelCount; ++i) s.code[i] = std::move(code[i]);
+        for (u32 k = 0; k < 3; ++k)
+            for (u32 skin = 0; skin < 2; ++skin) s.vsCode[k][skin] = std::move(vs[k][skin]);
+        s.vertex = vertex && ok;
+        s.maxOffset = s.vertex ? std::max(vertex->maxOffset, 0.0f) : 0.0f;
+        sunShadowKey = localShadowKey = 0; // cached shadow maps may show the old shape
+        return ok;
+    }
+    bool surfaceMoves(u32 id) const { return id && id <= surfaces.size() && surfaces[id - 1]->vertex; }
+    // The material flag that makes the other draws leave a moving surface's materials to it
+    void flagSurfaceVertex(MaterialGpu& mat) const {
+        mat.features = surfaceMoves(mat.features >> 16) ? mat.features | kMaterialSurfaceVertex : mat.features & ~kMaterialSurfaceVertex;
+    }
+    // Once more per vertex moving surface in the mesh, for one pass; false = the mesh has none (the pipeline is unchanged)
+    template <class PipelineOf> bool drawMoved(const GpuMesh& mesh, ForwardPush push, u32 count, PipelineOf&& pipelineOf) {
+        if (surfaces.empty()) return false;
+        movedIds.clear();
+        for (u16 i : mesh.materials) {
+            const u32 id = materials[i].features >> 16;
+            if (surfaceMoves(id) && std::find(movedIds.begin(), movedIds.end(), id) == movedIds.end()) movedIds.push_back(id);
+        }
+        mkrhi::CommandList& cmd = device.cmd();
+        for (u32 id : movedIds) {
+            push.surface = id;
+            cmd.setPipeline(pipelineOf(*surfaces[id - 1]));
+            cmd.pushConstants(&push, sizeof(push));
+            cmd.setVertexBuffer(mesh.vertexBuffer, mesh.stride());
+            cmd.setIndexBuffer(mesh.indexBuffer);
+            cmd.drawIndexed(mesh.indexCount, count);
+            stats.drawCalls += 1;
+        }
+        return !movedIds.empty();
+    }
+    void drawMesh(MeshId meshId, const InstanceData* instances, u32 count, u32 paletteOffset); // drawInstances·drawSkinned
+
+    void warnOverflow(u64 bytes) {
+        if (uploadOverflowWarned) return;
+        MKRHI_WARN("Upload ring full (%llu bytes requested); raise kUploadBytesPerFrame",
+                     static_cast<unsigned long long>(bytes));
+        uploadOverflowWarned = true;
+    }
+};
+
+Renderer::~Renderer() { shutdown(); }
+
+bool Renderer::init(const RendererDesc& desc) {
+    m = new Impl();
+    m->vsync = desc.vsync;
+    m->debugViews = desc.debugViews;
+    m->parallelFor = desc.parallelFor;
+    m->shaderReloadAdd = desc.shaderReload;
+    mkrhi::DeviceDesc deviceDesc;
+    deviceDesc.window = desc.window;
+    deviceDesc.width = desc.width;
+    deviceDesc.height = desc.height;
+    deviceDesc.debug = desc.debugLayer;
+    deviceDesc.beforeDeviceCreate = desc.beforeDeviceCreate;
+    deviceDesc.pipelineCache = desc.pipelineCache;
+    if (!m->device.init(deviceDesc)) return false;
+    m->cullPipeline = m->device.createComputePipeline({{g_LightCullCS, sizeof(g_LightCullCS)}}); // empty where compute is not available
+
+    // Style presets: all three lighting models + the outline pipeline are built here (once during loading, so no unseen combination appears during play)
+    mkrhi::PipelineDesc forward;
+    forward.vs = {g_ForwardVS, sizeof(g_ForwardVS)};
+    forward.vertexAttributes = {{"POSITION", mkrhi::VertexFormat::Snorm16x4, 0},
+                                {"NORMAL", mkrhi::VertexFormat::Snorm16x2, 8},
+                                {"COLOR", mkrhi::VertexFormat::Unorm8x4, 12},
+                                {"TEXCOORD", mkrhi::VertexFormat::Half2, 16},
+                                {"MATERIAL", mkrhi::VertexFormat::Uint16x2, 20}};
+    forward.vertexStride = sizeof(GpuVertex);
+    forward.target = mkrhi::Target::Scene;
+    for (u32 i = 0; i < kLightingModelCount; ++i) {
+        m->forwardDesc[i] = forward;
+        m->forwardDesc[i].ps = kLightingPS[i];
+        m->forward[i] = m->device.createPipeline(m->forwardDesc[i]);
+    }
+    m->outlineDesc = forward;
+    m->outlineDesc.vs = {g_OutlineVS, sizeof(g_OutlineVS)};
+    m->outlineDesc.ps = {g_OutlinePS, sizeof(g_OutlinePS)};
+    m->outlineDesc.cullFront = true; // only the back faces of the inflated hull: doesn't cover the object in front, remains as a rim around it
+    m->outline = m->device.createPipeline(m->outlineDesc);
+    m->magicDesc = forward;
+    m->magicDesc.ps = {g_ForwardMagicPS, sizeof(g_ForwardMagicPS)};
+    m->magicDesc.cullBack = false;
+    m->magicDesc.premultipliedBlend = true;
+    m->magicDesc.depthWrite = false;
+    m->magic = m->device.createPipeline(m->magicDesc);
+    if (m->debugViews) {
+        m->forwardWire = m->device.createPipeline(m->wireDesc());
+        m->forwardOverdraw = m->device.createPipeline(m->overdrawDesc());
+#if MKRENDER_DEBUG_VIEWS
+        m->forwardDebugDesc = m->forwardDesc[0];
+        m->forwardDebugDesc.ps = {g_ForwardDebugPS, sizeof(g_ForwardDebugPS)};
+        m->forwardDebug = m->device.createPipeline(m->forwardDebugDesc);
+#endif
+    }
+
+    mkrhi::PipelineDesc ui;
+    ui.vs = {g_UiVS, sizeof(g_UiVS)};
+    ui.ps = {g_UiPS, sizeof(g_UiPS)};
+    ui.target = mkrhi::Target::Overlay;
+    ui.cullBack = false;
+    ui.premultipliedBlend = true; // premultiplied alpha
+    m->ui = m->device.createPipeline(ui);
+    m->uiDesc = ui;
+    ui.premultipliedBlend = false;
+    ui.invertBlend = true;
+    m->uiInvert = m->device.createPipeline(ui);
+    m->uiInvertDesc = ui;
+    ui.invertBlend = false;
+    ui.additiveBlend = true;
+    m->uiAdd = m->device.createPipeline(ui);
+    m->uiAddDesc = ui;
+    ui.additiveBlend = false;
+    ui.multiplyBlend = true;
+    m->uiMultiply = m->device.createPipeline(ui);
+    m->uiMultiplyDesc = ui;
+    ui.multiplyBlend = false;
+    ui.screenBlend = true;
+    m->uiScreen = m->device.createPipeline(ui);
+    m->uiScreenDesc = ui;
+    mkrhi::PipelineDesc sky;
+    sky.vs = {g_SkyVS, sizeof(g_SkyVS)};
+    sky.ps = {g_SkyPS, sizeof(g_SkyPS)};
+    sky.target = mkrhi::Target::Scene;
+    sky.cullBack = false;
+    sky.depthTest = false; // drawn first and covered by 3D (no depth writes either)
+    m->skyDesc = sky;
+    m->sky = m->device.createPipeline(sky);
+    mkrhi::PipelineDesc shadow = forward; // shadows: same vertex format, depth only (only alpha mask/dissolve discard in the pixel shader)
+    shadow.vs = {g_ShadowVS, sizeof(g_ShadowVS)};
+    shadow.ps = {g_ShadowPS, sizeof(g_ShadowPS)};
+    shadow.target = mkrhi::Target::Shadow;
+    shadow.cullBack = false; // double-sided: thin objects and open models cast shadows without gaps (normal offset prevents light leaks)
+    m->shadowDesc = shadow;
+    m->shadowPipeline = m->device.createPipeline(shadow);
+    const mkrhi::ShaderCode skinVS{g_ForwardSkinVS, sizeof(g_ForwardSkinVS)};
+    for (u32 i = 0; i < kLightingModelCount; ++i) {
+        m->forwardSkinDesc[i] = skinnedDesc(m->forwardDesc[i], skinVS);
+        m->forwardSkin[i] = m->device.createPipeline(m->forwardSkinDesc[i]);
+        m->forwardTwoDesc[i] = m->forwardDesc[i];
+        m->forwardTwoDesc[i].cullBack = false;
+        m->forwardTwo[i] = m->device.createPipeline(m->forwardTwoDesc[i]);
+        m->forwardTwoSkinDesc[i] = m->forwardSkinDesc[i];
+        m->forwardTwoSkinDesc[i].cullBack = false;
+        m->forwardTwoSkin[i] = m->device.createPipeline(m->forwardTwoSkinDesc[i]);
+    }
+    m->outlineSkinDesc = skinnedDesc(m->outlineDesc, {g_OutlineSkinVS, sizeof(g_OutlineSkinVS)});
+    m->outlineSkin = m->device.createPipeline(m->outlineSkinDesc);
+    m->shadowSkinDesc = skinnedDesc(m->shadowDesc, {g_ShadowSkinVS, sizeof(g_ShadowSkinVS)});
+    m->shadowSkin = m->device.createPipeline(m->shadowSkinDesc);
+    if (m->debugViews) {
+        m->wireSkin = m->device.createPipeline(skinnedDesc(m->wireDesc(), skinVS));
+        m->overdrawSkin = m->device.createPipeline(skinnedDesc(m->overdrawDesc(), skinVS));
+#if MKRENDER_DEBUG_VIEWS
+        m->forwardDebugSkinDesc = skinnedDesc(m->forwardDebugDesc, skinVS);
+        m->forwardDebugSkin = m->device.createPipeline(m->forwardDebugSkinDesc);
+#endif
+    }
+    mkrhi::PipelineDesc particles;
+    particles.vs = {g_ParticleVS, sizeof(g_ParticleVS)};
+    particles.ps = {g_ParticlePS, sizeof(g_ParticlePS)};
+    particles.target = mkrhi::Target::Scene;
+    particles.cullBack = false;
+    particles.premultipliedBlend = true; // additive particles output alpha 0
+    particles.depthWrite = false;
+    m->particleDesc = particles;
+    m->particles = m->device.createPipeline(particles);
+    m->lookShaders.push_back(std::make_unique<Impl::LookShader>());
+    m->buildLook(*m->lookShaders[0], {g_ParticleLookPS, sizeof(g_ParticleLookPS)});
+    mkrhi::PipelineDesc sprites = particles; // same state: scene target, both faces, premultiplied blend, depth test without writes
+    sprites.vs = {g_SpriteVS, sizeof(g_SpriteVS)};
+    sprites.ps = {g_SpritePS, sizeof(g_SpritePS)};
+    m->spriteDesc = sprites;
+    m->sprites = m->device.createPipeline(sprites);
+    mkrhi::PipelineDesc decals = particles; // scene target, premultiplied blend, no depth writes; it draws only the far faces and reads the depth itself
+    decals.vs = {g_DecalVS, sizeof(g_DecalVS)};
+    decals.ps = {g_DecalPS, sizeof(g_DecalPS)};
+    decals.cullBack = true;
+    decals.depthTest = false;
+    m->decalDesc = decals;
+    m->decalPipe = m->device.createPipeline(decals);
+    // Ambient occlusion: fullscreen triangle; the first two draw into HDR targets, the composite multiplies into the scene (black with alpha, premultiplied)
+    mkrhi::PipelineDesc ao = particles;
+    ao.vs = {g_SsaoVS, sizeof(g_SsaoVS)};
+    ao.cullBack = false;
+    ao.depthTest = false;
+    ao.depthWrite = false;
+    ao.premultipliedBlend = false;
+    ao.target = mkrhi::Target::Hdr;
+    ao.ps = {g_SsaoAoPS, sizeof(g_SsaoAoPS)};
+    m->ssaoAoDesc = ao;
+    ao.ps = {g_SsaoGtaoPS, sizeof(g_SsaoGtaoPS)};
+    m->ssaoGtaoDesc = ao;
+    ao.ps = {g_SsaoBlurPS, sizeof(g_SsaoBlurPS)};
+    m->ssaoBlurDesc = ao;
+    ao.target = mkrhi::Target::Scene;
+    ao.premultipliedBlend = true;
+    ao.ps = {g_SsaoCompositePS, sizeof(g_SsaoCompositePS)};
+    m->ssaoCompositeDesc = ao;
+    m->ssaoAo = m->device.createPipeline(m->ssaoAoDesc);
+    m->ssaoGtao = m->device.createPipeline(m->ssaoGtaoDesc);
+    m->ssaoBlur = m->device.createPipeline(m->ssaoBlurDesc);
+    m->ssaoComposite = m->device.createPipeline(m->ssaoCompositeDesc);
+    // Light shafts: the march writes an HDR target, the composite adds into the scene (premultiplied blend with alpha 0)
+    ao.vs = {g_ShaftVS, sizeof(g_ShaftVS)};
+    ao.target = mkrhi::Target::Hdr;
+    ao.premultipliedBlend = false;
+    ao.ps = {g_ShaftMarchPS, sizeof(g_ShaftMarchPS)};
+    m->shaftMarchDesc = ao;
+    ao.target = mkrhi::Target::Scene;
+    ao.premultipliedBlend = true;
+    ao.ps = {g_ShaftCompositePS, sizeof(g_ShaftCompositePS)};
+    m->shaftCompositeDesc = ao;
+    m->shaftMarch = m->device.createPipeline(m->shaftMarchDesc);
+    m->shaftComposite = m->device.createPipeline(m->shaftCompositeDesc);
+    // Volumetric fog: the apply draw blends (scatter, 1 - transmittance) over the scene (premultiplied); the march is a compute pass (none where compute is not available)
+    ao.vs = {g_FogVS, sizeof(g_FogVS)};
+    ao.ps = {g_FogApplyPS, sizeof(g_FogApplyPS)};
+    m->fogApplyDesc = ao;
+    m->fogApply = m->device.createPipeline(m->fogApplyDesc);
+    m->fogCs = m->device.createComputePipeline({{g_FogCS, sizeof(g_FogCS)}});
+    m->gpuParticlesCs = m->device.createComputePipeline({{g_GpuParticlesCS, sizeof(g_GpuParticlesCS)}});
+    m->giCs = m->device.createComputePipeline({{g_ProbeGiCS, sizeof(g_ProbeGiCS)}});
+    // Edge outline: one draw into the scene (premultiplied ink)
+    ao.vs = {g_EdgeOutlineVS, sizeof(g_EdgeOutlineVS)};
+    ao.ps = {g_EdgeOutlinePS, sizeof(g_EdgeOutlinePS)};
+    m->edgeDesc = ao;
+    m->edgePipe = m->device.createPipeline(m->edgeDesc);
+    // Contact shadows: one draw into the scene (premultiplied (0, 0, 0, a) darkens)
+    ao.vs = {g_ContactShadowsVS, sizeof(g_ContactShadowsVS)};
+    ao.ps = {g_ContactShadowsPS, sizeof(g_ContactShadowsPS)};
+    m->contactDesc = ao;
+    m->contactPipe = m->device.createPipeline(m->contactDesc);
+    ao = m->ssaoAoDesc; // motion blur: one fullscreen draw into an HDR target
+    ao.vs = {g_MotionBlurVS, sizeof(g_MotionBlurVS)};
+    ao.ps = {g_MotionBlurPS, sizeof(g_MotionBlurPS)};
+    m->mbDesc = ao;
+    m->mbPipe = m->device.createPipeline(m->mbDesc);
+    ao = m->ssaoAoDesc; // depth of field: two fullscreen draws into HDR targets
+    ao.vs = {g_DofVS, sizeof(g_DofVS)};
+    ao.ps = {g_DofCocPS, sizeof(g_DofCocPS)};
+    m->dofCocDesc = ao;
+    ao.ps = {g_DofGatherPS, sizeof(g_DofGatherPS)};
+    m->dofGatherDesc = ao;
+    m->dofCoc = m->device.createPipeline(m->dofCocDesc);
+    m->dofGather = m->device.createPipeline(m->dofGatherDesc);
+    ao = m->ssaoAoDesc; // TAA: two fullscreen draws into HDR targets
+    ao.vs = {g_TaaVS, sizeof(g_TaaVS)};
+    ao.ps = {g_TaaVelocityPS, sizeof(g_TaaVelocityPS)};
+    m->taaVelocityDesc = ao;
+    ao.ps = {g_TaaResolvePS, sizeof(g_TaaResolvePS)};
+    m->taaResolveDesc = ao;
+    m->taaVelocity = m->device.createPipeline(m->taaVelocityDesc);
+    m->velObjDesc = m->ssaoAoDesc; // moving instances into the velocity target: the scene's vertex layout, no depth (PSVelocityObj tests against the scene depth itself)
+    m->velObjDesc.vs = {g_VelocityVS, sizeof(g_VelocityVS)};
+    m->velObjDesc.ps = {g_VelocityObjPS, sizeof(g_VelocityObjPS)};
+    m->velObjDesc.vertexAttributes = m->forwardDesc[0].vertexAttributes;
+    m->velObjDesc.vertexStride = sizeof(GpuVertex);
+    m->velObjDesc.cullBack = true;
+    m->velObj = m->device.createPipeline(m->velObjDesc);
+    m->velObjSkinDesc = skinnedDesc(m->velObjDesc, {g_VelocitySkinVS, sizeof(g_VelocitySkinVS)});
+    m->velObjSkin = m->device.createPipeline(m->velObjSkinDesc);
+    m->ssrNormalDesc = m->velObjDesc; // SSR: the scene's vertex shader into an 8 bit target (back faces are dropped by the pixel shader, double sided materials keep theirs)
+    m->ssrNormalDesc.vs = {g_ForwardVS, sizeof(g_ForwardVS)};
+    m->ssrNormalDesc.ps = {g_NormalPS, sizeof(g_NormalPS)};
+    m->ssrNormalDesc.target = mkrhi::Target::Overlay;
+    m->ssrNormalDesc.cullBack = false;
+    m->ssrNormal = m->device.createPipeline(m->ssrNormalDesc);
+    ao = m->ssaoAoDesc;
+    ao.vs = {g_SsrVS, sizeof(g_SsrVS)};
+    ao.ps = {g_SsrMarchPS, sizeof(g_SsrMarchPS)};
+    ao.target = mkrhi::Target::Overlay;
+    m->ssrMarchDesc = ao;
+    m->ssrMarch = m->device.createPipeline(m->ssrMarchDesc);
+    ao.ps = {g_SsrCompositePS, sizeof(g_SsrCompositePS)};
+    ao.target = mkrhi::Target::Hdr;
+    m->ssrCompositeDesc = ao;
+    m->ssrComposite = m->device.createPipeline(m->ssrCompositeDesc);
+    m->taaResolve = m->device.createPipeline(m->taaResolveDesc);
+    ao = m->ssaoAoDesc; // the half resolution march draws into an HDR target like the AO
+    ao.vs = {g_ContactShadowsVS, sizeof(g_ContactShadowsVS)};
+    ao.ps = {g_ContactShadowsHalfPS, sizeof(g_ContactShadowsHalfPS)};
+    m->contactHalfDesc = ao;
+    m->contactHalf = m->device.createPipeline(m->contactHalfDesc);
+    // Post: fullscreen triangle (no vertex buffer/depth). The bloom chain is HDR, the uber pass targets the back buffer/Ldr targets
+    mkrhi::PipelineDesc post;
+    post.vs = {g_PostVS, sizeof(g_PostVS)};
+    post.cullBack = false;
+    post.depthTest = false;
+    post.target = mkrhi::Target::Hdr;
+    m->bloomDownDesc = post;
+    m->bloomDownDesc.ps = {g_BloomDownPS, sizeof(g_BloomDownPS)};
+    m->bloomUpDesc = post;
+    m->bloomUpDesc.ps = {g_BloomUpPS, sizeof(g_BloomUpPS)};
+    m->bloomUpDesc.additiveBlend = true; // stacks on top of the value that came down at that step
+    m->uberDesc = post;
+    m->uberDesc.ps = {g_UberPS, sizeof(g_UberPS)};
+    m->uberDesc.target = mkrhi::Target::Overlay;
+    m->bloomDown = m->device.createPipeline(m->bloomDownDesc);
+    m->bloomUp = m->device.createPipeline(m->bloomUpDesc);
+    m->uber = m->device.createPipeline(m->uberDesc);
+    m->addShaderReloads();
+
+    createMaterial({}); // index 0: default white (meshes without material, boxes)
+    std::vector<f32> identity(static_cast<size_t>(kLutSize) * kLutSize * kLutSize * 3);
+    for (u32 i = 0; i < kLutSize * kLutSize * kLutSize; ++i) {
+        identity[i * 3 + 0] = static_cast<f32>(i % kLutSize) / (kLutSize - 1);
+        identity[i * 3 + 1] = static_cast<f32>(i / kLutSize % kLutSize) / (kLutSize - 1);
+        identity[i * 3 + 2] = static_cast<f32>(i / (kLutSize * kLutSize)) / (kLutSize - 1);
+    }
+    createLut(identity.data()); // index 0: identity (for color blindness correction only)
+    m->uiAtlas[0] = m->device.createTexture(kUiAtlasSize, kUiAtlasSize, mkrhi::Format::R8Unorm);
+    m->uiAtlas[1] = m->device.createTexture(kUiAtlasSize, kUiAtlasSize, mkrhi::Format::Rgba8Unorm);
+    m->toonRamp = m->device.createTexture(kToonRampWidth, 1, mkrhi::Format::Rgba8Unorm);
+    setToonRamp(nullptr);
+    return true;
+}
+
+void Renderer::setShadows(const ShadowSettings& shadows) {
+    if (!m) return;
+    m->shadowSettings = shadows;
+    m->shadowSettings.cascades = std::clamp<u32>(shadows.cascades, 1, kMaxShadowCascades);
+    m->shadowSettings.size = std::clamp<u32>(shadows.size, 512, 4096);
+    m->shadowSettings.distance = std::max(shadows.distance, 1.0f);
+}
+
+const ShadowSettings& Renderer::shadows() const {
+    static const ShadowSettings none{};
+    return m ? m->shadowSettings : none;
+}
+
+void Renderer::setLightsPerObject(u32 count) {
+    if (m) m->lightsPerObject = std::clamp<u32>(count, 1, kMaxLightsPerObject);
+}
+
+void Renderer::setForwardPlus(const ForwardPlusSettings& settings) {
+    if (!m) return;
+    m->forwardPlus = settings;
+    m->forwardPlus.maxPerCluster = std::clamp(settings.maxPerCluster, 4u, 256u);
+    m->forwardPlus.maxLights = std::clamp(settings.maxLights, 1u, kMaxForwardPlusLights);
+    m->forwardPlus.autoLights = std::max(settings.autoLights, 1u);
+}
+
+Renderer::LightStats Renderer::lightStats() const { return m ? m->lightStatsLast : LightStats{}; }
+
+const ForwardPlusSettings& Renderer::forwardPlus() const {
+    static const ForwardPlusSettings none{};
+    return m ? m->forwardPlus : none;
+}
+
+bool Renderer::forwardPlusSupported() const { return m && m->cullPipeline; }
+bool Renderer::forwardPlusActive() const { return m && m->fpActive; }
+
+void Renderer::setLightingModel(LightingModel model) {
+    if (m && static_cast<u32>(model) < kLightingModelCount) m->lighting = model;
+}
+
+LightingModel Renderer::lightingModel() const { return m ? m->lighting : LightingModel::Pbr; }
+
+void Renderer::setToonRamp(const Image* ramp) {
+    if (!m) return;
+    Impl::TextureUpload u;
+    u.texture = m->toonRamp;
+    u.bpp = 4;
+    u.x = u.y = 0;
+    u.w = kToonRampWidth;
+    u.h = 1;
+    u.pixels.resize(kToonRampWidth * 4);
+    for (u32 x = 0; x < kToonRampWidth; ++x) {
+        u8* px = &u.pixels[x * 4];
+        if (ramp && ramp->width && ramp->rgba.size() >= static_cast<size_t>(ramp->width) * 4) {
+            const u32 sx = std::min(ramp->width - 1, x * ramp->width / kToonRampWidth); // first row, nearest pixel
+            std::memcpy(px, &ramp->rgba[sx * 4], 4);
+        } else {
+            // Engine default 3 steps (sRGB; the shader squares them to linear 0.35 / 0.72 / 1.0): shade → mid → lit
+            const f32 t = (static_cast<f32>(x) + 0.5f) / static_cast<f32>(kToonRampWidth);
+            const u8 v = t < 0.42f ? 151 : t < 0.6f ? 216 : 255;
+            px[0] = px[1] = px[2] = v;
+            px[3] = 255;
+        }
+    }
+    m->uploads.push_back(std::move(u));
+}
+
+void Renderer::shutdown() {
+    if (!m) return;
+    m->device.shutdown();
+    delete m;
+    m = nullptr;
+}
+
+void Renderer::resize(u32 width, u32 height) {
+    if (m) m->device.resize(width, height);
+}
+
+bool Renderer::setWindow(void* window, u32 width, u32 height) { return m && m->device.setWindow(window, width, height); }
+
+namespace {
+MaterialGpu toGpu(const MaterialData& d) {
+    MaterialGpu g{};
+    std::memcpy(g.baseColor, d.baseColor, sizeof(g.baseColor));
+    std::memcpy(g.emissive, d.emissive, sizeof(g.emissive));
+    g.alphaCutoff = d.alphaCutoff;
+    g.metallic = d.metallic;
+    g.roughness = d.roughness;
+    g.normalScale = d.normalScale;
+    const u32 textures[4] = {d.baseColorTexture, d.normalTexture, d.metallicRoughnessTexture, d.emissiveTexture};
+    std::memcpy(g.textures, textures, sizeof(textures));
+    g.features = d.features & ~kMaterialSurfaceVertex; // a host may use that bit for its own flags (MealKit: noCollide)
+    std::memcpy(g.outlineColor, d.outlineColor, sizeof(g.outlineColor));
+    g.outlineWidth = d.outlineWidth;
+    std::memcpy(g.rimColor, d.rimColor, sizeof(g.rimColor));
+    g.rimStrength = d.rimStrength;
+    std::memcpy(g.dissolveColor, d.dissolveColor, sizeof(g.dissolveColor));
+    g.dissolveEdge = d.dissolveEdge;
+    g.windStrength = d.windStrength;
+    g.glowDepth = d.glowDepth;
+    g.glowSpeed = d.glowSpeed;
+    g.glowFlicker = d.glowFlicker;
+    std::memcpy(g.subsurfaceTint, d.subsurfaceTint, sizeof(g.subsurfaceTint));
+    g.subsurfaceWrap = d.subsurfaceWrap;
+    if (d.features & kMaterialWater) { // water reuses the style slots (Forward.hlsl waterShade); the features that read them are off
+        std::memcpy(g.outlineColor, d.waterDeepColor, sizeof(g.outlineColor));
+        g.outlineWidth = d.waterDepth;
+        std::memcpy(g.rimColor, d.waterWave, sizeof(g.rimColor));
+        g.rimStrength = d.waterWave[3];
+        std::memcpy(g.dissolveColor, d.waterSurface, sizeof(g.dissolveColor));
+        g.dissolveEdge = d.waterSurface[3];
+        g.alphaCutoff = 0.0f;
+        g.features &= ~(kMaterialOutline | kMaterialRim | kMaterialDissolve | kMaterialWind | kMaterialGlow | kMaterialSubsurface | kMaterialTerrain);
+        g.features |= kMaterialBlend;
+    }
+    if (d.features & kMaterialTerrain) { // the style fields are unused by terrain: they carry the four layers' values (Forward.hlsl terrainSurface)
+        std::memcpy(g.outlineColor, d.terrainTiling, sizeof(g.outlineColor));
+        g.outlineWidth = d.terrainTiling[3];
+        std::memcpy(g.rimColor, d.terrainRoughness, sizeof(g.rimColor));
+        g.rimStrength = d.terrainRoughness[3];
+        std::memcpy(g.dissolveColor, d.terrainRules, sizeof(g.dissolveColor));
+        g.dissolveEdge = d.terrainRules[3];
+        g.features &= ~(kMaterialOutline | kMaterialRim | kMaterialDissolve | kMaterialWind | kMaterialBlend | kMaterialGlow | kMaterialSubsurface);
+    }
+    return g;
+}
+} // namespace
+
+u32 Renderer::createSurfaceShader(const mkrhi::ShaderCode (&ps)[kLightingModelCount], const SurfaceVertexCode* vertex) {
+    if (!m || m->surfaces.size() >= 0xFFFF) return 0;
+    auto s = std::make_unique<SurfaceShader>();
+    if (!m->buildSurface(*s, ps, vertex, true)) {
+        MKRHI_WARN("createSurfaceShader: pipeline creation failed");
+        return 0;
+    }
+    m->surfaces.push_back(std::move(s));
+    return static_cast<u32>(m->surfaces.size());
+}
+
+bool Renderer::updateSurfaceShader(u32 surface, const mkrhi::ShaderCode (&ps)[kLightingModelCount], const SurfaceVertexCode* vertex) {
+    if (!m || surface == 0 || surface > m->surfaces.size()) return false;
+    const bool ok = m->buildSurface(*m->surfaces[surface - 1], ps, vertex, false);
+    for (auto& mat : m->materials) m->flagSurfaceVertex(mat); // a saved file may have gained or lost surfOffset
+    return ok;
+}
+
+void Renderer::setMaterialSurface(u32 material, u32 surface) {
+    if (!m || material >= m->materials.size() || surface > m->surfaces.size()) return;
+    u32& features = m->materials[material].features;
+    if (features & (kMaterialTerrain | kMaterialBlend)) return;
+    features = (features & 0xFFFFu) | (surface << 16);
+    m->flagSurfaceVertex(m->materials[material]);
+}
+
+void Renderer::setMaterialSurfaceParams(u32 material, const f32 (&values)[kSurfaceParamFloats]) {
+    if (!m || material >= m->materials.size()) return;
+    std::memcpy(m->materials[material].surfaceParams, values, sizeof(values));
+}
+
+u32 Renderer::createMaterial(const MaterialData& d) {
+    const MaterialGpu g = toGpu(d);
+    if (m->materials.size() >= 0xFFFF) { // vertex material is 16-bit
+        MKRHI_WARN("createMaterial: too many materials, using the default");
+        return 0;
+    }
+    m->materials.push_back(g);
+    m->waterMaterials |= (g.features & kMaterialWater) != 0;
+    return static_cast<u32>(m->materials.size() - 1);
+}
+
+void Renderer::updateMaterial(u32 index, const MaterialData& d) {
+    if (!m || index >= m->materials.size()) return;
+    const u32 surface = m->materials[index].features & 0xFFFF0000u;
+    const MaterialGpu old = m->materials[index];
+    m->materials[index] = toGpu(d);
+    std::memcpy(m->materials[index].surfaceParams, old.surfaceParams, sizeof(old.surfaceParams));
+    if (!(m->materials[index].features & (kMaterialTerrain | kMaterialBlend))) m->materials[index].features |= surface;
+    m->flagSurfaceVertex(m->materials[index]);
+    m->waterMaterials |= (m->materials[index].features & kMaterialWater) != 0;
+    for (GpuMesh& mesh : m->meshes) {
+        if (std::find(mesh.materials.begin(), mesh.materials.end(), index) == mesh.materials.end()) continue;
+        mesh.outline = mesh.alphaClip = mesh.blend = mesh.doubleSided = mesh.water = false;
+        for (u16 i : mesh.materials) {
+            const MaterialGpu& mat = m->materials[i];
+            mesh.outline |= (mat.features & kMaterialOutline) != 0;
+            mesh.alphaClip |= mat.alphaCutoff > 0.0f || (mat.features & kMaterialDissolve) != 0;
+            mesh.blend |= !mesh.skinned && (mat.features & kMaterialBlend) != 0;
+            mesh.water |= !mesh.skinned && (mat.features & kMaterialWater) != 0;
+            mesh.doubleSided |= (mat.features & kMaterialDoubleSided) != 0;
+        }
+    }
+}
+
+u32 Renderer::createTexture(const mkrhi::TextureInit& init) {
+    const mkrhi::Texture t = m->device.createTexture(init);
+    m->textures.push_back(t);
+    return m->device.textureIndex(t);
+}
+
+void Renderer::destroyTexture(u32 index) {
+    if (!m) return;
+    for (size_t i = 0; i < m->textures.size(); ++i) {
+        if (m->device.textureIndex(m->textures[i]) != index) continue;
+        m->device.destroyTexture(m->textures[i]);
+        m->textures[i] = m->textures.back();
+        m->textures.pop_back();
+        return;
+    }
+}
+
+void Renderer::replaceMesh(MeshId id, const MeshData& data) {
+    if (!m || id >= m->meshes.size() || data.vertices.empty() || data.indices.empty()) return;
+    const MeshId fresh = createMesh(data);
+    GpuMesh& old = m->meshes[id];
+    m->device.destroyBuffer(old.vertexBuffer);
+    m->device.destroyBuffer(old.indexBuffer);
+    old = m->meshes[fresh];
+    m->meshes.pop_back();
+}
+
+MeshId Renderer::createMesh(const MeshData& data) {
+    if (data.vertices.empty() || data.indices.empty()) {
+        MKRHI_WARN("createMesh: empty mesh");
+        return 0;
+    }
+    GpuMesh mesh;
+    mesh.skinned = data.skin.size() == data.vertices.size();
+    // Quantization box: the vertices' axis-aligned bounds (a flat axis gets extent 1 so it doesn't divide by zero)
+    Vec3 lo = data.vertices[0].position, hi = lo;
+    for (const Vertex& v : data.vertices) {
+        const Vec3 p = v.position;
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    mesh.boxCenter = (lo + hi) * 0.5f;
+    mesh.boxExtent = (hi - lo) * 0.5f;
+    for (f32* e : {&mesh.boxExtent.x, &mesh.boxExtent.y, &mesh.boxExtent.z})
+        if (*e <= 0.0f) *e = 1.0f;
+    const Vec3 invExtent{1.0f / mesh.boxExtent.x, 1.0f / mesh.boxExtent.y, 1.0f / mesh.boxExtent.z};
+    // GpuVertex, with SkinWeights appended for skinned meshes
+    const u32 stride = mesh.stride();
+    std::vector<u8> packed(data.vertices.size() * stride);
+    for (size_t i = 0; i < data.vertices.size(); ++i) {
+        const GpuVertex g = quantize(data.vertices[i], mesh.boxCenter, invExtent);
+        std::memcpy(&packed[i * stride], &g, sizeof(GpuVertex));
+        if (mesh.skinned) std::memcpy(&packed[i * stride + sizeof(GpuVertex)], &data.skin[i], sizeof(SkinWeights));
+    }
+    mesh.vertexBuffer = m->device.createBuffer(mkrhi::BufferUsage::Vertex, packed.data(), packed.size());
+    // With few vertices, shrink to 16-bit indices to save memory bandwidth (important on integrated graphics)
+    if (data.vertices.size() <= 0xFFFF) {
+        std::vector<u16> shortIndices(data.indices.size());
+        for (size_t i = 0; i < shortIndices.size(); ++i) shortIndices[i] = static_cast<u16>(data.indices[i]);
+        mesh.indexBuffer = m->device.createBuffer(mkrhi::BufferUsage::Index16, shortIndices.data(),
+                                                  shortIndices.size() * sizeof(u16));
+    } else {
+        mesh.indexBuffer =
+            m->device.createBuffer(mkrhi::BufferUsage::Index32, data.indices.data(), data.indices.size() * sizeof(u32));
+    }
+    mesh.indexCount = static_cast<u32>(data.indices.size());
+    std::vector<Vec3> points(data.vertices.size());
+    for (size_t i = 0; i < points.size(); ++i) points[i] = data.vertices[i].position;
+    mesh.bounds = boundingSphere(points.data(), points.size());
+    for (const Vertex& v : data.vertices) {
+        if (v.material >= m->materials.size()) continue;
+        if (std::find(mesh.materials.begin(), mesh.materials.end(), v.material) == mesh.materials.end()) mesh.materials.push_back(v.material);
+        const MaterialGpu& mat = m->materials[v.material];
+        mesh.outline |= (mat.features & kMaterialOutline) != 0;
+        mesh.alphaClip |= mat.alphaCutoff > 0.0f || (mat.features & kMaterialDissolve) != 0;
+        mesh.blend |= !mesh.skinned && (mat.features & kMaterialBlend) != 0;
+            mesh.water |= !mesh.skinned && (mat.features & kMaterialWater) != 0;
+        mesh.doubleSided |= (mat.features & kMaterialDoubleSided) != 0;
+    }
+    m->meshes.push_back(mesh);
+    return static_cast<MeshId>(m->meshes.size() - 1);
+}
+
+bool Renderer::beginFrame(const FrameParams& p) {
+    if (m && width() && height() && (m->mainChain.width != width() || m->mainChain.height != height()))
+        m->resizeChain(m->mainChain, width(), height()); // the HDR scene target is window size (deletion happens outside a frame)
+    if (m) { // cluster buffers replaced last frame (destroying waits for the GPU, which is rare: the buffer only grows)
+        for (const mkrhi::Buffer b : m->retiredClusterBuffers) m->device.destroyBuffer(b);
+        m->retiredClusterBuffers.clear();
+    }
+    if (m && m->giOn) m->ensureGi(); // outside a frame: the buffer and the face targets wait for the GPU
+    if (!m || !m->mainChain.scene || !m->device.beginFrame()) return false;
+    m->giList = nullptr;
+    m->overlayBegun = false;
+    m->applyQuality(); // restored by endFrame
+    if (!m->surfaces.empty()) // materials, meshes and shaders change at any time: the margins are recomputed here, before culling
+        for (GpuMesh& mesh : m->meshes) {
+            mesh.bounds.margin = 0.0f;
+            for (u16 i : mesh.materials) {
+                const u32 id = m->materials[i].features >> 16;
+                if (m->surfaceMoves(id)) mesh.bounds.margin = std::max(mesh.bounds.margin, m->surfaces[id - 1]->maxOffset);
+            }
+        }
+    mkrhi::CommandList& cmd = m->device.cmd();
+
+    const Vec3 sky = lerp(p.fogColor, p.tintColor, std::clamp(p.tintAmount, 0.0f, 1.0f)); // the background gets the flash too
+    m->debugView = supportsDebugView(p.debugView) ? p.debugView : DebugView::None;
+    m->highlight = p.highlightMaterial == kNoHighlight ? 0 : p.highlightMaterial + 1;
+    const bool overdraw = m->debugView == DebugView::Overdraw;
+    const f32 clear[4] = {overdraw ? 0.0f : sky.x, overdraw ? 0.0f : sky.y, overdraw ? 0.0f : sky.z, 1.0f};
+    m->flushUploads(); // toon ramp/UI atlases (copies happen before binding draw targets)
+    std::memcpy(m->sceneClear, clear, sizeof(clear));
+
+    const f32 fullW = static_cast<f32>(width()), fullH = static_cast<f32>(height());
+    f32 vx = 0.0f, vy = 0.0f, vw = fullW, vh = fullH;
+    if (p.viewport.width >= 1.0f && p.viewport.height >= 1.0f) {
+        vx = std::clamp(p.viewport.x, 0.0f, fullW - 1.0f);
+        vy = std::clamp(p.viewport.y, 0.0f, fullH - 1.0f);
+        vw = std::min(p.viewport.width, fullW - vx);
+        vh = std::min(p.viewport.height, fullH - vy);
+    }
+    const f32 viewport[4] = {vx, vy, vw, vh};
+    std::memcpy(m->sceneViewport, viewport, sizeof(viewport));
+    (void)cmd;
+    m->updateResolution();
+    m->sceneScale = m->debugView == DebugView::None ? m->renderScale : 1.0f;
+
+    m->materialOffset = 0;
+    const u64 materialBytes = m->materials.size() * sizeof(MaterialGpu);
+    if (u8* mat = m->device.allocUpload(materialBytes, kRingAlignment, &m->materialOffset)) std::memcpy(mat, m->materials.data(), materialBytes);
+    else m->warnOverflow(materialBytes);
+    m->shadowCascades = 0;
+    m->velocityDraws.clear();
+    m->normalDraws.clear();
+    m->mainShadowValid = false;
+    m->localShadows.clear();
+    m->reflectionPending = false;
+    if (p.planarReflection && m->waterMaterials && m->quality >= 2 && m->debugView == DebugView::None && p.cameraPos.y > p.reflectionHeight) {
+        const u32 w = std::max(1u, m->mainChain.width / 2), h = std::max(1u, m->mainChain.height / 2);
+        if (!m->mainChain.reflection) m->mainChain.reflection = m->device.createRenderTarget(w, h, mkrhi::TargetKind::Scene);
+        m->reflectionPending = static_cast<bool>(m->mainChain.reflection);
+    }
+    m->writeFrameConstants(p, &m->frameOffset, true, true); // also decides shadow cascades (shadowCascades) and Forward+
+    if (m->reflectionPending) { // the mirrored view's constants (drawn by beginReflection)
+        // Mirror at the height, then flip clip y: two reflections keep the triangle winding, so culling stays as it is (the shader flips v back)
+        FrameParams rp = p;
+        Mat4 mirror{};
+        for (u32 i = 0; i < 4; ++i) mirror.m[i][i] = i == 1 ? -1.0f : 1.0f;
+        mirror.m[3][1] = 2.0f * p.reflectionHeight;
+        rp.viewProj = mirror * p.viewProj;
+        for (u32 r = 0; r < 4; ++r) rp.viewProj.m[r][1] = -rp.viewProj.m[r][1];
+        rp.cameraPos.y = 2.0f * p.reflectionHeight - p.cameraPos.y;
+        rp.cameraForward.y = -p.cameraForward.y;
+        rp.ripples = nullptr;
+        rp.rippleCount = 0;
+        const std::vector<PointLight> frameLights = m->frameLights;
+        const auto frameProbes = m->frameProbes;
+        m->reflectionClip = true;
+        m->writeFrameConstants(rp, &m->reflectionFrameOffset, false);
+        m->reflectionClip = false;
+        m->frameLights = frameLights;
+        m->frameProbes = frameProbes;
+        m->reflectionViewProj = rp.viewProj;
+    }
+    m->sceneTextures = m->lastFrameTextures;
+    if (m->shadowCascades || !m->localShadows.empty()) { // per cascade and per local tile, frame constants with only viewProj changed (vertex shader of the shadow pass)
+        FrameParams sp = p;
+        sp.lights = nullptr;
+        sp.lightCount = 0;
+        sp.probes = nullptr;
+        sp.probeCount = 0;
+        const std::vector<PointLight> frameLights = m->frameLights;
+        const auto frameProbes = m->frameProbes;
+        for (u32 c = 0; c < m->shadowCascades; ++c) {
+            sp.viewProj = m->shadowViewProj[c];
+            m->writeFrameConstants(sp, &m->shadowFrameOffsets[c], false);
+        }
+        for (Impl::LocalShadow& ls : m->localShadows) {
+            sp.viewProj = ls.viewProj;
+            m->writeFrameConstants(sp, &ls.frameOffset, false);
+        }
+        m->frameLights = frameLights;
+        m->frameProbes = frameProbes;
+    }
+    m->shadowPending = m->shadowCascades != 0 || !m->localShadows.empty();
+    m->sceneBound = false;
+    m->sceneResolved = false;
+    m->volFogDispatched = false;
+    m->distortions.clear();
+    m->sceneSky = !overdraw;
+    m->sceneParams = p;
+    m->sceneParams.probes = nullptr;
+    m->sceneParams.lights = nullptr;
+
+    m->stats = {};
+    m->frustum = Frustum::fromViewProj(p.viewProj);
+    m->cameraPos = p.cameraPos;
+    m->cameraForward = p.cameraForward;
+    const mkrhi::GpuTimes& gpu = m->device.gpuTimes();
+    m->stats.gpuValid = gpu.valid;
+    m->stats.gpuFrameMs = gpu.frameMs;
+    for (u32 i = 0; i < kGpuPassCount; ++i) m->stats.gpuPassMs[i] = gpu.timerMs[i];
+    m->stats.resolutionScale = m->sceneScale;
+    m->inFrame = true;
+    ++m->gpuFrame;
+    return true;
+}
+
+bool Renderer::Impl::ensureClusterBuffer(u64 bytes) {
+    if (clusterBuffer && clusterBytes >= bytes) return true;
+    const u64 grown = bytes + bytes / 4; // headroom, so a window resize doesn't replace it every time
+    const mkrhi::Buffer fresh = device.createStorageBuffer(grown);
+    if (!fresh) return false;
+    if (clusterBuffer) retiredClusterBuffers.push_back(clusterBuffer); // may still be read by a frame in flight
+    clusterBuffer = fresh;
+    clusterBytes = grown;
+    return true;
+}
+
+// Forward+ (shaders/LightCull.hlsl): one compute pass writes the light list of every cluster; the scene pass reads them
+void Renderer::Impl::dispatchLightCull() {
+    mkrhi::CommandList& cmd = device.cmd();
+    beginPass(GpuPass::LightCull);
+    CullPush push{device.uploadBufferIndex(), static_cast<u32>(frameOffset), static_cast<u32>(fpLightOffset), fpLightCount,
+                  device.storageBufferIndex(clusterBuffer), fpGrid.tilesX, fpGrid.tilesY, fpGrid.slices, fpGrid.tilePx, fpMaxPerCluster,
+                  fpGrid.width, fpGrid.height, fpGrid.zNear, fpGrid.zFar, 0, 0};
+    cmd.bufferBarrier(clusterBuffer, mkrhi::BufferState::ShaderRead, mkrhi::BufferState::UnorderedAccess);
+    cmd.setPipeline(cullPipeline);
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.dispatch((fpGrid.tilesX + 7) / 8, (fpGrid.tilesY + 7) / 8, fpGrid.slices);
+    cmd.bufferBarrier(clusterBuffer, mkrhi::BufferState::UnorderedAccess, mkrhi::BufferState::ShaderRead);
+}
+
+// Medium: volumetric fog, depth of field and motion blur off, the hemisphere AO estimator instead of GTAO, hard sun and local shadow edges. Low also: TAA, ambient
+// occlusion, contact shadows and light shafts off, no local light shadows, half size shadow maps
+void Renderer::Impl::applyQuality() {
+    if (quality >= 2 || qualityApplied) return;
+    qualitySaved = {taa, dof, motionBlur, volFog, ssao, ssaoGtaoOn, contact, shafts, giOn, ssr, shadowSettings};
+    qualityApplied = true;
+    dof = motionBlur = volFog = giOn = ssr = false;
+    ssaoGtaoOn = false;
+    shadowSettings.sunSoftness = 0.0f;
+    if (quality == 0) {
+        taa = ssao = contact = shafts = false;
+        shadowSettings.localSlots = 0;
+        shadowSettings.size = std::max<u32>(512, shadowSettings.size / 2);
+    }
+}
+
+void Renderer::Impl::restoreQuality() {
+    if (!qualityApplied) return;
+    qualityApplied = false;
+    taa = qualitySaved.taa, dof = qualitySaved.dof, motionBlur = qualitySaved.motionBlur, volFog = qualitySaved.volFog;
+    ssao = qualitySaved.ssao, ssaoGtaoOn = qualitySaved.gtao, contact = qualitySaved.contact, shafts = qualitySaved.shafts, giOn = qualitySaved.gi, ssr = qualitySaved.ssr;
+    shadowSettings = qualitySaved.shadows;
+}
+
+void Renderer::Impl::ensureGi() {
+    if (!giCs) return;
+    if (!giBuffer) giBuffer = device.createStorageBuffer(static_cast<u64>(kGiDimX) * kGiDimY * kGiDimZ * 96);
+}
+
+void Renderer::setProbeGi(bool enabled, Vec3 center, Vec3 halfExtent, u32 probesPerFrame, f32 intensity, f32 blend) {
+    if (!m) return;
+    m->giOn = enabled && m->giCs;
+    m->giCenter = center;
+    m->giExtent = {std::max(halfExtent.x, 0.5f), std::max(halfExtent.y, 0.5f), std::max(halfExtent.z, 0.5f)};
+    m->giPerFrame = std::clamp<u32>(probesPerFrame, 1, kGiMaxPerFrame);
+    m->giStrength = std::clamp(intensity, 0.0f, 4.0f);
+    m->giBlend = std::clamp(blend, 0.02f, 1.0f);
+    if (m->giOn && !m->inFrame) m->ensureGi();
+}
+
+bool Renderer::probeGiSupported() const { return softParticlesSupported() && m && m->giCs; }
+
+f32 Renderer::probeFaceRatio() const { return m && m->probeFace ? 0.02f : 0.0f; }
+
+void Renderer::noteMainList(const DrawList& list) {
+    if (m && m->giOn && !m->inOffscreen && !m->giList) m->giList = &list;
+}
+
+// Probe volume GI: after the main view, renders the scene into six 32 x 32 faces from each probe due this frame (the probes' turn comes round over the frames) and
+// turns the faces into an ambient cube on the GPU. The faces are lit like the main view without shadows, and see the volume's earlier values, so light bounces over the frames
+void Renderer::updateProbeGi() {
+    if (!m || !m->inFrame || !m->giOn || !m->giBuffer || !m->giList || !m->giCs || m->inOffscreen) return;
+    const u32 count = kGiDimX * kGiDimY * kGiDimZ;
+    // A still scene stops costing anything: hash what the faces see (instances, lights, sun, sky, the box) and, once it hasn't changed for a few full rounds
+    // of the probes (the bounces need a few), skip the update until it does
+    u64 hash = 1469598103934665603ull;
+    const auto mix = [&hash](const void* data, size_t bytes) {
+        const u8* p = static_cast<const u8*>(data);
+        for (size_t i = 0; i < bytes; i += 4) {
+            u32 w;
+            std::memcpy(&w, p + i, std::min<size_t>(4, bytes - i));
+            hash = (hash ^ w) * 1099511628211ull;
+        }
+    };
+    for (const auto& bucket : m->giList->buckets())
+        if (!bucket.empty()) mix(bucket.data(), bucket.size() * sizeof(InstanceData));
+    if (!m->frameLights.empty()) mix(m->frameLights.data(), m->frameLights.size() * sizeof(PointLight));
+    mix(&m->sceneParams.sunDirection, sizeof(Vec3)), mix(&m->sceneParams.sunColor, sizeof(Vec3)), mix(&m->sceneParams.skyColor, sizeof(Vec3));
+    mix(&m->giCenter, sizeof(Vec3)), mix(&m->giExtent, sizeof(Vec3)), mix(&m->giStrength, sizeof(f32));
+    m->giStable = hash == m->giHash ? m->giStable + 1 : 0;
+    m->giHash = hash;
+    const u32 rounds = static_cast<u32>(std::ceil(1.6f / m->giBlend)) + 1;
+    if (m->giStable > (count / m->giPerFrame + 1) * rounds) return;
+    const bool wasOn = m->giOn;
+    mkrhi::CommandList& cmd = m->device.cmd();
+    const Vec3 spacing{m->giExtent.x * 2.0f / kGiDimX, m->giExtent.y * 2.0f / kGiDimY, m->giExtent.z * 2.0f / kGiDimZ};
+    u32 table[kGiMaxPerFrame][8] = {};
+    const u32 slots = m->giPerFrame;
+    for (u32 n = 0; n < slots; ++n) {
+        const u32 probe = m->giNext;
+        m->giNext = (m->giNext + 1) % count;
+        const u32 ix = probe % kGiDimX, iy = (probe / kGiDimX) % kGiDimY, iz = probe / (kGiDimX * kGiDimY);
+        const Vec3 position{m->giCenter.x - m->giExtent.x + (static_cast<f32>(ix) + 0.5f) * spacing.x,
+                            m->giCenter.y - m->giExtent.y + (static_cast<f32>(iy) + 0.5f) * spacing.y,
+                            m->giCenter.z - m->giExtent.z + (static_cast<f32>(iz) + 0.5f) * spacing.z};
+        table[n][0] = probe;
+        // The faces use the lights nearest to the probe only (a scene with hundreds of lights would make every face as expensive as the main view)
+        constexpr size_t kGiLights = 8;
+        std::vector<PointLight> nearLights = m->frameLights;
+        if (nearLights.size() > kGiLights) {
+            const auto reach = [&](const PointLight& l) { return length(l.position - position) - l.range; };
+            std::nth_element(nearLights.begin(), nearLights.begin() + kGiLights, nearLights.end(), [&](const PointLight& a, const PointLight& b) { return reach(a) < reach(b); });
+            nearLights.resize(kGiLights);
+        }
+        for (u32 f = 0; f < 6; ++f) {
+            mkrhi::RenderTarget& face = m->giFaces[n * 6 + f];
+            if (!face) face = createRenderTarget(kGiFaceSize, kGiFaceSize); // the first frames (waits for the GPU)
+            FrameParams p = m->sceneParams;
+            p.viewProj = lookAtLH(position, position + kGiForward[f], kGiUp[f]) * perspectiveReversedZ(1.57079633f, 1.0f, 0.05f, 200.0f);
+            p.cameraPos = position;
+            p.cameraForward = kGiForward[f];
+            p.lights = nearLights.data();
+            p.lightCount = static_cast<u32>(nearLights.size());
+            p.probes = nullptr;
+            p.probeCount = 0;
+            p.tintAmount = 0.0f;
+            p.debugView = DebugView::None;
+            p.highlightMaterial = kNoHighlight;
+            p.post = PostParams{};
+            p.post.toneMapping = false;
+            p.post.bloomIntensity = 0.0f;
+            m->probeFace = true; // the compute pass reads the HDR scene of the face: no post, a reduced draw list (DrawList::submit)
+            drawToTarget(face, p, *m->giList, m->lighting);
+            m->probeFace = false;
+            table[n][1 + f] = m->device.textureIndex(m->device.renderTargetTexture(m->offscreen[face.id].chain.scene));
+        }
+    }
+    u64 offset = 0;
+    u8* cpu = m->device.allocUpload(slots * 32, kRingAlignment, &offset);
+    if (cpu) {
+        std::memcpy(cpu, table, slots * 32);
+        GiPush push;
+        push.ring = m->device.uploadBufferIndex();
+        push.table = static_cast<u32>(offset);
+        push.outBuffer = m->device.storageBufferIndex(m->giBuffer);
+        push.blend = m->giBlend;
+        cmd.bufferBarrier(m->giBuffer, mkrhi::BufferState::ShaderRead, mkrhi::BufferState::UnorderedAccess);
+        cmd.setPipeline(m->giCs);
+        cmd.pushConstants(&push, sizeof(push));
+        cmd.dispatch(slots, 1, 1); // one group per probe, all in parallel
+        cmd.bufferBarrier(m->giBuffer, mkrhi::BufferState::UnorderedAccess, mkrhi::BufferState::ShaderRead);
+    }
+    m->giOn = wasOn;
+}
+
+void Renderer::setQualityLevel(u32 level) {
+    if (m) m->quality = std::min<u32>(level, 2);
+}
+
+u32 Renderer::qualityLevel() const { return m ? m->quality : 2; }
+
+// Volumetric fog (shaders/Fog.hlsl CSMain): one thread per column of the fixed 160 x 90 grid, before the scene pass (a compute pass can't run inside it)
+void Renderer::Impl::dispatchFog() {
+    if (!volFogAtlas) volFogAtlas = device.createStorageTexture(kFogAtlasWidth, kFogAtlasHeight, mkrhi::Format::Rgba16Float);
+    if (!volFogAtlas) return;
+    mkrhi::CommandList& cmd = device.cmd();
+    beginPass(GpuPass::LightCull);
+    FogPush push;
+    push.ring = device.uploadBufferIndex();
+    push.frameOffset = static_cast<u32>(frameOffset);
+    push.atlas = device.storageTextureIndex(volFogAtlas);
+    push.viewport[0] = static_cast<f32>(volFogFrame++ & 0xFFFFu);
+    for (u32 i = 0; i < 4; ++i) push.params[i] = volFogParams[i];
+    for (u32 i = 0; i < 4; ++i) push.params2[i] = volFogParams[4 + i];
+    cmd.textureBarrier(volFogAtlas, mkrhi::TextureState::ShaderRead, mkrhi::TextureState::UnorderedAccess);
+    cmd.setPipeline(fogCs);
+    cmd.useTextures({shadowTarget ? device.textureIndex(device.renderTargetTexture(shadowTarget)) : ~0u});
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.dispatch(160 / 8, (90 + 7) / 8, 1);
+    cmd.textureBarrier(volFogAtlas, mkrhi::TextureState::UnorderedAccess, mkrhi::TextureState::ShaderRead);
+    volFogDispatched = true;
+}
+
+void Renderer::Impl::ensureScene() {
+    if (sceneBound) return;
+    sceneBound = true;
+    shadowPending = false; // no shadow map drawing after binding the main view (this frame's is empty or already drawn)
+    mkrhi::CommandList& cmd = device.cmd();
+    if (fpActive) dispatchLightCull(); // a compute pass can't run inside the scene pass
+    if (volFog && fogCs && fogApply && volFogParams[0] > 0.0f) dispatchFog();
+    beginPass(GpuPass::Opaque);
+    cmd.beginTarget(mainChain.scene, sceneClear, 0.0f, keepDepth()); // HDR scene target, reversed-Z: far is 0
+    sceneChain = &mainChain;
+    depthTarget = keepDepth() && device.depthTextureIndex(mainChain.scene) ? mainChain.scene : mkrhi::RenderTarget{};
+    depthViewport[0] = sceneViewport[0] * sceneScale;
+    depthViewport[1] = sceneViewport[1] * sceneScale;
+    depthViewport[2] = std::max(1.0f, sceneViewport[2] * sceneScale);
+    depthViewport[3] = std::max(1.0f, sceneViewport[3] * sceneScale);
+    cmd.useTextures(sceneTextures.data(), static_cast<u32>(sceneTextures.size()));
+    cmd.setViewport(sceneViewport[0] * sceneScale, sceneViewport[1] * sceneScale, std::max(1.0f, sceneViewport[2] * sceneScale),
+                    std::max(1.0f, sceneViewport[3] * sceneScale));
+    if (sceneSky) drawSky(sceneParams);
+    cmd.setPipeline(scenePipeline());
+}
+
+// One point through a 4×4 matrix (row vector convention, divided by w)
+static Vec3 transformPoint(const f32 m[16], Vec3 v) {
+    const f32 x = v.x * m[0] + v.y * m[4] + v.z * m[8] + m[12];
+    const f32 y = v.x * m[1] + v.y * m[5] + v.z * m[9] + m[13];
+    const f32 z = v.x * m[2] + v.y * m[6] + v.z * m[10] + m[14];
+    const f32 w = v.x * m[3] + v.y * m[7] + v.z * m[11] + m[15];
+    return Vec3{x, y, z} * (1.0f / w);
+}
+
+// Cascade splitting (docs/DECISIONS.md 2026-10-27 shadows): a bounding sphere per camera slice → orthographic along the light. The sphere radius and center are snapped
+// to texels so shadow edges don't shimmer when the camera rotates or moves. 100 m more toward the light so off-screen objects' shadows are received too
+void Renderer::Impl::computeCascades(const FrameParams& p, FrameConstants& fc) {
+    const ShadowSettings& s = shadowSettings;
+    const bool viewNeedsShadow = debugView == DebugView::None || debugView == DebugView::SunOnly || debugView == DebugView::ShadowCascades;
+    if (!s.enabled || !viewNeedsShadow || !shadowPipeline) return;
+    const u32 cascades = s.cascades, size = s.size;
+    if (!shadowTarget || shadowTargetSize != size || shadowTargetCascades != cascades) {
+        shadowTarget = device.createDepthTarget(size * cascades, size);
+        sunShadowKey = 0;
+        shadowTargetSize = size;
+        shadowTargetCascades = cascades;
+    }
+    f32 inv[16];
+    invert(&p.viewProj.m[0][0], inv);
+    const Vec3 eye = p.cameraPos;
+    const Vec3 ahead = normalize(transformPoint(inv, {0.0f, 0.0f, 1.0f}) - eye); // center of the near plane (reversed-Z)
+    Vec3 rays[4];
+    const f32 corners[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    for (u32 i = 0; i < 4; ++i) {
+        const Vec3 d = normalize(transformPoint(inv, {corners[i][0], corners[i][1], 1.0f}) - eye);
+        rays[i] = d * (1.0f / std::max(dot(d, ahead), 1e-3f)); // movement per unit of forward distance
+    }
+    const f32 splits[kMaxShadowCascades + 1] = {0.0f, cascades == 1 ? s.distance : s.distance * 0.25f, s.distance};
+    const Vec3 toSun = normalize(p.sunDirection);
+    const Vec3 up = std::abs(toSun.y) > 0.99f ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+    const Mat4 lightView = lookAtLH({}, toSun * -1.0f, up); // looks along the light direction from the origin (position decided by the ortho box)
+    for (u32 c = 0; c < cascades; ++c) {
+        Vec3 points[8];
+        for (u32 i = 0; i < 4; ++i) {
+            points[i] = eye + rays[i] * std::max(splits[c], 0.1f);
+            points[4 + i] = eye + rays[i] * splits[c + 1];
+        }
+        Vec3 center{};
+        for (const Vec3& q : points) center = center + q * 0.125f;
+        f32 radius = 0.0f;
+        for (const Vec3& q : points) radius = std::max(radius, length(q - center));
+        radius = std::ceil(radius * 16.0f) / 16.0f;
+        const f32 texel = 2.0f * radius / static_cast<f32>(size);
+        Vec3 c0 = transformPoint(&lightView.m[0][0], center);
+        c0.x = std::floor(c0.x / texel) * texel;
+        c0.y = std::floor(c0.y / texel) * texel;
+        const f32 zNear = c0.z - radius - 100.0f, zFar = c0.z + radius;
+        Mat4 ortho; // orthographic (reversed-Z: near plane 1, far plane 0)
+        ortho.m[0][0] = 1.0f / radius;
+        ortho.m[1][1] = 1.0f / radius;
+        ortho.m[2][2] = -1.0f / (zFar - zNear);
+        ortho.m[3][0] = -c0.x / radius;
+        ortho.m[3][1] = -c0.y / radius;
+        ortho.m[3][2] = zFar / (zFar - zNear);
+        ortho.m[3][3] = 1.0f;
+        shadowViewProj[c] = lightView * ortho;
+        std::memcpy(fc.shadowViewProj[c], &shadowViewProj[c].m[0][0], sizeof(fc.shadowViewProj[c]));
+        fc.shadowSplits[2 + c] = texel;
+    }
+    const f32 fwd[4] = {ahead.x, ahead.y, ahead.z, 0.0f};
+    std::memcpy(fc.shadowForward, fwd, sizeof(fwd));
+    fc.shadowSplits[0] = splits[1];
+    fc.shadowSplits[1] = s.distance;
+    fc.shadow[0] = device.textureIndex(device.renderTargetTexture(shadowTarget));
+    fc.shadow[1] = cascades;
+    fc.shadow[2] = size;
+    const f32 tanSun = s.sunSoftness > 0.0f ? std::tan(std::min(s.sunSoftness, 10.0f) * 0.01745329f) : 0.0f;
+    std::memcpy(&fc.shadow[3], &tanSun, sizeof(f32));
+    shadowCascades = cascades;
+}
+
+namespace {
+u64 hashBytes(u64 h, const void* data, size_t bytes) {
+    const u8* p = static_cast<const u8*>(data);
+    for (; bytes >= 8; p += 8, bytes -= 8) {
+        u64 w;
+        std::memcpy(&w, p, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    u64 w = 0;
+    if (bytes) std::memcpy(&w, p, bytes);
+    h = (h ^ w ^ bytes) * 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 32);
+}
+} // namespace
+
+bool Renderer::beginReflection(const DrawList& list) {
+    if (!m || !m->inFrame || !m->reflectionPending || m->sceneBound || m->inOffscreen) return false;
+    bool water = false; // only with a water mesh on screen
+    const auto& buckets = list.buckets();
+    for (size_t mesh = 0; mesh < buckets.size() && mesh < m->meshes.size() && !water; ++mesh) {
+        if (!m->meshes[mesh].water) continue;
+        const BoundingSphere b = meshBounds(static_cast<MeshId>(mesh));
+        for (const InstanceData& inst : buckets[mesh]) {
+            const Vec3 s = inst.scale;
+            const Vec3 c = inst.position + rotate(inst.rotation, Vec3{b.center.x * s.x, b.center.y * s.y, b.center.z * s.z});
+            if (m->frustum.sphereVisible(c, b.radius * std::max({std::abs(s.x), std::abs(s.y), std::abs(s.z)}) + b.margin)) {
+                water = true;
+                break;
+            }
+        }
+    }
+    if (!water) return false;
+    m->reflectionPending = false;
+    mkrhi::CommandList& cmd = m->device.cmd();
+    Impl::PostChain& chain = m->mainChain;
+    m->savedFrameOffset = m->frameOffset;
+    m->savedFrustum = m->frustum;
+    m->savedCameraPos = m->cameraPos;
+    m->savedCameraForward = m->cameraForward;
+    m->savedClusters = m->fpActive;
+    m->frameOffset = m->reflectionFrameOffset;
+    m->fpActive = false; // the mirrored view uses the per-object light picks
+    m->frustum = Frustum::fromViewProj(m->reflectionViewProj);
+    m->cameraPos.y = 2.0f * m->sceneParams.reflectionHeight - m->cameraPos.y;
+    m->cameraForward.y = -m->cameraForward.y;
+
+    const u32 w = std::max(1u, chain.width / 2), height = std::max(1u, chain.height / 2);
+    cmd.beginTarget(chain.reflection, m->sceneClear, 0.0f, false);
+    cmd.useTextures(m->sceneTextures.data(), static_cast<u32>(m->sceneTextures.size()));
+    cmd.setViewport(0.0f, 0.0f, static_cast<f32>(w), static_cast<f32>(height));
+    if (m->sceneSky) m->drawSky(m->sceneParams); // the mirrored sky where nothing else is
+    cmd.setPipeline(m->scenePipeline());
+    m->sceneBound = true; // the draws go to this target (ensureScene does nothing)
+    m->inOffscreen = true;
+    return true;
+}
+
+void Renderer::endReflection() {
+    if (!m || !m->inFrame) return;
+    m->device.cmd().endTarget(m->mainChain.reflection);
+    m->sceneBound = false;
+    m->inOffscreen = false;
+    m->frameOffset = m->savedFrameOffset;
+    m->frustum = m->savedFrustum;
+    m->cameraPos = m->savedCameraPos;
+    m->cameraForward = m->savedCameraForward;
+    m->fpActive = m->savedClusters;
+}
+
+void Renderer::drawShadows(const DrawList& list) {
+    if (!m || !m->inFrame || !m->shadowPending || m->sceneBound) return;
+    m->shadowPending = false;
+    mkrhi::CommandList& cmd = m->device.cmd();
+    bool drawSun = m->shadowCascades != 0, drawLocal = !m->localShadows.empty() && m->localTarget;
+    if (m->shadowCache) {
+        // Hash of what the passes would draw: every instance and palette of the list (not only the visible ones: one pass over the memory instead of a cull per tile), the material
+        // table, the wind (only when a wind material exists) and, per atlas, the light space matrices. A moving camera changes the sun key (cascades follow it), not the local one
+        u64 base = 0x1234567ull;
+        for (const auto& bucket : list.buckets()) base = hashBytes(base, bucket.data(), bucket.size() * sizeof(InstanceData));
+        for (const DrawList::SkinnedItem& item : list.skinned()) {
+            base = hashBytes(base, &item.instance, sizeof(InstanceData));
+            base = hashBytes(base, list.bones(item), static_cast<size_t>(std::min(item.boneCount, 64u)) * sizeof(BoneMatrix));
+        }
+        base = hashBytes(base, m->materials.data(), m->materials.size() * sizeof(MaterialGpu));
+        for (const MaterialGpu& mat : m->materials)
+            if (mat.features & (kMaterialWind | kMaterialSurfaceVertex)) { // both move with time
+                base = hashBytes(base, m->lastWind, sizeof(m->lastWind));
+                break;
+            }
+        const u64 meshCount = m->meshes.size();
+        base = hashBytes(base, &meshCount, sizeof(meshCount));
+        if (drawSun) {
+            u64 key = hashBytes(base, m->shadowViewProj, sizeof(Mat4) * m->shadowCascades);
+            key = hashBytes(key, &m->shadowTargetSize, sizeof(u32)) | 1ull;
+            if (key == m->sunShadowKey) drawSun = false, m->shadowFramesSkipped++;
+            else m->sunShadowKey = key;
+        }
+        if (drawLocal) {
+            u64 key = base;
+            for (const Impl::LocalShadow& ls : m->localShadows) key = hashBytes(key, &ls.viewProj, sizeof(Mat4));
+            key = hashBytes(key, &m->localTargetSize, sizeof(u32)) | 1ull;
+            if (key == m->localShadowKey) drawLocal = false, m->shadowFramesSkipped++;
+            else m->localShadowKey = key;
+        }
+        if (!drawSun && !drawLocal) return;
+    }
+    m->beginPass(GpuPass::Shadow);
+    const f32 none[4] = {};
+    // What one shadow map tile draws: every instance inside the light space frustum, skinned meshes one by one with their palettes
+    const auto drawCasters = [&](const Frustum& frustum, u64 frameOffset) {
+        const auto& buckets = list.buckets();
+        const size_t meshCount = std::min(buckets.size(), m->meshes.size());
+        cullInstances(*this, buckets, meshCount, frustum, [&](size_t mesh) { return m->meshes[mesh].bounds; }, m->shadowCull);
+        for (size_t mesh = 0; mesh < meshCount; ++mesh) {
+            const std::vector<InstanceData>& visible = m->shadowCull.visible[mesh];
+            if (visible.empty() || m->meshes[mesh].blend) continue; // translucent magic casts no shadow
+            const u64 bytes = visible.size() * sizeof(InstanceData);
+            u64 offset = 0;
+            u8* cpu = m->device.allocUpload(bytes, kRingAlignment, &offset);
+            if (!cpu) {
+                m->warnOverflow(bytes);
+                continue;
+            }
+            std::memcpy(cpu, visible.data(), bytes);
+            const GpuMesh& gm = m->meshes[mesh];
+            if (gm.skinned) continue; // skinned meshes below together with palettes
+            ForwardPush push{m->device.uploadBufferIndex(), static_cast<u32>(frameOffset), static_cast<u32>(offset), 0, 0};
+            gm.setBox(push);
+            cmd.pushConstants(&push, sizeof(push));
+            cmd.setVertexBuffer(gm.vertexBuffer, gm.stride());
+            cmd.setIndexBuffer(gm.indexBuffer);
+            cmd.drawIndexed(gm.indexCount, static_cast<u32>(visible.size()));
+            m->stats.drawCalls += 1;
+            if (m->drawMoved(gm, push, static_cast<u32>(visible.size()), [](const SurfaceShader& s) { return s.shadow[0]; }))
+                cmd.setPipeline(m->shadowPipeline);
+        }
+        // Skinned meshes: upload the palette per character, one at a time
+        bool skinBound = false;
+        for (const DrawList::SkinnedItem& item : list.skinned()) {
+            if (item.mesh >= m->meshes.size() || !m->meshes[item.mesh].skinned) continue;
+            const GpuMesh& gm = m->meshes[item.mesh];
+            const InstanceData& inst = item.instance;
+            const Vec3 s = inst.scale;
+            const f32 scale = std::max({std::abs(s.x), std::abs(s.y), std::abs(s.z)}) * DrawList::kSkinnedBoundsScale;
+            const Vec3 center = inst.position + rotate(inst.rotation, Vec3{gm.bounds.center.x * s.x, gm.bounds.center.y * s.y, gm.bounds.center.z * s.z});
+            if (!frustum.sphereVisible(center, gm.bounds.radius * scale + gm.bounds.margin)) continue;
+            const u64 paletteBytes = static_cast<u64>(std::min(item.boneCount, 64u)) * sizeof(BoneMatrix);
+            u64 paletteOffset = 0, instanceOffset = 0;
+            u8* palette = m->device.allocUpload(paletteBytes, kRingAlignment, &paletteOffset);
+            u8* instance = palette ? m->device.allocUpload(sizeof(InstanceData), kRingAlignment, &instanceOffset) : nullptr;
+            if (!instance) {
+                m->warnOverflow(paletteBytes);
+                continue;
+            }
+            std::memcpy(palette, list.bones(item), paletteBytes);
+            std::memcpy(instance, &inst, sizeof(InstanceData));
+            if (!skinBound) cmd.setPipeline(m->shadowSkin), skinBound = true;
+            ForwardPush push{m->device.uploadBufferIndex(), static_cast<u32>(frameOffset), static_cast<u32>(instanceOffset), 0, 0};
+            push.paletteOffset = static_cast<u32>(paletteOffset);
+            gm.setBox(push);
+            cmd.pushConstants(&push, sizeof(push));
+            cmd.setVertexBuffer(gm.vertexBuffer, gm.stride());
+            cmd.setIndexBuffer(gm.indexBuffer);
+            cmd.drawIndexed(gm.indexCount, 1);
+            m->stats.drawCalls += 1;
+            if (m->drawMoved(gm, push, 1, [](const SurfaceShader& s) { return s.shadow[1]; })) cmd.setPipeline(m->shadowSkin);
+        }
+        if (skinBound) cmd.setPipeline(m->shadowPipeline);
+    };
+    if (drawSun) {
+        cmd.beginTarget(m->shadowTarget, none, 0.0f);
+        cmd.useTextures(nullptr, 0); // alpha tests read pooled material textures only
+        cmd.setPipeline(m->shadowPipeline);
+        const f32 size = static_cast<f32>(m->shadowTargetSize);
+        for (u32 c = 0; c < m->shadowCascades; ++c) {
+            cmd.setViewport(size * static_cast<f32>(c), 0.0f, size, size);
+            drawCasters(Frustum::fromViewProj(m->shadowViewProj[c]), m->shadowFrameOffsets[c]);
+        }
+        cmd.endTarget(m->shadowTarget);
+    }
+    if (drawLocal) { // spot and point light tiles in their own atlas
+        cmd.beginTarget(m->localTarget, none, 0.0f);
+        cmd.useTextures(nullptr, 0);
+        cmd.setPipeline(m->shadowPipeline);
+        const f32 size = static_cast<f32>(m->localTargetSize);
+        for (const Impl::LocalShadow& ls : m->localShadows) {
+            cmd.setViewport(size * static_cast<f32>(ls.tile % 4), size * static_cast<f32>(ls.tile / 4), size, size);
+            drawCasters(Frustum::fromViewProj(ls.viewProj), ls.frameOffset);
+        }
+        cmd.endTarget(m->localTarget);
+    }
+}
+
+// Decides which lights get shadow tiles this frame (the nearest visible ones that cast shadows, while tiles last) and makes their light space matrices.
+// A spot light looks along its direction with a field of view a little wider than the cone (a margin for the filter), a point light renders six 90 degree faces
+void Renderer::Impl::planLocalShadows(const FrameParams& p, std::vector<u32>& slotOf) {
+    localShadows.clear();
+    const u32 budget = std::min(shadowSettings.localSlots, kMaxLocalShadowSlots);
+    const bool viewNeedsShadow = debugView == DebugView::None || debugView == DebugView::SunOnly;
+    if (!budget || !viewNeedsShadow || !shadowPipeline) return;
+    struct Candidate {
+        f32 distance;
+        u32 light;
+    };
+    std::vector<Candidate> candidates;
+    const Frustum frustum = Frustum::fromViewProj(p.viewProj);
+    for (u32 i = 0; i < frameLights.size(); ++i) {
+        const PointLight& l = frameLights[i];
+        if (!l.castShadow || l.range <= 0.0f || !frustum.sphereVisible(l.position, l.range)) continue;
+        candidates.push_back({length(l.position - p.cameraPos), i});
+    }
+    if (candidates.empty()) return;
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
+    const u32 size = std::clamp<u32>(shadowSettings.localSize, 128, 2048);
+    u32 used = 0;
+    for (const Candidate& c : candidates) {
+        const PointLight& l = frameLights[c.light];
+        const bool spot = l.outerAngle > 0.0f;
+        const u32 need = spot ? 1u : 6u;
+        if (used + need > budget) continue;
+        slotOf[c.light] = used;
+        const f32 margin = 1.0f + 6.0f / static_cast<f32>(size);
+        const f32 zNear = std::max(0.05f, l.range * 0.01f);
+        for (u32 face = 0; face < need; ++face) {
+            Vec3 dir, up{0.0f, 1.0f, 0.0f};
+            f32 tanHalf = margin;
+            if (spot) {
+                dir = normalize(l.direction);
+                if (std::abs(dir.y) > 0.99f) up = {0.0f, 0.0f, 1.0f};
+                tanHalf = std::tan(std::min(l.outerAngle, 1.45f)) * margin;
+            } else {
+                static const Vec3 dirs[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+                dir = dirs[face];
+                if (face == 2 || face == 3) up = {0.0f, 0.0f, 1.0f};
+            }
+            LocalShadow ls;
+            ls.viewProj = lookAtLH(l.position, l.position + dir, up) * perspectiveReversedZ(2.0f * std::atan(tanHalf), 1.0f, zNear, l.range);
+            ls.tile = used + face;
+            ls.texelPerMeter = 2.0f * tanHalf / static_cast<f32>(size);
+            ls.zNear = zNear;
+            ls.zFar = l.range;
+            localShadows.push_back(ls);
+        }
+        used += need;
+    }
+    if (localShadows.empty()) return;
+    if (!localTarget || localTargetSize != size || localTargetSlots != budget) {
+        if (localTarget) device.destroyRenderTarget(localTarget);
+        localTarget = device.createDepthTarget(size * 4, size * ((budget + 3) / 4));
+        localShadowKey = 0;
+        localTargetSize = size;
+        localTargetSlots = budget;
+    }
+    if (!localTarget) localShadows.clear();
+}
+
+void Renderer::Impl::writeFrameConstants(const FrameParams& p, u64* offset, bool withShadows, bool mainView) {
+    FrameConstants fc{};
+    Mat4 viewProj = p.viewProj; // the main view with TAA gets a sub-pixel shift of the projection (clip x += jx * w), the shadow passes and others none
+    if (mainView) {
+        taaOn = taa && withShadows && sceneScale >= 0.999f && debugView == DebugView::None && device.depthTextureIndex(mainChain.scene) != 0;
+        taaJitter[0] = taaJitter[1] = 0.0f;
+        if (taaOn || motionBlur) taaCurVP = p.viewProj; // the velocity pass (TAA and motion blur) reprojects with it
+        if (taaOn) {
+            const u32 index = taaFrame % 8 + 1;
+            taaJitter[0] = (halton(index, 2) - 0.5f) * 2.0f / std::max(1.0f, sceneViewport[2] * sceneScale);
+            taaJitter[1] = (halton(index, 3) - 0.5f) * 2.0f / std::max(1.0f, sceneViewport[3] * sceneScale);
+            for (u32 r = 0; r < 4; ++r) {
+                viewProj.m[r][0] += taaJitter[0] * viewProj.m[r][3];
+                viewProj.m[r][1] += taaJitter[1] * viewProj.m[r][3];
+            }
+        }
+    }
+    std::memcpy(fc.viewProj, viewProj.m, sizeof(fc.viewProj));
+    const Vec3 sun = normalize(p.sunDirection);
+    const f32 cameraPos[4] = {p.cameraPos.x, p.cameraPos.y, p.cameraPos.z, 0.0f};
+    const f32 sunDir[4] = {sun.x, sun.y, sun.z, 0.0f};
+    const f32 sunColor[4] = {p.sunColor.x, p.sunColor.y, p.sunColor.z, 0.0f};
+    const f32 skyColor[4] = {p.skyColor.x, p.skyColor.y, p.skyColor.z, 0.0f};
+    const f32 groundColor[4] = {p.groundColor.x, p.groundColor.y, p.groundColor.z, 0.0f};
+    const f32 fogColor[4] = {p.fogColor.x, p.fogColor.y, p.fogColor.z, p.fogDensity};
+    const f32 tint[4] = {p.tintColor.x, p.tintColor.y, p.tintColor.z, std::clamp(p.tintAmount, 0.0f, 1.0f)};
+    std::memcpy(fc.cameraPos, cameraPos, sizeof(cameraPos));
+    std::memcpy(fc.sunDir, sunDir, sizeof(sunDir));
+    std::memcpy(fc.sunColor, sunColor, sizeof(sunColor));
+    std::memcpy(fc.skyColor, skyColor, sizeof(skyColor));
+    std::memcpy(fc.groundColor, groundColor, sizeof(groundColor));
+    std::memcpy(fc.fogColor, fogColor, sizeof(fogColor));
+    std::memcpy(fc.screenTint, tint, sizeof(tint));
+    Vec3 wind{p.windDirection.x, 0.0f, p.windDirection.z};
+    const f32 windLength = std::sqrt(wind.x * wind.x + wind.z * wind.z);
+    wind = windLength > 1e-6f ? wind * (1.0f / windLength) : Vec3{1.0f, 0.0f, 0.0f};
+    const f32 windValues[4] = {wind.x, wind.z, std::max(p.windStrength, 0.0f), p.time};
+    std::memcpy(fc.wind, windValues, sizeof(windValues));
+    std::memcpy(lastWind, windValues, sizeof(windValues));
+    fc.style[0] = device.textureIndex(toonRamp);
+    std::memcpy(&fc.style[1], &hatchSpacing, sizeof(f32));
+    std::memcpy(&fc.style[2], &hatchStrength, sizeof(f32));
+    std::memcpy(&fc.style[3], &hatchThreshold, sizeof(f32));
+    invert(&viewProj.m[0][0], fc.invViewProj);
+    linearDepthParams(viewProj.m, fc.depthParams);
+    // The view direction (water depth, cluster slices); computeCascades writes the same value, but only with shadows on
+    const Vec3 ahead = normalize(transformPoint(fc.invViewProj, {0.0f, 0.0f, 1.0f}) - p.cameraPos); // center of the near plane (reversed-Z)
+    const f32 viewForward[4] = {ahead.x, ahead.y, ahead.z, 0.0f};
+    std::memcpy(fc.shadowForward, viewForward, sizeof(viewForward));
+    if (mainView)
+        for (u32 i = 0; i < 4; ++i) viewRect[i] = i < 2 ? sceneViewport[i] * sceneScale : std::max(1.0f, sceneViewport[i] * sceneScale);
+    std::memcpy(fc.waterView, viewRect, sizeof(viewRect));
+    if (waterMaterials && p.ripples && p.rippleCount) {
+        struct RippleGpu {
+            f32 position[3], age, strength, spare[3];
+        };
+        static_assert(sizeof(RippleGpu) == 32);
+        RippleGpu table[kMaxRipplesPerFrame] = {};
+        const u32 count = std::min(p.rippleCount, kMaxRipplesPerFrame);
+        for (u32 i = 0; i < count; ++i) {
+            const Ripple& r = p.ripples[i];
+            table[i] = {{r.position.x, r.position.y, r.position.z}, std::max(r.age, 0.0f), std::max(r.strength, 0.0f), {}};
+        }
+        u64 rippleOffset = 0;
+        if (u8* dst = device.allocUpload(count * sizeof(RippleGpu), kRingAlignment, &rippleOffset)) {
+            std::memcpy(dst, table, count * sizeof(RippleGpu));
+            fc.water[0] = static_cast<u32>(rippleOffset);
+            fc.water[1] = count;
+        } else {
+            warnOverflow(count * sizeof(RippleGpu));
+        }
+    }
+    if (p.waterAreas && p.waterAreaCount) {
+        struct AreaGpu {
+            f32 min[3], caustics, max[3], wetBand, flow[3], spare;
+        };
+        static_assert(sizeof(AreaGpu) == 48);
+        AreaGpu table[kMaxWaterAreas] = {};
+        const u32 count = std::min(p.waterAreaCount, kMaxWaterAreas);
+        for (u32 i = 0; i < count; ++i) {
+            const WaterArea& a = p.waterAreas[i];
+            table[i] = {{a.min.x, a.min.y, a.min.z}, std::max(a.caustics, 0.0f), {a.max.x, a.max.y, a.max.z},
+                        std::max(a.wetBand, 0.0f), {a.flow.x, a.flow.y, a.flow.z}, 0.0f};
+        }
+        u64 areaOffset = 0;
+        if (u8* dst = device.allocUpload(count * sizeof(AreaGpu), kRingAlignment, &areaOffset)) {
+            std::memcpy(dst, table, count * sizeof(AreaGpu));
+            fc.water[2] = static_cast<u32>(areaOffset);
+            fc.water[3] = count;
+        } else {
+            warnOverflow(count * sizeof(AreaGpu));
+        }
+    }
+    fc.waterPlane[0] = p.reflectionHeight;
+    fc.waterPlane[1] = reflectionClip ? 1.0f : 0.0f;
+    if (mainView && reflectionPending) fc.water2[0] = device.textureIndex(device.renderTargetTexture(mainChain.reflection)) + 1;
+    const f32 heightFog[4] = {std::max(p.heightFogDensity, 0.0f), p.heightFogBase, std::max(p.heightFogFalloff, 1e-3f),
+                              std::clamp(p.heightFogMaxOpacity, 0.0f, 1.0f)};
+    std::memcpy(fc.heightFog, heightFog, sizeof(heightFog));
+    if (p.environment && p.environment <= environments.size()) {
+        const Environment& e = environments[p.environment - 1];
+        const u32 env[4] = {e.sky, e.reflect, e.reflectMips, 1u};
+        std::memcpy(fc.env, env, sizeof(env));
+        const f32 params[4] = {std::max(p.environmentIntensity, 0.0f), std::cos(p.environmentRotation), std::sin(p.environmentRotation), 0.0f};
+        std::memcpy(fc.envParams, params, sizeof(params));
+        for (u32 i = 0; i < 9; ++i) std::memcpy(fc.sh[i], e.sh[i], sizeof(e.sh[i]));
+    }
+    // Reflection probes: kept on the CPU, which picks the nearest per instance (drawInstances); the shaders only see the count
+    frameProbes.clear();
+    for (u32 i = 0; p.probes && i < p.probeCount && frameProbes.size() < kMaxReflectionProbes; ++i) {
+        const ReflectionProbe& probe = p.probes[i];
+        if (probe.id && probe.id <= probes.size()) frameProbes.push_back({probe.position, probe.halfExtents, probes[probe.id - 1]});
+    }
+    fc.probes[1] = static_cast<u32>(frameProbes.size());
+    // Forward+ only for the main view and a perspective projection (the cluster rays assume one); others keep the 8-bit per-object picks
+    if (mainView) fpActive = false;
+    const u32 submitted = p.lights ? p.lightCount : 0u;
+    if (mainView) { // automatic: on above the threshold, off again below 90% of it (no flicker around it)
+        const u32 on = forwardPlus.autoLights, off = on - on / 10;
+        fpAutoOn = forwardPlus.automatic && (fpAutoOn ? submitted > off : submitted > on);
+    }
+    const bool wantClusters = mainView && (forwardPlus.enabled || fpAutoOn) && cullPipeline && fc.depthParams[3] == 1.0f;
+    const u32 lightLimit = wantClusters ? forwardPlus.maxLights : kMaxPointLights;
+    frameLights.assign(p.lights, p.lights + std::min(submitted, lightLimit));
+    if (!frameLights.empty()) {
+        struct LightGpu {
+            f32 position[3];
+            f32 range;
+            f32 color[3];
+            u32 cookie;
+            f32 direction[3];
+            u32 cone; // cos(outer), cos(inner) as two 16-bit unorm values (0 = point light)
+            u32 shadow; // first tile of the light in the local shadow table (a point light uses six), 0xFFFFFFFF = no shadow
+            f32 shadowSize; // light radius in meters for soft shadow edges (0 = fixed filter)
+            u32 pad[2];
+        };
+        static_assert(sizeof(LightGpu) == 64);
+        std::vector<u32> slotOf(frameLights.size(), 0xFFFFFFFFu);
+        if (mainView && withShadows) planLocalShadows(p, slotOf);
+        std::vector<LightGpu> table;
+        table.reserve(frameLights.size());
+        u32 lightIndex = 0;
+        for (const PointLight& l : frameLights)
+        {
+            LightGpu g{{l.position.x, l.position.y, l.position.z}, std::max(l.range, 1e-3f), {l.color.x, l.color.y, l.color.z}, 0, {0.0f, -1.0f, 0.0f}, 0, slotOf[lightIndex], quality >= 2 ? std::max(l.shadowSize, 0.0f) : 0.0f, {0, 0}};
+            ++lightIndex;
+            if (l.outerAngle > 0.0f) {
+                const f32 outer = std::min(l.outerAngle, 1.55f), inner = std::clamp(l.innerAngle, 0.0f, outer);
+                const auto unorm = [](f32 v) { return static_cast<u32>(std::lround(std::clamp(v, 0.0f, 1.0f) * 65535.0f)); };
+                const Vec3 d = normalize(l.direction);
+                g.direction[0] = d.x, g.direction[1] = d.y, g.direction[2] = d.z;
+                g.cone = std::max(unorm(std::cos(outer)), 1u) | unorm(std::cos(inner)) << 16;
+                g.cookie = l.cookie;
+            }
+            table.push_back(g);
+        }
+        u64 tableOffset = 0;
+        const u64 bytes = table.size() * sizeof(LightGpu);
+        if (u8* cpu = device.allocUpload(bytes, kRingAlignment, &tableOffset)) {
+            std::memcpy(cpu, table.data(), bytes);
+            fc.lights[0] = static_cast<u32>(tableOffset);
+            fc.lights[1] = static_cast<u32>(table.size());
+            if (!localShadows.empty()) { // the shadow table: per tile the light space matrix, the atlas rectangle (uv) and the texel size
+                struct LocalShadowGpu {
+                    f32 viewProj[16];
+                    f32 rect[4]; // atlas uv offset x, y, size x, y
+                    f32 params[4]; // texel world size per meter, near plane, tile size in texels, far plane
+                };
+                static_assert(sizeof(LocalShadowGpu) == 96);
+                const u32 rows = (localTargetSlots + 3) / 4;
+                std::vector<LocalShadowGpu> shadowTable(localShadows.size());
+                for (size_t i = 0; i < localShadows.size(); ++i) {
+                    const LocalShadow& ls = localShadows[i];
+                    LocalShadowGpu& g = shadowTable[i];
+                    std::memcpy(g.viewProj, &ls.viewProj.m[0][0], sizeof(g.viewProj));
+                    g.rect[0] = static_cast<f32>(ls.tile % 4) / 4.0f, g.rect[1] = static_cast<f32>(ls.tile / 4) / static_cast<f32>(rows);
+                    g.rect[2] = 0.25f, g.rect[3] = 1.0f / static_cast<f32>(rows);
+                    g.params[0] = ls.texelPerMeter, g.params[1] = ls.zNear, g.params[2] = static_cast<f32>(localTargetSize), g.params[3] = ls.zFar;
+                }
+                u64 shadowOffset = 0;
+                const u64 shadowBytes = shadowTable.size() * sizeof(LocalShadowGpu);
+                if (u8* dst = device.allocUpload(shadowBytes, kRingAlignment, &shadowOffset)) {
+                    std::memcpy(dst, shadowTable.data(), shadowBytes);
+                    fc.lights[2] = static_cast<u32>(shadowOffset);
+                    fc.lights[3] = device.textureIndex(device.renderTargetTexture(localTarget));
+                } else {
+                    warnOverflow(shadowBytes);
+                    localShadows.clear();
+                }
+            }
+        } else {
+            warnOverflow(bytes);
+            frameLights.clear();
+        }
+    }
+    if (wantClusters && !frameLights.empty()) {
+        const f32 scale = sceneScale;
+        const ClusterGrid grid = makeClusterGrid(static_cast<u32>(std::max(1.0f, sceneViewport[2] * scale)),
+                                                 static_cast<u32>(std::max(1.0f, sceneViewport[3] * scale)), forwardPlus.tilePx,
+                                                 forwardPlus.slices, forwardPlus.zNear, forwardPlus.zFar);
+        const u32 maxPer = std::clamp(forwardPlus.maxPerCluster, 4u, 256u);
+        if (ensureClusterBuffer(static_cast<u64>(grid.count()) * clusterStride(maxPer) * 4)) {
+            // The cull pass and the pixel shader both measure depth along this direction. computeCascades writes the same value, but only with shadows on
+            fc.cluster[0] = device.bufferIndex(clusterBuffer) + 1;
+            fc.cluster[1] = grid.tilesX;
+            fc.cluster[2] = grid.tilesY;
+            fc.cluster[3] = grid.slices;
+            fc.clusterView[0] = sceneViewport[0] * scale;
+            fc.clusterView[1] = sceneViewport[1] * scale;
+            fc.clusterView[2] = grid.zNear;
+            fc.clusterView[3] = grid.zFar;
+            fc.cluster2[0] = grid.tilePx;
+            fc.cluster2[1] = maxPer;
+            fpActive = true;
+            fpGrid = grid;
+            fpMaxPerCluster = maxPer;
+            fpLightCount = static_cast<u32>(frameLights.size());
+            fpLightOffset = fc.lights[0];
+        }
+    }
+    if (giOn && giBuffer) { // probe volume GI: every view reads it (the probe faces too, so the light bounces more than once over the frames)
+        fc.giOrigin[0] = giCenter.x - giExtent.x, fc.giOrigin[1] = giCenter.y - giExtent.y, fc.giOrigin[2] = giCenter.z - giExtent.z, fc.giOrigin[3] = giStrength;
+        fc.giSpacing[0] = giExtent.x * 2.0f / kGiDimX, fc.giSpacing[1] = giExtent.y * 2.0f / kGiDimY, fc.giSpacing[2] = giExtent.z * 2.0f / kGiDimZ;
+        fc.giGrid[0] = device.bufferIndex(giBuffer) + 1, fc.giGrid[1] = kGiDimX, fc.giGrid[2] = kGiDimY, fc.giGrid[3] = kGiDimZ;
+    }
+    if (mainView && !fpActive && frameLights.size() > kMaxPointLights) frameLights.resize(kMaxPointLights); // 8-bit picks
+    if (mainView) {
+        lightStatsLast = {submitted, static_cast<u32>(frameLights.size())};
+        if (submitted > frameLights.size() && !lightLimitWarned) {
+            MKRHI_WARN("%u point lights submitted, %zu used: the limit is %u %s", submitted, frameLights.size(), lightLimit,
+                       fpActive ? "(Forward+ maxLights)"
+                                : "(per frame without Forward+; Forward+ lifts it where compute is supported, in a perspective main view)");
+            lightLimitWarned = true;
+        } else if (submitted <= frameLights.size()) {
+            lightLimitWarned = false;
+        }
+    }
+    if (withShadows) computeCascades(p, fc);
+    std::memcpy(fc.shadowOrigin, &p.cameraPos, sizeof(f32) * 3);
+    if (mainView && shadowCascades) {
+        mainShadowFc = fc;
+        mainShadowValid = true;
+    }
+    const bool probeShadow = probeFace && mainShadowValid; // probe faces: the sun is shadowed by the main view's cascades (outside them the sun is unshadowed)
+    if (probeShadow) {
+        std::memcpy(fc.shadowViewProj, mainShadowFc.shadowViewProj, sizeof(fc.shadowViewProj));
+        std::memcpy(fc.shadowForward, mainShadowFc.shadowForward, sizeof(fc.shadowForward));
+        std::memcpy(fc.shadowSplits, mainShadowFc.shadowSplits, sizeof(fc.shadowSplits));
+        std::memcpy(fc.shadow, mainShadowFc.shadow, sizeof(fc.shadow));
+        std::memcpy(fc.shadowOrigin, mainShadowFc.shadowOrigin, sizeof(fc.shadowOrigin));
+    }
+    fc.materials[0] = static_cast<u32>(materialOffset);
+    fc.materials[1] = static_cast<u32>(materials.size());
+    lastFrameTextures = {(withShadows && shadowCascades) || probeShadow ? fc.shadow[0] : kNoTexture, fc.env[3] ? fc.env[0] : kNoTexture,
+                         fc.env[3] ? fc.env[1] : kNoTexture, fc.style[0]};
+    if (u8* cpu = device.allocUpload(sizeof(fc), kRingAlignment, offset)) std::memcpy(cpu, &fc, sizeof(fc));
+    else warnOverflow(sizeof(fc));
+}
+
+void Renderer::Impl::drawSky(const FrameParams& p) {
+    mkrhi::CommandList& cmd = device.cmd(); // without an environment the shader draws the fog → sky color gradient
+    cmd.setPipeline(sky);
+    const ForwardPush push{device.uploadBufferIndex(), static_cast<u32>(frameOffset), 0, 0, 0};
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(3, 1);
+    stats.drawCalls += 1;
+}
+
+u32 Renderer::createEnvironment(const EnvironmentData& d) {
+    if (!m || !d.sky || !d.reflect || !d.skySize || !d.reflectSize || !d.reflectMips) return 0;
+    Impl::Environment e;
+    mkrhi::TextureInit sky;
+    sky.width = sky.height = d.skySize;
+    sky.format = mkrhi::Format::Rgb9e5;
+    sky.data = d.sky;
+    sky.cube = true;
+    mkrhi::TextureInit reflect;
+    reflect.width = reflect.height = d.reflectSize;
+    reflect.mipLevels = d.reflectMips;
+    reflect.format = mkrhi::Format::Rgb9e5;
+    reflect.data = d.reflect;
+    reflect.cube = true;
+    e.sky = createTexture(sky);
+    e.reflect = createTexture(reflect);
+    e.reflectMips = d.reflectMips;
+    std::memcpy(e.sh, d.sh, sizeof(e.sh));
+    m->environments.push_back(e);
+    return static_cast<u32>(m->environments.size());
+}
+
+u32 Renderer::createProbe(u32 size, u32 mips, const u32* reflect) {
+    if (!m || !reflect || !size || !mips || mips > 255) return 0;
+    mkrhi::TextureInit init;
+    init.width = init.height = size;
+    init.mipLevels = mips;
+    init.format = mkrhi::Format::Rgb9e5;
+    init.data = reflect;
+    init.cube = true;
+    m->probes.push_back(createTexture(init) | (mips << 24));
+    return static_cast<u32>(m->probes.size());
+}
+
+u32 Renderer::createLut(const f32* rgb) {
+    if (!m || !rgb) return 0;
+    Impl::Lut lut;
+    lut.rgb.assign(rgb, rgb + static_cast<size_t>(kLutSize) * kLutSize * kLutSize * 3);
+    lut.texture = m->device.createTexture(kLutWidth, kLutSize, mkrhi::Format::Rgba8Unorm);
+    m->luts.push_back(std::move(lut));
+    m->uploadLut(static_cast<u32>(m->luts.size() - 1));
+    return static_cast<u32>(m->luts.size() - 1);
+}
+
+void Renderer::Impl::uploadLut(u32 index) {
+    const Lut& lut = luts[index];
+    TextureUpload u;
+    u.texture = lut.texture;
+    u.bpp = 4;
+    u.x = u.y = 0;
+    u.w = kLutWidth;
+    u.h = kLutSize;
+    u.pixels.resize(static_cast<size_t>(kLutWidth) * kLutSize * 4);
+    for (u32 b = 0; b < kLutSize; ++b)
+        for (u32 g = 0; g < kLutSize; ++g)
+            for (u32 r = 0; r < kLutSize; ++r) {
+                const size_t cell = (static_cast<size_t>(b) * kLutSize + g) * kLutSize + r;
+                f32 c[3] = {lut.rgb[cell * 3], lut.rgb[cell * 3 + 1], lut.rgb[cell * 3 + 2]};
+                daltonize(postOptions.colorBlind, c);
+                u8* px = &u.pixels[(static_cast<size_t>(g) * kLutWidth + b * kLutSize + r) * 4];
+                for (u32 i = 0; i < 3; ++i) px[i] = static_cast<u8>(std::clamp(c[i], 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[3] = 255;
+            }
+    uploads.push_back(std::move(u));
+}
+
+void Renderer::setPostOptions(const PostOptions& options) {
+    if (!m) return;
+    const bool relut = options.colorBlind != m->postOptions.colorBlind;
+    m->postOptions = options;
+    m->postOptions.brightness = std::clamp(options.brightness, 0.1f, 4.0f);
+    if (relut)
+        for (u32 i = 0; i < m->luts.size(); ++i) m->uploadLut(i);
+}
+
+const PostOptions& Renderer::postOptions() const {
+    static const PostOptions none{};
+    return m ? m->postOptions : none;
+}
+
+void Renderer::Impl::resizeChain(PostChain& chain, u32 width, u32 height) {
+    device.destroyRenderTarget(chain.scene);
+    device.destroyRenderTarget(chain.refraction), chain.refraction = {};
+    device.destroyRenderTarget(chain.reflection), chain.reflection = {};
+    for (mkrhi::RenderTarget& b : chain.bloom) device.destroyRenderTarget(b), b = {};
+    if (&chain == &mainChain) {
+        for (mkrhi::RenderTarget& t : ssaoTarget) device.destroyRenderTarget(t), t = {};
+        ssaoSize[0] = ssaoSize[1] = 0;
+        device.destroyRenderTarget(mbOut), mbOut = {};
+        for (mkrhi::RenderTarget* t : {&ssrNormalT, &ssrHitT, &ssrOut}) device.destroyRenderTarget(*t), *t = {};
+        ssrSize[0] = ssrSize[1] = 0;
+        device.destroyRenderTarget(dofCocTarget), dofCocTarget = {};
+        device.destroyRenderTarget(dofOut), dofOut = {};
+        dofSize[0] = dofSize[1] = 0;
+        for (mkrhi::RenderTarget& t : taaOut) device.destroyRenderTarget(t), t = {};
+        device.destroyRenderTarget(taaVel), taaVel = {};
+        taaSize[0] = taaSize[1] = 0;
+        taaHistoryValid = false;
+        device.destroyRenderTarget(shaftTarget), shaftTarget = {};
+        shaftSize[0] = shaftSize[1] = 0;
+    }
+    chain.scene = device.createRenderTarget(width, height, mkrhi::TargetKind::Scene);
+    chain.width = width;
+    chain.height = height;
+}
+
+// Dynamic resolution controller: GPU time lags 2 frames so it's averaged, and after a change it waits a few frames for the result.
+// When over, assumes time is proportional to scale² (pixel count) and corrects in one step; with plenty of headroom it raises slowly (a 75~95% band prevents oscillation)
+void Renderer::Impl::updateResolution() {
+    const ResolutionSettings& r = resolution;
+    const f32 top = std::clamp(r.maxScale, 0.25f, 1.0f), bottom = std::clamp(std::min(r.minScale, top), 0.25f, 1.0f);
+    if (!r.dynamic) {
+        renderScale = top;
+        return;
+    }
+    renderScale = std::clamp(renderScale, bottom, top);
+    const mkrhi::GpuTimes& gpu = device.gpuTimes();
+    if (!gpu.valid || gpu.frameMs <= 0.0f || r.budgetMs <= 0.0f) return;
+    gpuAverage = gpuAverage > 0.0f ? gpuAverage * 0.8f + gpu.frameMs * 0.2f : gpu.frameMs;
+    if (scaleCooldown) {
+        --scaleCooldown;
+        return;
+    }
+    f32 next = renderScale;
+    if (gpuAverage > r.budgetMs * 0.95f) next = renderScale * std::sqrt(r.budgetMs * 0.85f / gpuAverage);
+    else if (gpuAverage < r.budgetMs * 0.75f) next = renderScale + 0.02f;
+    next = std::clamp(std::round(next * 64.0f) / 64.0f, bottom, top); // in 1/64 steps (small jitter is dropped)
+    if (next != renderScale) {
+        renderScale = next;
+        gpuAverage = 0.0f;
+        scaleCooldown = 8;
+    }
+}
+
+void Renderer::setDynamicResolution(bool dynamic, f32 minScale, f32 budgetMs, f32 sharpness) {
+    if (!m) return;
+    m->resolution.dynamic = dynamic;
+    m->resolution.minScale = minScale;
+    m->resolution.budgetMs = budgetMs;
+    m->resolution.sharpness = sharpness;
+}
+
+void Renderer::setRenderScale(f32 maxScale) {
+    if (m) m->resolution.maxScale = std::clamp(maxScale, 0.25f, 1.0f);
+}
+
+const ResolutionSettings& Renderer::resolution() const {
+    static const ResolutionSettings none{};
+    return m ? m->resolution : none;
+}
+
+void Renderer::Impl::ensureBloom(PostChain& chain) {
+    if (chain.bloom[0]) return;
+    for (u32 i = 0; i < kBloomLevels; ++i) {
+        chain.bloomSize[i][0] = std::max(1u, chain.width >> (i + 1));
+        chain.bloomSize[i][1] = std::max(1u, chain.height >> (i + 1));
+        chain.bloom[i] = device.createRenderTarget(chain.bloomSize[i][0], chain.bloomSize[i][1], mkrhi::TargetKind::Hdr);
+    }
+}
+
+void Renderer::Impl::runPost(PostChain& chain, const PostParams& post, const f32 rect[4], mkrhi::RenderTarget output, bool timed,
+                             f32 time, f32 scale) {
+    mkrhi::CommandList& cmd = device.cmd();
+    if (timed) beginPass(GpuPass::Post);
+    const f32 w = static_cast<f32>(chain.width), h = static_cast<f32>(chain.height);
+    // Scene region uv (reduced area). The uber pass reads output pixels × scale / size
+    const f32 region[4] = {rect[0] * scale / w, rect[1] * scale / h, (rect[0] + std::max(1.0f, rect[2] * scale)) / w,
+                           (rect[1] + std::max(1.0f, rect[3] * scale)) / h};
+    const bool sharpen = scale < 0.999f && resolution.sharpness > 0.0f;
+    const bool tone = post.toneMapping;
+    const bool bloom = tone && postOptions.bloom && post.bloomIntensity > 0.0f;
+    const u32 lut = post.lut < luts.size() ? post.lut : 0;
+    if (bloom) ensureBloom(chain); // on first use (creation is fine inside a frame too: same as shadow maps)
+    const bool bloomReady = bloom && chain.bloom[0];
+
+    // Distortions (main view only): converted to the region's centered, height-unit space here (center, radius), looped over by the uber pass
+    u32 distortionOffset = kNoTexture;
+    if (&chain == &mainChain && !distortions.empty()) {
+        const f32 (*m)[4] = sceneParams.viewProj.m;
+        const f32 p11 = std::sqrt(m[0][1] * m[0][1] + m[1][1] * m[1][1] + m[2][1] * m[2][1]);
+        const f32 aspect = ((region[2] - region[0]) * w) / std::max(1.0f, (region[3] - region[1]) * h);
+        struct Entry { f32 center[2], radius, strength, thickness, wobble, pad[2]; };
+        Entry entries[kMaxDistortionsPerFrame];
+        u32 count = 0;
+        for (const Distortion& d : distortions) {
+            const f32 cw = d.position.x * m[0][3] + d.position.y * m[1][3] + d.position.z * m[2][3] + m[3][3];
+            if (cw <= 0.01f) continue; // behind the camera
+            const f32 cx = d.position.x * m[0][0] + d.position.y * m[1][0] + d.position.z * m[2][0] + m[3][0];
+            const f32 cy = d.position.x * m[0][1] + d.position.y * m[1][1] + d.position.z * m[2][1] + m[3][1];
+            Entry& e = entries[count++];
+            e = {};
+            e.center[0] = cx / cw * 0.5f, e.center[1] = -cy / cw * 0.5f;
+            e.radius = std::max(d.radius * p11 / cw * 0.5f, 1e-4f);
+            e.strength = d.strength;
+            e.thickness = std::clamp(d.thickness, 0.0f, 1.0f);
+            e.wobble = std::clamp(d.wobble, 0.0f, 1.0f);
+        }
+        if (count) {
+            u64 off = 0;
+            u8* block = device.allocUpload(16 + count * sizeof(Entry), kRingAlignment, &off);
+            if (block) {
+                const u32 header[4] = {count, 0, 0, 0};
+                const f32 headerF[2] = {std::fmod(time, 4096.0f), aspect};
+                std::memcpy(block, header, 4);
+                std::memcpy(block + 4, headerF, sizeof(headerF));
+                std::memcpy(block + 16, entries, count * sizeof(Entry));
+                distortionOffset = static_cast<u32>(off);
+            }
+        }
+    }
+
+    PostConstants pc{};
+    const f32 exposure[4] = {std::exp2(post.exposure) * postOptions.brightness, std::max(post.bloomIntensity, 0.0f),
+                             std::clamp(post.vignette, 0.0f, 1.0f), std::clamp(post.vignetteSmoothness, 0.0f, 1.0f)};
+    const f32 effects[4] = {postOptions.filmGrain ? std::clamp(post.grain, 0.0f, 1.0f) : 0.0f,
+                            postOptions.chromaticAberration ? std::clamp(post.chromaticAberration, 0.0f, 0.1f) : 0.0f,
+                            std::fmod(time, 64.0f), std::clamp(resolution.sharpness, 0.0f, 1.0f)};
+    const u32 flags = (tone ? kPostToneMap | kPostDither | (postOptions.antiAliasing ? kPostFxaa : 0u) | (post.punchy ? kPostPunchy : 0u) : 0u) |
+                      (sharpen ? kPostSharpen : 0u);
+    const u32 postTextures[4] = {bloomReady ? device.textureIndex(device.renderTargetTexture(chain.bloom[0])) : kNoTexture,
+                             tone && (lut != 0 || postOptions.colorBlind != ColorBlindMode::Off) ? device.textureIndex(luts[lut].texture)
+                                                                                                 : kNoTexture,
+                             flags, distortionOffset};
+    const f32 bloomColor[4] = {post.bloomTint.x, post.bloomTint.y, post.bloomTint.z, std::max(post.bloomThreshold, 0.0f)};
+    const f32 sceneSize[4] = {w, h, scale / w, scale / h};
+    chain.exposureScale = exposure[0];
+    chain.sampleScale = scale;
+    std::memcpy(pc.exposure, exposure, sizeof(exposure));
+    if (tone) std::memcpy(pc.effects, effects, sizeof(effects));
+    pc.effects[3] = effects[3];
+    std::memcpy(pc.textures, postTextures, sizeof(postTextures));
+    std::memcpy(pc.bloom, bloomColor, sizeof(bloomColor));
+    std::memcpy(pc.region, region, sizeof(region));
+    std::memcpy(pc.sceneSize, sceneSize, sizeof(sceneSize));
+    u64 constOffset = 0;
+    u8* cpu = device.allocUpload(sizeof(pc), kRingAlignment, &constOffset);
+    if (!cpu) {
+        warnOverflow(sizeof(pc));
+        if (timed) endPass();
+        return;
+    }
+    std::memcpy(cpu, &pc, sizeof(pc));
+    PostPush push;
+    push.ring = device.uploadBufferIndex();
+    push.constOffset = static_cast<u32>(constOffset);
+    std::memcpy(push.rect, region, sizeof(region));
+    const u32 sceneTexture = device.textureIndex(device.renderTargetTexture(chain.display ? chain.display : chain.scene));
+
+    if (bloomReady) { // dual filter: halve going down (the first step thresholds) and come back up with additive blend
+        for (u32 i = 0; i < kBloomLevels; ++i) {
+            const f32 srcW = i ? static_cast<f32>(chain.bloomSize[i - 1][0]) : w, srcH = i ? static_cast<f32>(chain.bloomSize[i - 1][1]) : h;
+            const f32 dstW = static_cast<f32>(chain.bloomSize[i][0]), dstH = static_cast<f32>(chain.bloomSize[i][1]);
+            cmd.beginTarget(chain.bloom[i], nullptr, 0.0f);
+            cmd.setViewport(0.0f, 0.0f, dstW, dstH);
+            cmd.setPipeline(bloomDown);
+            push.source = i ? device.textureIndex(device.renderTargetTexture(chain.bloom[i - 1])) : sceneTexture;
+            cmd.useTextures({push.source});
+            push.first = i == 0;
+            push.texel[0] = 1.0f / srcW, push.texel[1] = 1.0f / srcH;
+            push.scale[0] = 1.0f / dstW, push.scale[1] = 1.0f / dstH;
+            cmd.pushConstants(&push, sizeof(push));
+            cmd.draw(3, 1);
+            cmd.endTarget(chain.bloom[i]);
+        }
+        push.first = 0;
+        for (u32 i = kBloomLevels - 1; i-- > 0;) {
+            const f32 dstW = static_cast<f32>(chain.bloomSize[i][0]), dstH = static_cast<f32>(chain.bloomSize[i][1]);
+            cmd.beginTarget(chain.bloom[i], nullptr, 0.0f);
+            cmd.setViewport(0.0f, 0.0f, dstW, dstH);
+            cmd.setPipeline(bloomUp);
+            push.source = device.textureIndex(device.renderTargetTexture(chain.bloom[i + 1]));
+            cmd.useTextures({push.source});
+            push.texel[0] = 1.0f / static_cast<f32>(chain.bloomSize[i + 1][0]), push.texel[1] = 1.0f / static_cast<f32>(chain.bloomSize[i + 1][1]);
+            push.scale[0] = 1.0f / dstW, push.scale[1] = 1.0f / dstH;
+            cmd.pushConstants(&push, sizeof(push));
+            cmd.draw(3, 1);
+            cmd.endTarget(chain.bloom[i]);
+        }
+        stats.drawCalls += kBloomLevels * 2 - 1;
+    }
+
+    if (output) {
+        cmd.beginTarget(output, nullptr, 0.0f);
+        cmd.setViewport(0.0f, 0.0f, w, h);
+    } else {
+        // A view smaller than the window (letterboxed game, editor scene tab) leaves the rest to nobody: black, or old frames show there
+        constexpr f32 black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        const bool covers = rect[0] <= 0.0f && rect[1] <= 0.0f && rect[0] + rect[2] >= w && rect[1] + rect[3] >= h;
+        cmd.beginOverlay(covers ? nullptr : black);
+        cmd.setViewport(rect[0], rect[1], rect[2], rect[3]);
+    }
+    cmd.setPipeline(uber);
+    push.source = sceneTexture;
+    cmd.useTextures({sceneTexture, postTextures[0], postTextures[1]});
+    push.texel[0] = 1.0f / w, push.texel[1] = 1.0f / h;
+    push.scale[0] = 1.0f / w, push.scale[1] = 1.0f / h;
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(3, 1);
+    stats.drawCalls += 1;
+    if (output) cmd.endTarget(output);
+    if (timed) endPass();
+}
+
+void Renderer::Impl::resolveScene() {
+    if (!sceneBound || sceneResolved) return;
+    sceneResolved = true;
+    mkrhi::CommandList& cmd = device.cmd();
+    mainChain.display = {};
+    const bool depthOk = depthTarget && depthTarget.id == mainChain.scene.id;
+    const u32 w = mainChain.width, h = mainChain.height;
+    // What the end of the scene does: TAA (velocity, then resolve) and depth of field (circle of confusion, then gather). The depth-reading passes of both run inside one
+    // depth read like the AO, the rest after the scene target is finished
+    bool resolveTaa = taaOn && depthOk && taaVelocity && taaResolve;
+    bool resolveDof = dof && depthOk && dofCoc && dofGather && sceneScale >= 0.999f && debugView == DebugView::None;
+    bool resolveMb = motionBlur && depthOk && taaVelocity && mbPipe && sceneScale >= 0.999f && debugView == DebugView::None;
+    const bool needVelocity = resolveTaa || resolveMb;
+    bool resolveSsr = ssr && depthOk && ssrNormal && ssrMarch && ssrComposite && sceneScale >= 0.999f && debugView == DebugView::None && !normalDraws.empty();
+    if (resolveSsr && (!ssrNormalT || ssrSize[0] != w || ssrSize[1] != h)) {
+        for (mkrhi::RenderTarget* t : {&ssrNormalT, &ssrHitT, &ssrOut}) device.destroyRenderTarget(*t);
+        ssrNormalT = device.createRenderTarget(w, h, mkrhi::TargetKind::Ldr);
+        ssrHitT = device.createRenderTarget(w, h, mkrhi::TargetKind::Ldr);
+        ssrOut = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+        ssrSize[0] = w, ssrSize[1] = h;
+    }
+    resolveSsr = resolveSsr && ssrNormalT && ssrHitT && ssrOut;    if (needVelocity && (!taaVel || taaSize[0] != w || taaSize[1] != h)) {
+        device.destroyRenderTarget(taaVel);
+        for (mkrhi::RenderTarget& t : taaOut) device.destroyRenderTarget(t), t = {};
+        device.destroyRenderTarget(mbOut), mbOut = {};
+        taaVel = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+        taaSize[0] = w, taaSize[1] = h;
+        taaHistoryValid = false;
+    }
+    if (resolveTaa && (!taaOut[0] || !taaOut[1]))
+        for (mkrhi::RenderTarget& t : taaOut) t = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+    if (resolveMb && !mbOut) mbOut = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+    if (resolveDof && (!dofCocTarget || dofSize[0] != w || dofSize[1] != h)) {
+        device.destroyRenderTarget(dofCocTarget);
+        device.destroyRenderTarget(dofOut);
+        dofCocTarget = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+        dofOut = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+        dofSize[0] = w, dofSize[1] = h;
+    }
+    resolveTaa = resolveTaa && taaVel && taaOut[0] && taaOut[1];
+    resolveMb = resolveMb && taaVel && mbOut;
+    resolveDof = resolveDof && dofCocTarget && dofOut;
+    TaaPush taaPush;
+    bool taaReady = false; // the velocity pass runs (TAA or motion blur needs it)
+    if (resolveTaa || resolveMb) {
+        struct TaaConstants { f32 cur[16], prev[16], viewport[4]; } constants; // viewport: PSVelocityObj
+        std::memcpy(constants.cur, taaCurVP.m, sizeof(constants.cur));
+        std::memcpy(constants.prev, taaHistoryValid ? taaPrevVP.m : taaCurVP.m, sizeof(constants.prev));
+        for (u32 i = 0; i < 4; ++i) constants.viewport[i] = depthViewport[i];
+        u64 constOffset = 0;
+        if (u8* cpu = device.allocUpload(sizeof(constants), kRingAlignment, &constOffset)) {
+            std::memcpy(cpu, &constants, sizeof(constants));
+            taaPush.ring = device.uploadBufferIndex();
+            taaPush.constOffset = static_cast<u32>(constOffset);
+            taaPush.depthTexture = device.depthTextureIndex(mainChain.scene);
+            for (u32 i = 0; i < 4; ++i) taaPush.viewport[i] = depthViewport[i];
+            taaPush.textures[2] = static_cast<u32>(frameOffset);
+            taaPush.params[0] = taaFeedback, taaPush.params[1] = taaHistoryValid ? 1.0f : 0.0f;
+            taaPush.params[2] = static_cast<f32>(w), taaPush.params[3] = static_cast<f32>(h);
+            taaReady = true;
+        } else {
+            warnOverflow(sizeof(constants));
+        }
+    }
+    DofPush dofPush;
+    if (resolveDof) {
+        dofPush.ring = device.uploadBufferIndex();
+        dofPush.frameOffset = static_cast<u32>(frameOffset);
+        dofPush.depthTexture = device.depthTextureIndex(mainChain.scene);
+        for (u32 i = 0; i < 4; ++i) dofPush.viewport[i] = depthViewport[i];
+        dofPush.params[0] = dofFocus, dofPush.params[1] = dofBlur, dofPush.params[2] = dofSharp;
+    }
+    SsrPush ssrPush;
+    if (resolveSsr) {
+        ssrPush.ring = device.uploadBufferIndex();
+        ssrPush.frameOffset = static_cast<u32>(frameOffset);
+        ssrPush.depthTexture = device.depthTextureIndex(mainChain.scene);
+        ssrPush.normalTexture = device.textureIndex(device.renderTargetTexture(ssrNormalT));
+        ssrPush.hitTexture = device.textureIndex(device.renderTargetTexture(ssrHitT));
+        for (u32 i = 0; i < 4; ++i) ssrPush.viewport[i] = depthViewport[i];
+        ssrPush.params[0] = ssrIntensity, ssrPush.params[1] = ssrDistance, ssrPush.params[2] = 32.0f, ssrPush.params[3] = ssrRoughMax;
+    }
+    if (taaReady || resolveDof || resolveSsr) {
+        cmd.beginDepthRead(mainChain.scene);
+        if (resolveSsr) {
+            cmd.beginTarget(ssrNormalT, nullptr, 0.0f); // the surfaces' normal, roughness and metalness (zero = no surface)
+            cmd.setViewport(depthViewport[0], depthViewport[1], depthViewport[2], depthViewport[3]);
+            cmd.setPipeline(ssrNormal);
+            for (const NormalDraw& d : normalDraws) {
+                const GpuMesh& mesh = meshes[d.mesh];
+                ForwardPush push{device.uploadBufferIndex(), static_cast<u32>(frameOffset), d.offset, ssrPush.depthTexture, d.lightOffset};
+                mesh.setBox(push);
+                cmd.pushConstants(&push, sizeof(push));
+                cmd.setVertexBuffer(mesh.vertexBuffer, mesh.stride());
+                cmd.setIndexBuffer(mesh.indexBuffer);
+                cmd.drawIndexed(mesh.indexCount, d.count);
+                stats.drawCalls += 1;
+                if (drawMoved(mesh, push, d.count, [](const SurfaceShader& s) { return s.normal; })) cmd.setPipeline(ssrNormal);
+            }
+            cmd.endTarget(ssrNormalT);
+            cmd.beginTarget(ssrHitT, nullptr, 0.0f);
+            cmd.setViewport(0.0f, 0.0f, static_cast<f32>(w), static_cast<f32>(h));
+            cmd.setPipeline(ssrMarch);
+            cmd.useTextures({ssrPush.normalTexture});
+            cmd.pushConstants(&ssrPush, sizeof(ssrPush));
+            cmd.draw(3, 1);
+            cmd.endTarget(ssrHitT);
+            stats.drawCalls += 1;
+        }
+        if (taaReady) {
+            cmd.beginTarget(taaVel, nullptr, 0.0f);
+            cmd.setViewport(0.0f, 0.0f, static_cast<f32>(w), static_cast<f32>(h));
+            cmd.setPipeline(taaVelocity);
+            cmd.pushConstants(&taaPush, sizeof(taaPush));
+            cmd.draw(3, 1);
+            if (!velocityDraws.empty() && velObj) { // the instances that move on their own: over the camera's part, where they are not hidden
+                cmd.setViewport(depthViewport[0], depthViewport[1], depthViewport[2], depthViewport[3]);
+                cmd.setPipeline(velObj);
+                bool skinBound = false;
+                for (const VelocityDraw& d : velocityDraws) {
+                    const GpuMesh& mesh = meshes[d.mesh];
+                    if (mesh.skinned != skinBound) {
+                        cmd.setPipeline(mesh.skinned ? velObjSkin : velObj);
+                        skinBound = mesh.skinned;
+                    }
+                    ForwardPush push{device.uploadBufferIndex(), static_cast<u32>(frameOffset), d.offset, taaPush.depthTexture, taaPush.constOffset};
+                    push.paletteOffset = d.palette;
+                    push.highlight = d.prevPalette; // the skin velocity shader reads last frame's palette here
+                    mesh.setBox(push);
+                    cmd.pushConstants(&push, sizeof(push));
+                    cmd.setVertexBuffer(mesh.vertexBuffer, mesh.stride());
+                    cmd.setIndexBuffer(mesh.indexBuffer);
+                    cmd.drawIndexed(mesh.indexCount, d.count);
+                    stats.drawCalls += 1;
+                    if (drawMoved(mesh, push, d.count, [&](const SurfaceShader& s) { return s.velocity[mesh.skinned]; }))
+                        cmd.setPipeline(mesh.skinned ? velObjSkin : velObj);
+                }
+            }
+            cmd.endTarget(taaVel);
+        }
+        if (resolveDof) {
+            cmd.beginTarget(dofCocTarget, nullptr, 0.0f);
+            cmd.setViewport(0.0f, 0.0f, static_cast<f32>(w), static_cast<f32>(h));
+            cmd.setPipeline(dofCoc);
+            cmd.pushConstants(&dofPush, sizeof(dofPush));
+            cmd.draw(3, 1);
+            cmd.endTarget(dofCocTarget);
+        }
+        cmd.endDepthRead(mainChain.scene);
+        stats.drawCalls += (taaReady ? 1 : 0) + (resolveDof ? 1 : 0);
+    }
+    cmd.endTarget(mainChain.scene);
+    if (resolveSsr) { // the color at the hit over the pixel: the later passes (TAA, depth of field, motion blur) take this as the scene
+        ssrPush.current = device.textureIndex(device.renderTargetTexture(mainChain.scene));
+        cmd.beginTarget(ssrOut, nullptr, 0.0f);
+        cmd.setViewport(0.0f, 0.0f, static_cast<f32>(w), static_cast<f32>(h));
+        cmd.setPipeline(ssrComposite);
+        cmd.useTextures({ssrPush.current, ssrPush.normalTexture, ssrPush.hitTexture});
+        cmd.pushConstants(&ssrPush, sizeof(ssrPush));
+        cmd.draw(3, 1);
+        cmd.endTarget(ssrOut);
+        stats.drawCalls += 1;
+        mainChain.display = ssrOut;
+    }
+    if (taaReady && resolveTaa) {
+        const u32 write = taaWrite ^ 1u; // the history is what the last frame wrote (taaWrite)
+        taaPush.current = device.textureIndex(device.renderTargetTexture(mainChain.display ? mainChain.display : mainChain.scene));
+        taaPush.textures[0] = device.textureIndex(device.renderTargetTexture(taaOut[taaWrite]));
+        taaPush.textures[1] = device.textureIndex(device.renderTargetTexture(taaVel));
+        cmd.beginTarget(taaOut[write], nullptr, 0.0f);
+        cmd.setViewport(0.0f, 0.0f, taaPush.params[2], taaPush.params[3]);
+        cmd.setPipeline(taaResolve);
+        cmd.useTextures({taaPush.current, taaPush.textures[0], taaPush.textures[1]});
+        cmd.pushConstants(&taaPush, sizeof(taaPush));
+        cmd.draw(3, 1);
+        cmd.endTarget(taaOut[write]);
+        stats.drawCalls += 1;
+        mainChain.display = taaOut[write];
+        taaWrite = write;
+        taaFrame++;
+    }
+    if (taaReady) {
+        taaPrevVP = taaCurVP;
+        taaHistoryValid = true;
+    } else if (!taaOn && !resolveMb) {
+        taaHistoryValid = false; // the history is stale once TAA and motion blur were off for a frame
+    }
+    if (resolveDof) {
+        dofPush.current = device.textureIndex(device.renderTargetTexture(mainChain.display ? mainChain.display : mainChain.scene));
+        dofPush.textures[0] = device.textureIndex(device.renderTargetTexture(dofCocTarget));
+        cmd.beginTarget(dofOut, nullptr, 0.0f);
+        cmd.setViewport(0.0f, 0.0f, static_cast<f32>(w), static_cast<f32>(h));
+        cmd.setPipeline(dofGather);
+        cmd.useTextures({dofPush.current, dofPush.textures[0]});
+        cmd.pushConstants(&dofPush, sizeof(dofPush));
+        cmd.draw(3, 1);
+        cmd.endTarget(dofOut);
+        stats.drawCalls += 1;
+        mainChain.display = dofOut;
+    }
+    if (resolveMb && taaReady) {
+        MbPush mb;
+        mb.ring = device.uploadBufferIndex();
+        mb.current = device.textureIndex(device.renderTargetTexture(mainChain.display ? mainChain.display : mainChain.scene));
+        mb.velocity = device.textureIndex(device.renderTargetTexture(taaVel));
+        for (u32 i = 0; i < 4; ++i) mb.viewport[i] = depthViewport[i];
+        mb.params[0] = mbShutter, mb.params[1] = mbMaxPx;
+        cmd.beginTarget(mbOut, nullptr, 0.0f);
+        cmd.setViewport(0.0f, 0.0f, static_cast<f32>(w), static_cast<f32>(h));
+        cmd.setPipeline(mbPipe);
+        cmd.useTextures({mb.current, mb.velocity});
+        cmd.pushConstants(&mb, sizeof(mb));
+        cmd.draw(3, 1);
+        cmd.endTarget(mbOut);
+        stats.drawCalls += 1;
+        mainChain.display = mbOut;
+    }
+    PostParams post = sceneParams.post;
+    if (debugView != DebugView::None) post.toneMapping = false; // view modes keep colors as is
+    runPost(mainChain, post, sceneViewport, {}, true, sceneParams.time, sceneScale);
+}
+
+mkrhi::RenderTarget Renderer::createRenderTarget(u32 width, u32 height) {
+    if (!m || width == 0 || height == 0) return {};
+    Impl::Offscreen o;
+    o.output = m->device.createRenderTarget(width, height, mkrhi::TargetKind::Ldr);
+    m->resizeChain(o.chain, width, height); // paired HDR scene target
+    if (m->offscreen.size() <= o.output.id) m->offscreen.resize(o.output.id + 1);
+    m->offscreen[o.output.id] = o;
+    return o.output;
+}
+
+mkrhi::Texture Renderer::renderTargetTexture(mkrhi::RenderTarget target) const {
+    return m ? m->device.renderTargetTexture(target) : mkrhi::Texture{};
+}
+
+void Renderer::drawToTarget(mkrhi::RenderTarget target, const FrameParams& p, const DrawList& list, LightingModel lighting) {
+    if (!m || !m->inFrame || !target || target.id >= m->offscreen.size() || m->offscreen[target.id].output.id != target.id) return;
+    m->ensureScene(); // first, if the main view hasn't been cleared yet
+    m->resolveScene(); // the main view goes through post to the back buffer here (no main view 3D after this)
+    Impl::PostChain& chain = m->offscreen[target.id].chain;
+    mkrhi::CommandList& cmd = m->device.cmd();
+    // Temporarily changes the main view state: frame constants, frustum, view mode (offscreen is always the lit image)
+    const u64 frameOffset = m->frameOffset;
+    const Frustum frustum = m->frustum;
+    const DebugView debugView = m->debugView;
+    const u32 highlight = m->highlight;
+    const LightingModel projectLighting = m->lighting;
+    std::vector<PointLight> frameLights = m->frameLights;
+    auto frameProbes = m->frameProbes;
+    const bool clustersOn = m->fpActive;
+    m->fpActive = false; // offscreen views keep the per-object picks
+    m->debugView = DebugView::None;
+    m->highlight = p.highlightMaterial == kNoHighlight ? 0 : p.highlightMaterial + 1;
+    m->lighting = lighting;
+    m->viewRect[0] = m->viewRect[1] = 0.0f;
+    m->viewRect[2] = static_cast<f32>(chain.width);
+    m->viewRect[3] = static_cast<f32>(chain.height);
+    m->writeFrameConstants(p, &m->frameOffset, false); // offscreen without shadows (lookdev, reflection probe baking)
+    m->frustum = Frustum::fromViewProj(p.viewProj);
+    m->cameraPos = p.cameraPos;
+    m->cameraForward = p.cameraForward;
+
+    const Vec3 sky = p.fogColor;
+    const f32 clear[4] = {sky.x, sky.y, sky.z, 1.0f};
+    cmd.beginTarget(chain.scene, clear, 0.0f, m->keepDepth());
+    m->sceneChain = &chain;
+    m->depthTarget = m->keepDepth() && m->device.depthTextureIndex(chain.scene) ? chain.scene : mkrhi::RenderTarget{};
+    m->depthViewport[0] = m->depthViewport[1] = 0.0f;
+    m->depthViewport[2] = static_cast<f32>(chain.width);
+    m->depthViewport[3] = static_cast<f32>(chain.height);
+    cmd.useTextures(m->lastFrameTextures.data(), static_cast<u32>(m->lastFrameTextures.size()));
+    const f32 rect[4] = {0.0f, 0.0f, static_cast<f32>(chain.width), static_cast<f32>(chain.height)};
+    cmd.setViewport(rect[0], rect[1], rect[2], rect[3]);
+    m->drawSky(p);
+    cmd.setPipeline(m->scenePipeline());
+    m->inOffscreen = true;
+    list.submit(*this);
+    m->inOffscreen = false;
+    m->depthTarget = {};
+    cmd.endTarget(chain.scene);
+    if (!m->probeFace) m->runPost(chain, p.post, rect, target, false, p.time);
+
+    m->frameOffset = frameOffset;
+    m->frustum = frustum;
+    m->debugView = debugView;
+    m->highlight = highlight;
+    m->lighting = projectLighting;
+    m->frameLights = std::move(frameLights);
+    m->frameProbes = std::move(frameProbes);
+    m->fpActive = clustersOn;
+}
+
+void Renderer::drawInstances(MeshId meshId, const InstanceData* instances, u32 count) {
+    if (!m || !m->inFrame || count == 0 || meshId >= m->meshes.size()) return;
+    m->ensureScene();
+    if (m->meshes[meshId].skinned) { // a skinned mesh added without a palette: bind pose (identity palette)
+        static const std::vector<BoneMatrix> identity(64, BoneMatrix{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}});
+        for (u32 i = 0; i < count; ++i) drawSkinned(meshId, instances[i], identity.data(), 64);
+        return;
+    }
+    m->drawMesh(meshId, instances, count, 0);
+}
+
+bool Renderer::meshSkinned(MeshId mesh) const { return m && mesh < m->meshes.size() && m->meshes[mesh].skinned; }
+
+void Renderer::drawSkinned(MeshId meshId, const InstanceData& instance, const BoneMatrix* bones, u32 boneCount, const BoneMatrix* prevBones) {
+    if (!m || !m->inFrame || meshId >= m->meshes.size() || !bones || boneCount == 0) return;
+    m->ensureScene();
+    u64 paletteOffset = 0;
+    const u64 bytes = static_cast<u64>(std::min(boneCount, 64u)) * sizeof(BoneMatrix);
+    u8* cpu = m->device.allocUpload(bytes, kRingAlignment, &paletteOffset);
+    if (!cpu) {
+        m->warnOverflow(bytes);
+        return;
+    }
+    std::memcpy(cpu, bones, bytes);
+    if (prevBones && (m->taa || m->motionBlur) && !m->inOffscreen && !m->sceneResolved) {
+        u64 prevOffset = 0;
+        if (u8* prev = m->device.allocUpload(bytes, kRingAlignment, &prevOffset)) {
+            std::memcpy(prev, prevBones, bytes);
+            m->prevPaletteOffset = static_cast<u32>(prevOffset);
+        } else {
+            m->warnOverflow(bytes);
+        }
+    }
+    m->drawMesh(meshId, &instance, 1, static_cast<u32>(paletteOffset));
+    m->prevPaletteOffset = ~0u;
+}
+
+void Renderer::Impl::drawMesh(MeshId meshId, const InstanceData* instances, u32 count, u32 paletteOffset) {
+    const u64 bytes = static_cast<u64>(count) * sizeof(InstanceData);
+    u64 offset = 0;
+    u8* cpu = device.allocUpload(bytes, kRingAlignment, &offset);
+    if (!cpu) {
+        warnOverflow(bytes);
+        return;
+    }
+    std::memcpy(cpu, instances, bytes);
+
+    const GpuMesh& mesh = meshes[meshId];
+    const bool skinVelocity = mesh.skinned && prevPaletteOffset != ~0u; // a character with last frame's palette: its own motion, drawn with the skin velocity shader
+    if ((taa || motionBlur) && !inOffscreen && !sceneResolved && ((!mesh.skinned && !mesh.blend) || skinVelocity) && velocityDraws.size() < kMaxVelocityDraws) {
+        velocityScratch.clear();
+        for (u32 i = 0; i < count; ++i)
+            if (skinVelocity || (instances[i].flags & kInstancePrev)) velocityScratch.push_back(instances[i]);
+        u64 velOffset = 0;
+        if (!velocityScratch.empty()) {
+            if (u8* dst = device.allocUpload(velocityScratch.size() * sizeof(InstanceData), kRingAlignment, &velOffset)) {
+                std::memcpy(dst, velocityScratch.data(), velocityScratch.size() * sizeof(InstanceData));
+                velocityDraws.push_back({meshId, static_cast<u32>(velOffset), static_cast<u32>(velocityScratch.size()), skinVelocity ? paletteOffset : 0u, skinVelocity ? prevPaletteOffset : 0u});
+            } else {
+                warnOverflow(velocityScratch.size() * sizeof(InstanceData));
+            }
+        }
+    }
+    const f32 boundsScale = mesh.skinned ? DrawList::kSkinnedBoundsScale : 1.0f; // light selection (animation margin)
+    // Per instance (Forward.hlsl transformVertex): the point lights and the reflection probe, picked here rather than in the vertex
+    // shader (a loop over the probe table there doesn't compile on Adreno 6xx Vulkan 1.1 drivers)
+    u64 lightOffset = 0;
+    if (!frameLights.empty() || !frameProbes.empty()) {
+        instancePicks.assign(static_cast<size_t>(count) * kInstancePickBytes, 0xFF);
+        // Reflection probe: the nearest one whose box holds the instance position, cube + 1 (0 = the sky reflection)
+        for (u32 i = 0; i < count; ++i) {
+            u32 best = 0;
+            f32 bestDistance = 3.4e38f;
+            for (const ProbePick& probe : frameProbes) {
+                const Vec3 d = probe.position - instances[i].position;
+                const f32 distance = dot(d, d);
+                if (std::abs(d.x) <= probe.halfExtents.x && std::abs(d.y) <= probe.halfExtents.y && std::abs(d.z) <= probe.halfExtents.z &&
+                    distance < bestDistance) {
+                    bestDistance = distance;
+                    best = probe.cube + 1;
+                }
+            }
+            std::memcpy(&instancePicks[static_cast<size_t>(i) * kInstancePickBytes + kMaxLightsPerObject], &best, sizeof(best));
+        }
+    }
+    if (!frameLights.empty() && !fpActive) { // point lights: pick the most influential lights per instance (Forward+ lists them per cluster instead) (lights touching the bounding sphere, by brightness at the center)
+        struct Pick {
+            f32 score;
+            u32 light;
+        };
+        Pick best[kMaxLightsPerObject];
+        for (u32 i = 0; i < count; ++i) {
+            const InstanceData& inst = instances[i];
+            const Vec3 s = inst.scale;
+            const f32 radius = mesh.bounds.radius * boundsScale * std::max({std::abs(s.x), std::abs(s.y), std::abs(s.z)});
+            const Vec3 center =
+                inst.position + rotate(inst.rotation, Vec3{mesh.bounds.center.x * s.x, mesh.bounds.center.y * s.y, mesh.bounds.center.z * s.z});
+            u32 picked = 0;
+            for (u32 l = 0; l < frameLights.size(); ++l) {
+                const PointLight& light = frameLights[l];
+                const Vec3 d = light.position - center;
+                const f32 dist = std::sqrt(dot(d, d));
+                if (dist > light.range + radius) continue;
+                const f32 near = std::max(dist - radius, 0.0f); // the point closest to the object
+                const f32 score = (light.color.x + light.color.y + light.color.z) * (1.0f - near / light.range) / (near * near + 1.0f);
+                u32 at = picked < lightsPerObject ? picked++ : lightsPerObject;
+                if (at == lightsPerObject) { // full: replace the weakest if this one is stronger
+                    u32 weakest = 0;
+                    for (u32 k = 1; k < picked; ++k)
+                        if (best[k].score < best[weakest].score) weakest = k;
+                    if (best[weakest].score >= score) continue;
+                    at = weakest;
+                }
+                best[at] = {score, l};
+            }
+            for (u32 k = 0; k < picked; ++k) instancePicks[static_cast<size_t>(i) * kInstancePickBytes + k] = static_cast<u8>(best[k].light);
+        }
+    }
+    if (!frameLights.empty() || !frameProbes.empty()) {
+        if (u8* dst = device.allocUpload(instancePicks.size(), kRingAlignment, &lightOffset)) {
+            std::memcpy(dst, instancePicks.data(), instancePicks.size());
+        } else {
+            warnOverflow(instancePicks.size());
+            return;
+        }
+    }
+    if (ssr && !inOffscreen && !sceneResolved && !mesh.skinned && !mesh.blend && normalDraws.size() < kMaxNormalDraws)
+        normalDraws.push_back({meshId, static_cast<u32>(offset), count, static_cast<u32>(lightOffset)}); // SSR normal pass: the same instances again
+    mkrhi::CommandList& cmd = device.cmd();
+    ForwardPush push{device.uploadBufferIndex(), static_cast<u32>(frameOffset), static_cast<u32>(offset),
+                     static_cast<u32>(debugView), static_cast<u32>(lightOffset)};
+    push.paletteOffset = paletteOffset;
+    push.highlight = highlight;
+    if (debugView != DebugView::None) push.surface = kAllSurfaces; // surface shaders are off: draw their meshes where they stand
+    mesh.setBox(push);
+    const bool magicDrawn = mesh.blend && debugView == DebugView::None;
+    const bool twoSided = mesh.doubleSided && !magicDrawn && debugView == DebugView::None;
+    // Water: the scene depth is bound read-only for this draw (like the soft particles) so the shader can color by water depth and draw shoreline foam,
+    // and the scene as it is now is copied first for it to refract (the draws are far to near, so each water mesh sees the ones behind it)
+    const bool waterDepth = magicDrawn && mesh.water && depthTarget && device.depthTextureIndex(depthTarget) != 0;
+    if (waterDepth) {
+        if (sceneChain && !sceneChain->refraction) sceneChain->refraction = device.createRenderTarget(sceneChain->width, sceneChain->height, mkrhi::TargetKind::Hdr);
+        if (sceneChain && sceneChain->refraction) {
+            cmd.copySceneColor(depthTarget, sceneChain->refraction);
+            push.highlight = device.textureIndex(device.renderTargetTexture(sceneChain->refraction)) + 1; // Forward.hlsl waterShade (no look dev highlight on water)
+        }
+        cmd.beginDepthRead(depthTarget);
+        cmd.setViewport(depthViewport[0], depthViewport[1], depthViewport[2], depthViewport[3]);
+        push.debugView = device.depthTextureIndex(depthTarget); // Forward.hlsl waterShade: depth texture (debugView is None for this draw)
+    }
+    if (magicDrawn) cmd.setPipeline(magic);
+    else if (mesh.skinned || twoSided) cmd.setPipeline(scenePipeline(mesh.skinned, twoSided));
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.setVertexBuffer(mesh.vertexBuffer, mesh.stride());
+    cmd.setIndexBuffer(mesh.indexBuffer);
+    cmd.drawIndexed(mesh.indexCount, count);
+    stats.drawCalls += 1;
+    stats.instances += count;
+    if (waterDepth) cmd.endDepthRead(depthTarget);
+    bool surfaceDrawn = false;
+    if (!surfaces.empty() && !magicDrawn && debugView == DebugView::None) { // once more per surface shader in the mesh
+        surfaceIds.clear();
+        for (u16 i : mesh.materials) {
+            const u32 id = materials[i].features >> 16;
+            if (id && std::find(surfaceIds.begin(), surfaceIds.end(), id) == surfaceIds.end()) surfaceIds.push_back(id);
+        }
+        for (u32 id : surfaceIds) {
+            push.surface = id;
+            cmd.setPipeline(surfaces[id - 1]->pipeline[mesh.skinned][twoSided][static_cast<u32>(lighting)]);
+            cmd.pushConstants(&push, sizeof(push));
+            cmd.drawIndexed(mesh.indexCount, count);
+            stats.drawCalls += 1;
+            surfaceDrawn = true;
+        }
+        push.surface = 0;
+    }
+    if (mesh.outline && debugView == DebugView::None) { // outline: the same instances once more with the hull pass
+        cmd.setPipeline(mesh.skinned ? outlineSkin : outline);
+        cmd.pushConstants(&push, sizeof(push));
+        cmd.drawIndexed(mesh.indexCount, count);
+        stats.drawCalls += 1;
+        drawMoved(mesh, push, count, [&](const SurfaceShader& s) { return s.outline[mesh.skinned]; });
+        cmd.setPipeline(scenePipeline());
+    } else if (mesh.skinned || magicDrawn || twoSided || surfaceDrawn) {
+        cmd.setPipeline(scenePipeline());
+    }
+}
+
+void Renderer::drawParticles(const Particle* particles, u32 count) {
+    if (!m || !m->inFrame || !particles || count == 0) return;
+    if (m->debugView == DebugView::Overdraw) { // counted like the meshes: the built-in look shader has that view
+        m->lookScratch.clear();
+        for (u32 i = 0; i < count; ++i) m->lookScratch.push_back(particleLook(particles[i]));
+        drawParticleLooks(m->lookScratch.data(), nullptr, count);
+        return;
+    }
+    m->ensureScene();
+    count = std::min(count, kMaxParticlesPerFrame);
+    const u64 bytes = static_cast<u64>(count) * sizeof(Particle);
+    u64 offset = 0;
+    u8* cpu = m->device.allocUpload(bytes, kRingAlignment, &offset);
+    if (!cpu) {
+        m->warnOverflow(bytes);
+        return;
+    }
+    std::memcpy(cpu, particles, bytes);
+    // Soft particles: only when the scene pass kept its depth and a particle has a fade distance. Otherwise the shader sees
+    // depthTexture 0 and skips the fade (no pass over the upload copy: that memory may be write-combined, slow to read back)
+    bool soft = false;
+    if (m->depthTarget) {
+        for (u32 i = 0; i < count && !soft; ++i) soft = (particles[i].flags >> kParticleSoftShift) != 0;
+    }
+    mkrhi::CommandList& cmd = m->device.cmd();
+    const bool vfxPass = m->openPass == static_cast<i32>(GpuPass::Opaque); // offscreen (lookdev) isn't measured separately
+    if (vfxPass) m->beginPass(GpuPass::Vfx);
+    cmd.setPipeline(m->particles);
+    ForwardPush push{m->device.uploadBufferIndex(), static_cast<u32>(m->frameOffset), static_cast<u32>(offset), 0, 0};
+    if (soft) {
+        cmd.beginDepthRead(m->depthTarget);
+        cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+        cmd.setPipeline(m->particles);
+        push.debugView = m->device.depthTextureIndex(m->depthTarget); // Particle.hlsl: depth texture
+    }
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(6, count);
+    if (soft) cmd.endDepthRead(m->depthTarget);
+    cmd.setPipeline(m->scenePipeline()); // if more 3D is drawn after (drawToTarget etc.)
+    m->stats.drawCalls += 1; // the Vfx section lasts until beginOverlay (UI) (particles are last in DrawList::submit)
+}
+
+u32 particleBits(f32 value) {
+    u32 bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+u32 packDirection(Vec3 d) {
+    const f32 len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    const auto part = [len](f32 v) { return static_cast<u32>(static_cast<i32>(std::lround((len > 0.0f ? v / len : 0.0f) * 511.0f))) & 0x3FFu; };
+    return part(d.x) | part(d.y) << 10 | part(d.z) << 20;
+}
+
+u32 particleLife(f32 life, f32 random) {
+    const auto part = [](f32 v) { return static_cast<u32>(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f); };
+    return part(life) | part(random) << 16;
+}
+
+ParticleLook particleLook(const Particle& p) {
+    ParticleLook look;
+    look.position = p.position;
+    look.size = look.sizeEnd = p.size;
+    look.color = look.colorEnd = p.color;
+    look.rotation = particleBits(p.rotation);
+    look.softness = p.softness;
+    look.flags = p.flags; // kParticleAdditive and the soft fade have the same bits
+    static_assert(kParticleAdditive == kLookAdditive);
+    return look;
+}
+
+bool Renderer::Impl::buildLook(LookShader& s, const mkrhi::ShaderCode& ps) {
+    if (!ps.data || !ps.size) return false;
+    const u8* bytes = static_cast<const u8*>(ps.data);
+    std::vector<u8> code(bytes, bytes + ps.size); // kept: shader hot reload builds from the desc again
+    bool ok = true;
+    for (u32 i = 0; i < 4; ++i) {
+        const bool multiply = i & 1;
+        mkrhi::PipelineDesc d = particleDesc;
+        d.vs = i < 2 ? mkrhi::ShaderCode{g_ParticleLookVS, sizeof(g_ParticleLookVS)} : mkrhi::ShaderCode{g_ParticleGpuVS, sizeof(g_ParticleGpuVS)};
+        d.ps = {code.data(), code.size()};
+        d.premultipliedBlend = !multiply;
+        d.multiplyBlend = multiply;
+        if (!s.pipeline[i]) ok &= static_cast<bool>(s.pipeline[i] = device.createPipeline(d));
+        else ok &= device.recreatePipeline(s.pipeline[i], d);
+        s.desc[i] = d;
+    }
+    s.code = std::move(code); // the descs point at the same bytes
+    return ok;
+}
+
+u32 Renderer::createParticleShader(const mkrhi::ShaderCode& ps) {
+    if (!m || m->lookShaders.size() >= 0xFFFF) return 0;
+    auto s = std::make_unique<Impl::LookShader>();
+    if (!m->buildLook(*s, ps)) {
+        MKRHI_WARN("createParticleShader: pipeline creation failed");
+        return 0;
+    }
+    m->lookShaders.push_back(std::move(s));
+    return static_cast<u32>(m->lookShaders.size() - 1);
+}
+
+bool Renderer::updateParticleShader(u32 shader, const mkrhi::ShaderCode& ps) {
+    return m && shader && shader < m->lookShaders.size() && m->buildLook(*m->lookShaders[shader], ps);
+}
+
+void Renderer::drawParticleLooks(const ParticleLook* looks, const u16* shaders, u32 count) {
+    if (!m || !m->inFrame || !looks || count == 0) return;
+    m->ensureScene();
+    count = std::min(count, kMaxParticleLooksPerFrame);
+    const u64 bytes = static_cast<u64>(count) * sizeof(ParticleLook);
+    u64 offset = 0;
+    u8* cpu = m->device.allocUpload(bytes, kRingAlignment, &offset);
+    if (!cpu) {
+        m->warnOverflow(bytes);
+        return;
+    }
+    std::memcpy(cpu, looks, bytes);
+    bool soft = false; // as in drawParticles
+    if (m->depthTarget)
+        for (u32 i = 0; i < count && !soft; ++i) soft = (looks[i].flags >> kParticleSoftShift) != 0;
+    mkrhi::CommandList& cmd = m->device.cmd();
+    if (m->openPass == static_cast<i32>(GpuPass::Opaque)) m->beginPass(GpuPass::Vfx);
+    if (soft) {
+        cmd.beginDepthRead(m->depthTarget);
+        cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+    }
+    const bool overdraw = m->debugView == DebugView::Overdraw;
+    // One draw per run: the order is the picture
+    const auto kindOf = [&](u32 i) {
+        const u32 shader = shaders && shaders[i] < m->lookShaders.size() ? shaders[i] : 0;
+        return shader * 2 + ((looks[i].flags & kLookMultiply) && !overdraw ? 1u : 0u);
+    };
+    for (u32 first = 0; first < count;) {
+        const u32 kind = kindOf(first);
+        u32 end = first + 1;
+        while (end < count && kindOf(end) == kind) ++end;
+        cmd.setPipeline(m->lookShaders[kind / 2]->pipeline[kind & 1]);
+        ForwardPush push{m->device.uploadBufferIndex(), static_cast<u32>(m->frameOffset), static_cast<u32>(offset), 0, 0};
+        if (soft) push.debugView = m->device.depthTextureIndex(m->depthTarget);
+        push.paletteOffset = first;
+        push.highlight = overdraw ? 1 : 0;
+        cmd.pushConstants(&push, sizeof(push));
+        cmd.draw(6, end - first);
+        m->stats.drawCalls += 1;
+        first = end;
+    }
+    if (soft) cmd.endDepthRead(m->depthTarget);
+    cmd.setPipeline(m->scenePipeline());
+}
+
+bool Renderer::gpuParticlesSupported() const { // before the first frame there is no scene target to ask yet
+    return m && m->gpuParticlesCs && std::string_view(mkrhi::backendName()) != "webgpu" && (!m->mainChain.scene || softParticlesSupported());
+}
+
+u32 Renderer::createGpuParticles(u32 capacity) {
+    if (!gpuParticlesSupported() || !capacity) return 0;
+    Impl::GpuParticleBuffer b;
+    b.capacity = std::min(capacity, kMaxGpuParticles);
+    b.state = m->device.createStorageBuffer(static_cast<u64>(b.capacity) * kGpuParticleBytes); // zeros: every slot empty
+    if (!b.state) return 0;
+    ++m->gpuParticlesAlive;
+    for (size_t i = 0; i < m->gpuParticles.size(); ++i)
+        if (!m->gpuParticles[i].capacity) {
+            m->gpuParticles[i] = b;
+            return static_cast<u32>(i + 1);
+        }
+    m->gpuParticles.push_back(b);
+    return static_cast<u32>(m->gpuParticles.size());
+}
+
+void Renderer::destroyGpuParticles(u32 buffer) {
+    if (!m || !buffer || buffer > m->gpuParticles.size() || !m->gpuParticles[buffer - 1].capacity) return;
+    m->device.destroyBuffer(m->gpuParticles[buffer - 1].state);
+    m->gpuParticles[buffer - 1] = {};
+    --m->gpuParticlesAlive;
+}
+
+void Renderer::drawGpuParticles(const GpuParticlesDraw* draws, u32 count) {
+    if (!m || !m->inFrame || !draws || !count || !m->depthTarget || !gpuParticlesSupported()) return;
+    m->ensureScene();
+    struct Ready {
+        const Impl::GpuParticleBuffer* buffer;
+        const GpuParticlesDraw* draw;
+        u32 offset;
+        bool step;
+    };
+    std::vector<Ready> ready;
+    const u32 depth = m->device.depthTextureIndex(m->depthTarget);
+    for (u32 i = 0; i < count; ++i) {
+        const GpuParticlesDraw& d = draws[i];
+        if (!d.buffer || d.buffer > m->gpuParticles.size() || !m->gpuParticles[d.buffer - 1].capacity) continue;
+        Impl::GpuParticleBuffer& b = m->gpuParticles[d.buffer - 1];
+        u64 offset = 0;
+        u8* cpu = m->device.allocUpload(sizeof(GpuParticles), kRingAlignment, &offset);
+        if (!cpu) {
+            m->warnOverflow(sizeof(GpuParticles));
+            break;
+        }
+        GpuParticles e = d.emitter;
+        e.capacity = b.capacity;
+        e.births = std::min(e.births, b.capacity);
+        std::memcpy(cpu, &e, sizeof(e));
+        const bool step = b.stepped != m->gpuFrame && (e.dt > 0.0f || e.births || (e.state & kGpuParticlesReset)); // the second view draws what the first one moved
+        b.stepped = m->gpuFrame;
+        ready.push_back({&b, &d, static_cast<u32>(offset), step});
+    }
+    if (ready.empty()) return;
+    mkrhi::CommandList& cmd = m->device.cmd();
+    if (m->openPass == static_cast<i32>(GpuPass::Opaque)) m->beginPass(GpuPass::Vfx);
+    cmd.beginDepthRead(m->depthTarget);
+    bool stepped = false;
+    for (const Ready& r : ready) {
+        if (!r.step) continue;
+        cmd.bufferBarrier(r.buffer->state, mkrhi::BufferState::ShaderRead, mkrhi::BufferState::UnorderedAccess);
+        cmd.setPipeline(m->gpuParticlesCs);
+        GpuPush push;
+        push.ring = m->device.uploadBufferIndex();
+        push.frameOffset = static_cast<u32>(m->frameOffset);
+        push.emitter = r.offset;
+        push.state = m->device.storageBufferIndex(r.buffer->state);
+        push.depthTexture = depth;
+        std::copy(m->depthViewport, m->depthViewport + 4, push.viewport);
+        cmd.pushConstants(&push, sizeof(push));
+        cmd.dispatch((r.buffer->capacity + 63) / 64, 1, 1);
+        cmd.bufferBarrier(r.buffer->state, mkrhi::BufferState::UnorderedAccess, mkrhi::BufferState::ShaderRead);
+        stepped = true;
+    }
+    if (stepped) cmd.resumeDepthRead(m->depthTarget);
+    cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+    const bool overdraw = m->debugView == DebugView::Overdraw;
+    for (const Ready& r : ready) {
+        const u32 shader = r.draw->shader < m->lookShaders.size() ? r.draw->shader : 0;
+        cmd.setPipeline(m->lookShaders[shader]->pipeline[2 + ((r.draw->emitter.look & kLookMultiply) && !overdraw ? 1 : 0)]);
+        ForwardPush push{m->device.uploadBufferIndex(), static_cast<u32>(m->frameOffset), r.offset, 0, 0};
+        push.debugView = depth;
+        push.paletteOffset = m->device.bufferIndex(r.buffer->state);
+        push.highlight = overdraw ? 1 : 0;
+        cmd.pushConstants(&push, sizeof(push));
+        cmd.draw(6, r.buffer->capacity);
+        m->stats.drawCalls += 1;
+    }
+    cmd.endDepthRead(m->depthTarget);
+    cmd.setPipeline(m->scenePipeline());
+}
+
+void Renderer::setSoftParticles(bool enabled) {
+    if (m) m->softParticles = enabled;
+}
+
+void Renderer::setDecals(bool enabled) {
+    if (m) m->decals = enabled;
+}
+
+bool Renderer::decalsSupported() const { return softParticlesSupported(); }
+
+void Renderer::drawDecals(const Decal* decals, u32 count) {
+    if (!m || !m->inFrame || !m->decals || !m->depthTarget || !decals || count == 0) return;
+    m->ensureScene();
+    count = std::min(count, kMaxDecalsPerFrame);
+    const u64 bytes = static_cast<u64>(count) * sizeof(Decal);
+    u64 offset = 0;
+    u8* cpu = m->device.allocUpload(bytes, kRingAlignment, &offset);
+    if (!cpu) {
+        m->warnOverflow(bytes);
+        return;
+    }
+    std::memcpy(cpu, decals, bytes);
+    mkrhi::CommandList& cmd = m->device.cmd();
+    if (m->openPass == static_cast<i32>(GpuPass::Opaque)) m->beginPass(GpuPass::Vfx);
+    cmd.beginDepthRead(m->depthTarget);
+    cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+    cmd.setPipeline(m->decalPipe);
+    ForwardPush push{m->device.uploadBufferIndex(), static_cast<u32>(m->frameOffset), static_cast<u32>(offset), 0, 0};
+    push.debugView = m->device.depthTextureIndex(m->depthTarget); // Decal.hlsl: depth texture
+    for (u32 i = 0; i < 4; ++i) push.boxCenter[i] = m->depthViewport[i];  // Decal.hlsl: viewport rect
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(36, count);
+    cmd.endDepthRead(m->depthTarget);
+    cmd.setPipeline(m->scenePipeline());
+    m->stats.drawCalls += 1;
+}
+
+void Renderer::setMotionBlur(bool enabled, f32 shutter, f32 maxBlurPx) {
+    if (!m) return;
+    m->motionBlur = enabled;
+    m->mbShutter = std::clamp(shutter, 0.0f, 2.0f);
+    m->mbMaxPx = std::clamp(maxBlurPx, 2.0f, 64.0f);
+}
+
+bool Renderer::motionBlurSupported() const { return softParticlesSupported(); }
+
+void Renderer::setScreenSpaceReflections(bool enabled, f32 intensity, f32 maxDistance, f32 maxRoughness) {
+    if (!m) return;
+    m->ssr = enabled;
+    m->ssrIntensity = std::clamp(intensity, 0.0f, 2.0f);
+    m->ssrDistance = std::clamp(maxDistance, 2.0f, 100.0f);
+    m->ssrRoughMax = std::clamp(maxRoughness, 0.05f, 1.0f);
+}
+
+bool Renderer::screenSpaceReflectionsSupported() const { return softParticlesSupported(); }
+
+void Renderer::setShadowCache(bool enabled) {
+    if (!m) return;
+    m->shadowCache = enabled;
+    if (!enabled) m->sunShadowKey = m->localShadowKey = 0; // the atlases may be drawn over while it is off
+}
+
+u32 Renderer::shadowCacheHits() const { return m ? m->shadowFramesSkipped : 0; }
+
+void Renderer::setDepthOfField(bool enabled, f32 focusDistance, f32 maxBlurPx, f32 sharpZone) {
+    if (!m) return;
+    m->dof = enabled;
+    m->dofFocus = std::clamp(focusDistance, 0.1f, 10000.0f);
+    m->dofBlur = std::clamp(maxBlurPx, 1.0f, 24.0f);
+    m->dofSharp = std::clamp(sharpZone, 0.0f, 0.9f);
+}
+
+bool Renderer::depthOfFieldSupported() const { return softParticlesSupported(); }
+
+void Renderer::setTaa(bool enabled, f32 feedback) {
+    if (!m) return;
+    if (m->taa && !enabled) m->taaHistoryValid = false;
+    if (!m->taa && enabled) m->taaFrame = 0; // the same jitter sequence every time it is switched on
+    m->taa = enabled;
+    m->taaFeedback = std::clamp(feedback, 0.0f, 0.98f);
+}
+
+bool Renderer::taaSupported() const { return softParticlesSupported(); }
+
+void Renderer::setAmbientOcclusion(bool enabled, f32 radius, f32 strength, u32 samples, bool gtao) {
+    if (!m) return;
+    m->ssaoGtaoOn = gtao;
+    m->ssao = enabled;
+    m->ssaoRadius = std::clamp(radius, 0.05f, 10.0f);
+    m->ssaoStrength = std::clamp(strength, 0.0f, 4.0f);
+    m->ssaoSamples = std::clamp(samples, 4u, 16u);
+}
+
+bool Renderer::ambientOcclusionSupported() const { return softParticlesSupported(); }
+
+// Four fullscreen draws: occlusion at half resolution into target 0, a blur along x into 1, along y back into 0, then a multiply into the scene.
+// The depth is read-only from beginDepthRead until endDepthRead, so the half resolution passes (other targets) can sample it
+void Renderer::drawAmbientOcclusion() {
+    if (!m || !m->inFrame || !m->ssao || m->ssaoStrength <= 0.0f || !m->depthTarget || m->depthTarget.id != m->mainChain.scene.id) return;
+    m->ensureScene();
+    Impl::PostChain& chain = m->mainChain;
+    const u32 w = std::max(1u, chain.width >> 1), h = std::max(1u, chain.height >> 1);
+    if (!m->ssaoTarget[0]) { // created inside the frame like the bloom chain
+        for (mkrhi::RenderTarget& t : m->ssaoTarget) t = m->device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+        m->ssaoSize[0] = w, m->ssaoSize[1] = h;
+    }
+    if (!m->ssaoTarget[0] || !m->ssaoTarget[1]) return;
+    mkrhi::CommandList& cmd = m->device.cmd();
+    SsaoPush push;
+    push.ring = m->device.uploadBufferIndex();
+    push.frameOffset = static_cast<u32>(m->frameOffset);
+    push.depthTexture = m->device.depthTextureIndex(m->depthTarget);
+    for (u32 i = 0; i < 4; ++i) push.viewport[i] = m->depthViewport[i];
+    push.params[0] = m->ssaoRadius, push.params[1] = m->ssaoStrength, push.params[2] = 0.1f, push.params[3] = static_cast<f32>(m->ssaoSamples);
+    push.aoSize[0] = static_cast<f32>(m->ssaoSize[0]), push.aoSize[1] = static_cast<f32>(m->ssaoSize[1]);
+    const u32 texture[2] = {m->device.textureIndex(m->device.renderTargetTexture(m->ssaoTarget[0])),
+                            m->device.textureIndex(m->device.renderTargetTexture(m->ssaoTarget[1]))};
+
+    cmd.beginDepthRead(m->depthTarget);
+    const auto pass = [&](u32 target, mkrhi::Pipeline pipeline, u32 source, f32 dirX, f32 dirY) {
+        cmd.beginTarget(m->ssaoTarget[target], nullptr, 0.0f);
+        cmd.setViewport(0.0f, 0.0f, push.aoSize[0], push.aoSize[1]);
+        cmd.setPipeline(pipeline);
+        push.source = source;
+        push.blurDir[0] = dirX, push.blurDir[1] = dirY;
+        if (source) cmd.useTextures({source});
+        cmd.pushConstants(&push, sizeof(push));
+        cmd.draw(3, 1);
+        cmd.endTarget(m->ssaoTarget[target]);
+    };
+    pass(0, m->ssaoGtaoOn && m->ssaoGtao ? m->ssaoGtao : m->ssaoAo, 0, 0.0f, 0.0f);
+    pass(1, m->ssaoBlur, texture[0], 1.0f, 0.0f);
+    pass(0, m->ssaoBlur, texture[1], 0.0f, 1.0f);
+    cmd.endDepthRead(m->depthTarget);
+    cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+    cmd.setPipeline(m->ssaoComposite);
+    push.source = texture[0];
+    cmd.useTextures({texture[0]});
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(3, 1);
+    cmd.setPipeline(m->scenePipeline());
+    m->stats.drawCalls += 4;
+}
+
+void Renderer::drawDistortions(const Distortion* distortions, u32 count) {
+    if (!m || !m->inFrame || m->sceneResolved || !distortions) return; // the main view only: offscreen views draw after resolveScene
+    for (u32 i = 0; i < count && m->distortions.size() < kMaxDistortionsPerFrame; ++i) m->distortions.push_back(distortions[i]);
+}
+
+void Renderer::setLightShafts(bool enabled, f32 intensity, f32 length) {
+    if (!m) return;
+    m->shafts = enabled;
+    m->shaftIntensity = std::clamp(intensity, 0.0f, 4.0f);
+    m->shaftLength = std::clamp(length, 0.1f, 1.0f);
+}
+
+bool Renderer::lightShaftsSupported() const { return softParticlesSupported(); }
+
+// The sun's screen position comes from the view-projection of the direction alone (a point at infinity), so it works with the sun far off screen. A sun behind
+// the camera (direction · forward <= 0) or far outside the screen gives no shafts
+void Renderer::drawLightShafts() {
+    if (!m || !m->inFrame || !m->shafts || m->shaftIntensity <= 0.0f || !m->depthTarget || m->depthTarget.id != m->mainChain.scene.id) return;
+    const f32 (*vp)[4] = m->sceneParams.viewProj.m;
+    const Vec3 d = normalize(m->sceneParams.sunDirection);
+    const f32 cw = d.x * vp[0][3] + d.y * vp[1][3] + d.z * vp[2][3];
+    const f32 cx = d.x * vp[0][0] + d.y * vp[1][0] + d.z * vp[2][0];
+    const f32 cy = d.x * vp[0][1] + d.y * vp[1][1] + d.z * vp[2][1];
+    const f32 forward = cw / std::max(1e-6f, std::sqrt(vp[0][3] * vp[0][3] + vp[1][3] * vp[1][3] + vp[2][3] * vp[2][3]));
+    if (cw <= 1e-4f || forward <= 0.05f) return;
+    const f32 sunX = cx / cw * 0.5f + 0.5f, sunY = 0.5f - cy / cw * 0.5f;
+    const f32 outside = std::max({-sunX, sunX - 1.0f, -sunY, sunY - 1.0f, 0.0f}); // how far outside the screen, in screen sizes
+    const f32 fade = std::clamp(1.0f - outside / 0.75f, 0.0f, 1.0f) * std::clamp(forward / 0.3f, 0.0f, 1.0f);
+    if (fade <= 0.0f) return;
+    m->ensureScene();
+    Impl::PostChain& chain = m->mainChain;
+    const u32 w = std::max(1u, chain.width >> 2), h = std::max(1u, chain.height >> 2);
+    if (!m->shaftTarget) { // created inside the frame like the bloom chain
+        m->shaftTarget = m->device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+        m->shaftSize[0] = w, m->shaftSize[1] = h;
+    }
+    if (!m->shaftTarget) return;
+    mkrhi::CommandList& cmd = m->device.cmd();
+    ShaftPush push;
+    push.ring = m->device.uploadBufferIndex();
+    push.frameOffset = static_cast<u32>(m->frameOffset);
+    push.depthTexture = m->device.depthTextureIndex(m->depthTarget);
+    for (u32 i = 0; i < 4; ++i) push.viewport[i] = m->depthViewport[i];
+    push.params[0] = sunX, push.params[1] = sunY, push.params[2] = m->shaftIntensity, push.params[3] = m->shaftLength;
+    push.targetSize[0] = static_cast<f32>(m->shaftSize[0]), push.targetSize[1] = static_cast<f32>(m->shaftSize[1]);
+    push.fade[0] = fade;
+
+    cmd.beginDepthRead(m->depthTarget);
+    cmd.beginTarget(m->shaftTarget, nullptr, 0.0f);
+    cmd.setViewport(0.0f, 0.0f, push.targetSize[0], push.targetSize[1]);
+    cmd.setPipeline(m->shaftMarch);
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(3, 1);
+    cmd.endTarget(m->shaftTarget);
+    // The composite reads the depth too (depth-aware upsampling): endDepthRead rebinds the scene, a second beginDepthRead makes the depth readable again
+    cmd.endDepthRead(m->depthTarget);
+    cmd.beginDepthRead(m->depthTarget);
+    cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+    cmd.setPipeline(m->shaftComposite);
+    push.source = m->device.textureIndex(m->device.renderTargetTexture(m->shaftTarget));
+    cmd.useTextures({push.source});
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(3, 1);
+    cmd.endDepthRead(m->depthTarget);
+    cmd.setPipeline(m->scenePipeline());
+    m->stats.drawCalls += 2;
+}
+
+void Renderer::setVolumetricFog(bool enabled, f32 density, f32 anisotropy, f32 maxDistance, f32 heightFalloff, f32 ambient, f32 intensity, f32 baseHeight) {
+    if (!m) return;
+    m->volFog = enabled;
+    m->volFogParams[0] = std::clamp(density, 0.0f, 2.0f);
+    m->volFogParams[1] = std::clamp(anisotropy, -0.95f, 0.95f);
+    m->volFogParams[2] = std::clamp(maxDistance, 4.0f, 2000.0f);
+    m->volFogParams[3] = std::clamp(heightFalloff, 0.0f, 4.0f);
+    m->volFogParams[4] = std::clamp(ambient, 0.0f, 4.0f);
+    m->volFogParams[5] = baseHeight;
+    m->volFogParams[6] = std::clamp(intensity, 0.0f, 4.0f);
+}
+
+bool Renderer::volumetricFogSupported() const { return softParticlesSupported() && m && m->fogCs && m->fogApply; }
+
+// The composite of the volume the compute march wrote before the scene pass: scene * transmittance + scatter at each pixel's depth
+void Renderer::drawVolumetricFog() {
+    if (!m || !m->inFrame || !m->volFogDispatched || !m->volFogAtlas || !m->depthTarget || m->depthTarget.id != m->mainChain.scene.id) return;
+    m->ensureScene();
+    mkrhi::CommandList& cmd = m->device.cmd();
+    FogPush push;
+    push.ring = m->device.uploadBufferIndex();
+    push.frameOffset = static_cast<u32>(m->frameOffset);
+    push.atlas = m->device.textureIndex(m->volFogAtlas);
+    push.depthTexture = m->device.depthTextureIndex(m->depthTarget);
+    for (u32 i = 0; i < 4; ++i) push.viewport[i] = m->depthViewport[i];
+    for (u32 i = 0; i < 4; ++i) push.params[i] = m->volFogParams[i];
+    for (u32 i = 0; i < 4; ++i) push.params2[i] = m->volFogParams[4 + i];
+    cmd.beginDepthRead(m->depthTarget);
+    cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+    cmd.setPipeline(m->fogApply);
+    cmd.useTextures({push.atlas});
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(3, 1);
+    cmd.endDepthRead(m->depthTarget);
+    cmd.setPipeline(m->scenePipeline());
+    m->stats.drawCalls += 1;
+}
+
+void Renderer::setEdgeOutline(bool enabled, f32 widthPx, f32 threshold, Vec3 color, f32 opacity) {
+    if (!m) return;
+    m->edge = enabled;
+    m->edgeWidth = std::clamp(widthPx, 1.0f, 4.0f);
+    m->edgeThreshold = std::clamp(threshold, 0.05f, 4.0f);
+    m->edgeColor = color;
+    m->edgeOpacity = std::clamp(opacity, 0.0f, 1.0f);
+}
+
+bool Renderer::edgeOutlineSupported() const { return softParticlesSupported(); }
+
+void Renderer::setHatching(bool enabled, f32 spacingPx, f32 strength, f32 threshold) {
+    if (!m) return;
+    m->hatchSpacing = std::clamp(spacingPx, 2.0f, 32.0f);
+    m->hatchStrength = enabled ? std::clamp(strength, 0.0f, 1.0f) : 0.0f;
+    m->hatchThreshold = std::clamp(threshold, 0.02f, 1.0f);
+}
+
+void Renderer::setContactShadows(bool enabled, f32 length, f32 strength, u32 steps, f32 thickness) {
+    if (!m) return;
+    m->contact = enabled;
+    m->contactLength = std::clamp(length, 0.05f, 4.0f);
+    m->contactStrength = std::clamp(strength, 0.0f, 1.0f);
+    m->contactSteps = std::clamp(steps, 2u, 32u);
+    m->contactThickness = std::clamp(thickness, 0.02f, 4.0f);
+}
+
+bool Renderer::contactShadowsSupported() const { return softParticlesSupported(); }
+
+void Renderer::drawContactShadows() {
+    if (!m || !m->inFrame || !m->contact || m->contactStrength <= 0.0f || !m->depthTarget || m->depthTarget.id != m->mainChain.scene.id) return;
+    m->ensureScene();
+    mkrhi::CommandList& cmd = m->device.cmd();
+    ContactPush push;
+    push.ring = m->device.uploadBufferIndex();
+    push.frameOffset = static_cast<u32>(m->frameOffset);
+    push.depthTexture = m->device.depthTextureIndex(m->depthTarget);
+    push.steps = m->contactSteps;
+    for (u32 i = 0; i < 4; ++i) push.viewport[i] = m->depthViewport[i];
+    push.params[0] = m->contactLength, push.params[1] = m->contactStrength, push.params[2] = m->contactThickness;
+    // Half resolution: march into the AO's targets (the AO has already been composited by now, so they are free), blur depth-aware, multiply into the scene
+    Impl::PostChain& chain = m->mainChain;
+    const u32 w = std::max(1u, chain.width >> 1), h = std::max(1u, chain.height >> 1);
+    if (m->contactHalf && m->ssaoBlur && m->ssaoComposite) {
+        if (!m->ssaoTarget[0] || m->ssaoSize[0] != w || m->ssaoSize[1] != h) {
+            for (mkrhi::RenderTarget& t : m->ssaoTarget) {
+                if (t) m->device.destroyRenderTarget(t);
+                t = m->device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+            }
+            m->ssaoSize[0] = w, m->ssaoSize[1] = h;
+        }
+        if (m->ssaoTarget[0] && m->ssaoTarget[1]) {
+            SsaoPush blur;
+            blur.ring = push.ring;
+            blur.frameOffset = push.frameOffset;
+            blur.depthTexture = push.depthTexture;
+            for (u32 i = 0; i < 4; ++i) blur.viewport[i] = push.viewport[i];
+            blur.aoSize[0] = static_cast<f32>(w), blur.aoSize[1] = static_cast<f32>(h);
+            const u32 texture[2] = {m->device.textureIndex(m->device.renderTargetTexture(m->ssaoTarget[0])),
+                                    m->device.textureIndex(m->device.renderTargetTexture(m->ssaoTarget[1]))};
+            cmd.beginDepthRead(m->depthTarget);
+            cmd.beginTarget(m->ssaoTarget[0], nullptr, 0.0f);
+            cmd.setViewport(0.0f, 0.0f, blur.aoSize[0], blur.aoSize[1]);
+            cmd.setPipeline(m->contactHalf);
+            cmd.pushConstants(&push, sizeof(push));
+            cmd.draw(3, 1);
+            cmd.endTarget(m->ssaoTarget[0]);
+            const auto pass = [&](u32 target, u32 source, f32 dirX, f32 dirY) {
+                cmd.beginTarget(m->ssaoTarget[target], nullptr, 0.0f);
+                cmd.setViewport(0.0f, 0.0f, blur.aoSize[0], blur.aoSize[1]);
+                cmd.setPipeline(m->ssaoBlur);
+                blur.source = source;
+                blur.blurDir[0] = dirX, blur.blurDir[1] = dirY;
+                cmd.useTextures({source});
+                cmd.pushConstants(&blur, sizeof(blur));
+                cmd.draw(3, 1);
+                cmd.endTarget(m->ssaoTarget[target]);
+            };
+            pass(1, texture[0], 1.0f, 0.0f);
+            pass(0, texture[1], 0.0f, 1.0f);
+            cmd.endDepthRead(m->depthTarget);
+            cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+            cmd.setPipeline(m->ssaoComposite);
+            blur.source = texture[0];
+            cmd.useTextures({texture[0]});
+            cmd.pushConstants(&blur, sizeof(blur));
+            cmd.draw(3, 1);
+            cmd.setPipeline(m->scenePipeline());
+            m->stats.drawCalls += 4;
+            return;
+        }
+    }
+    cmd.beginDepthRead(m->depthTarget);
+    cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+    cmd.setPipeline(m->contactPipe);
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(3, 1);
+    cmd.endDepthRead(m->depthTarget);
+    cmd.setPipeline(m->scenePipeline());
+    m->stats.drawCalls += 1;
+}
+
+void Renderer::drawEdgeOutline() {
+    if (!m || !m->inFrame || !m->edge || m->edgeOpacity <= 0.0f || !m->depthTarget || m->depthTarget.id != m->mainChain.scene.id) return;
+    m->ensureScene();
+    mkrhi::CommandList& cmd = m->device.cmd();
+    OutlinePush push;
+    push.ring = m->device.uploadBufferIndex();
+    push.frameOffset = static_cast<u32>(m->frameOffset);
+    push.depthTexture = m->device.depthTextureIndex(m->depthTarget);
+    for (u32 i = 0; i < 4; ++i) push.viewport[i] = m->depthViewport[i];
+    push.color[0] = m->edgeColor.x, push.color[1] = m->edgeColor.y, push.color[2] = m->edgeColor.z, push.color[3] = m->edgeOpacity;
+    push.params[0] = m->edgeWidth, push.params[1] = m->edgeThreshold;
+    cmd.beginDepthRead(m->depthTarget);
+    cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
+    cmd.setPipeline(m->edgePipe);
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.draw(3, 1);
+    cmd.endDepthRead(m->depthTarget);
+    cmd.setPipeline(m->scenePipeline());
+    m->stats.drawCalls += 1;
+}
+
+bool Renderer::softParticlesSupported() const { return m && m->device.depthTextureIndex(m->mainChain.scene) != 0; }
+
+void Renderer::drawSprites(const Sprite* sprites, u32 count) {
+    if (!m || !m->inFrame || !sprites || count == 0) return;
+    m->ensureScene();
+    count = std::min(count, kMaxSpritesPerFrame);
+    const u64 bytes = static_cast<u64>(count) * sizeof(Sprite);
+    u64 offset = 0;
+    u8* cpu = m->device.allocUpload(bytes, kRingAlignment, &offset);
+    if (!cpu) {
+        m->warnOverflow(bytes);
+        return;
+    }
+    std::memcpy(cpu, sprites, bytes);
+    mkrhi::CommandList& cmd = m->device.cmd();
+    if (m->openPass == static_cast<i32>(GpuPass::Opaque)) m->beginPass(GpuPass::Vfx);
+    cmd.setPipeline(m->sprites);
+    ForwardPush push{m->device.uploadBufferIndex(), static_cast<u32>(m->frameOffset), static_cast<u32>(offset), 0, 0};
+    if (m->device.readsEveryTexture()) {
+        cmd.pushConstants(&push, sizeof(push));
+        cmd.draw(6, count);
+        m->stats.drawCalls += 1;
+    } else {
+        // WebGPU reads only pooled textures (square, power of two) and the two 2D textures useTextures names: sprite pictures are
+        // mostly neither, so draw runs of sprites (in their back-to-front order) that read at most two textures, naming them
+        for (u32 start = 0; start < count;) {
+            u32 textures[2] = {kNoTexture, kNoTexture}, used = 0, end = start;
+            for (; end < count; ++end) {
+                const u32 t = sprites[end].texture;
+                if (t == textures[0] || t == textures[1]) continue;
+                if (used == 2) break;
+                textures[used++] = t;
+            }
+            cmd.useTextures(textures, used);
+            push.instanceOffset = static_cast<u32>(offset + static_cast<u64>(start) * sizeof(Sprite));
+            cmd.pushConstants(&push, sizeof(push));
+            cmd.draw(6, end - start);
+            m->stats.drawCalls += 1;
+            start = end;
+        }
+        cmd.useTextures(m->sceneTextures.data(), static_cast<u32>(m->sceneTextures.size())); // the scene's again for later 3D
+    }
+    cmd.setPipeline(m->scenePipeline());
+}
+
+void Renderer::beginOverlay() {
+    if (!m || !m->inFrame) return;
+    m->ensureScene();
+    m->resolveScene();
+    updateProbeGi(); // after the main view is resolved: small offscreen renders and a compute pass
+    m->overlayBegun = true;
+    m->device.cmd().beginOverlay();
+    m->beginPass(GpuPass::Ui); // UI + debug UI
+}
+
+void Renderer::updateUiAtlas(UiAtlas atlas, u32 x, u32 y, u32 w, u32 h, const u8* pixels) {
+    if (!m || w == 0 || h == 0 || x + w > kUiAtlasSize || y + h > kUiAtlasSize) return;
+    const u32 bpp = atlas == UiAtlas::Glyphs ? 1u : 4u;
+    // Large regions are split into row batches (so they fit in the frame upload ring)
+    const u32 rowsPerPiece = std::max(1u, static_cast<u32>((1u << 20) / (w * bpp)));
+    for (u32 row = 0; row < h; row += rowsPerPiece) {
+        Impl::TextureUpload u;
+        u.texture = m->uiAtlas[static_cast<u32>(atlas)];
+        u.bpp = bpp;
+        u.x = x;
+        u.y = y + row;
+        u.w = w;
+        u.h = std::min(rowsPerPiece, h - row);
+        u.pixels.assign(pixels + static_cast<size_t>(row) * w * bpp, pixels + static_cast<size_t>(row + u.h) * w * bpp);
+        m->uploads.push_back(std::move(u));
+    }
+}
+
+void Renderer::drawUi(const UiQuad* quads, u32 count) {
+    if (!m || !m->inFrame) return;
+    m->ensureScene();
+    m->resolveScene();
+    m->flushUploads(); // copies unbind the draw target: the overlay is rebound below
+    if (count == 0) return;
+    const u64 bytes = static_cast<u64>(count) * sizeof(UiQuad);
+    u64 offset = 0;
+    u8* cpu = m->device.allocUpload(bytes, kRingAlignment, &offset);
+    if (!cpu) {
+        m->warnOverflow(bytes);
+        return;
+    }
+    std::memcpy(cpu, quads, bytes);
+    mkrhi::CommandList& cmd = m->device.cmd();
+    cmd.beginOverlay();
+    cmd.setViewport(0.0f, 0.0f, static_cast<f32>(width()), static_cast<f32>(height()));
+    UiPush push;
+    push.screenSize[0] = static_cast<f32>(width());
+    push.screenSize[1] = static_cast<f32>(height());
+    push.ring = m->device.uploadBufferIndex();
+    push.quadOffset = static_cast<u32>(offset);
+    push.glyphAtlas = m->device.textureIndex(m->uiAtlas[0]);
+    push.imageAtlas = m->device.textureIndex(m->uiAtlas[1]);
+    // Runs of quads with the same blend. The whole list stays bound: masks are named by their place in it
+    for (u32 start = 0; start < count;) {
+        const u32 blend = quads[start].flags & kUiBlendMask;
+        u32 end = start + 1;
+        while (end < count && (quads[end].flags & kUiBlendMask) == blend) ++end;
+        cmd.setPipeline(blend & kUiInvert ? m->uiInvert : blend == kUiAdd ? m->uiAdd : blend == kUiMultiply ? m->uiMultiply : blend == kUiScreen ? m->uiScreen : m->ui);
+        cmd.useTextures({push.glyphAtlas, push.imageAtlas});
+        push.firstQuad = start;
+        cmd.pushConstants(&push, sizeof(push));
+        cmd.draw(6, end - start);
+        m->stats.drawCalls += 1;
+        start = end;
+    }
+}
+
+void Renderer::waitIdle() {
+    if (m) m->device.waitIdle();
+}
+
+mkrhi::Device& Renderer::device() { return m->device; }
+
+u32 Renderer::width() const { return m ? m->device.width() : 0; }
+u32 Renderer::height() const { return m ? m->device.height() : 0; }
+
+void Renderer::endFrame() {
+    if (!m || !m->inFrame) return;
+    m->ensureScene(); // clears even frames where nothing was drawn
+    m->resolveScene();
+    if (!m->overlayBegun) updateProbeGi(); // a frame without an overlay (no UI drawn)
+    m->endPass();
+    if (m->captureOut) {
+        mkrhi::Capture capture;
+        capture.source = m->captureSource;
+        m->device.endFrame(m->vsync, &capture);
+        m->captureOut->width = capture.width;
+        m->captureOut->height = capture.height;
+        m->captureOut->rgba = std::move(capture.rgba);
+        m->captureOut = nullptr;
+    } else if (!m->captureFn) {
+        if (!m->pixelRequest.pending) {
+            m->device.endFrame(m->vsync);
+        } else { // the HDR scene color and the final pixel (waits for the GPU, so only while the user picks)
+            const Impl::PixelRequest request = m->pixelRequest;
+            m->pixelRequest.pending = false;
+            const bool offscreen = request.target && request.target.id < m->offscreen.size() && m->offscreen[request.target.id].output.id == request.target.id;
+            if (request.target && !offscreen) {
+                m->device.endFrame(m->vsync);
+            } else {
+                const Impl::PostChain& chain = offscreen ? m->offscreen[request.target.id].chain : m->mainChain;
+                const f32 scale = chain.sampleScale;
+                mkrhi::PixelRead reads[2];
+                reads[0].source = chain.scene;
+                reads[0].x = std::min(static_cast<u32>(static_cast<f32>(request.x) * scale), chain.width ? chain.width - 1 : 0);
+                reads[0].y = std::min(static_cast<u32>(static_cast<f32>(request.y) * scale), chain.height ? chain.height - 1 : 0);
+                reads[1].source = request.target; // none = the back buffer
+                reads[1].x = request.x;
+                reads[1].y = request.y;
+                m->device.endFrame(m->vsync, nullptr, reads, 2);
+                PixelInspect& out = m->pixel;
+                out = {};
+                out.x = request.x;
+                out.y = request.y;
+                if (reads[0].valid && reads[1].valid) {
+                    const u32 packed = reads[0].texel[0] | reads[0].texel[1] << 8 | reads[0].texel[2] << 16 | static_cast<u32>(reads[0].texel[3]) << 24;
+                    unpackR11G11B10F(packed, out.linear);
+                    out.exposure = chain.exposureScale;
+                    std::memcpy(out.srgb, reads[1].texel, 3);
+                    out.valid = true;
+                }
+            }
+        }
+    } else {
+        mkrhi::Capture capture;
+        m->device.endFrame(m->vsync, &capture);
+        Image image;
+        image.width = capture.width;
+        image.height = capture.height;
+        image.rgba = std::move(capture.rgba);
+        const CaptureFn fn = m->captureFn;
+        m->captureFn = nullptr;
+        fn(image, m->captureUser);
+    }
+    m->inFrame = false;
+    m->restoreQuality();
+}
+
+void Renderer::setVsync(bool enabled) {
+    if (m) m->vsync = enabled;
+}
+bool Renderer::vsync() const { return m && m->vsync; }
+void Renderer::requestCapture(CaptureFn fn, void* user) {
+    if (!m) return;
+    m->captureFn = fn;
+    m->captureUser = user;
+}
+void Renderer::parallelFor(u32 count, u32 minChunk, const std::function<void(u32 begin, u32 end)>& body) const {
+    if (m && m->parallelFor) m->parallelFor(count, minChunk, body);
+    else if (count) body(0, count);
+}
+void unpackR11G11B10F(u32 packed, f32 out[3]) {
+    // 5-bit exponent (bias 15), 6-bit mantissa for red and green, 5-bit for blue. Exponent 0 is denormal, 31 is infinity/NaN
+    const auto decode = [](u32 bits, u32 mantissaBits) {
+        const u32 exponent = bits >> mantissaBits, mantissa = bits & ((1u << mantissaBits) - 1u);
+        const f32 scale = static_cast<f32>(1u << mantissaBits);
+        if (exponent == 0) return std::ldexp(static_cast<f32>(mantissa) / scale, -14);
+        if (exponent == 31) return mantissa ? 0.0f : 65504.0f; // NaN reads as black; infinity as the largest finite value
+        return std::ldexp(1.0f + static_cast<f32>(mantissa) / scale, static_cast<i32>(exponent) - 15);
+    };
+    out[0] = decode(packed & 0x7FFu, 6);
+    out[1] = decode((packed >> 11) & 0x7FFu, 6);
+    out[2] = decode((packed >> 22) & 0x3FFu, 5);
+}
+
+void Renderer::inspectPixel(u32 x, u32 y, mkrhi::RenderTarget target) {
+    if (!m) return;
+    m->pixelRequest = {true, target, x, y};
+}
+const PixelInspect& Renderer::pixelInspect() const {
+    static const PixelInspect none;
+    return m ? m->pixel : none;
+}
+
+void Renderer::captureTarget(mkrhi::RenderTarget target, Image* out) {
+    if (!m || !target || !out) return;
+    m->captureSource = target;
+    m->captureOut = out;
+}
+const char* Renderer::adapterName() const { return m ? m->device.gpu().adapter.c_str() : ""; }
+bool Renderer::isUma() const { return m && m->device.gpu().uma; }
+const GpuInfo& Renderer::gpu() const {
+    static const GpuInfo empty{};
+    return m ? m->device.gpu() : empty;
+}
+const char* Renderer::initError() const { return m ? m->device.initError().c_str() : ""; }
+const RenderStats& Renderer::stats() const {
+    static const RenderStats empty{};
+    return m ? m->stats : empty;
+}
+BoundingSphere Renderer::meshBounds(MeshId mesh) const {
+    return m && mesh < m->meshes.size() ? m->meshes[mesh].bounds : BoundingSphere{};
+}
+bool Renderer::meshBlend(MeshId mesh) const { return m && mesh < m->meshes.size() && m->meshes[mesh].blend; }
+bool Renderer::meshAlphaClip(MeshId mesh) const { return m && mesh < m->meshes.size() && m->meshes[mesh].alphaClip; }
+Vec3 Renderer::cameraPos() const { return m ? m->cameraPos : Vec3{}; }
+Vec3 Renderer::cameraForward() const { return m ? m->cameraForward : Vec3{0.0f, 0.0f, 1.0f}; }
+const Frustum& Renderer::frustum() const {
+    static const Frustum none; // with no planes everything is visible
+    return m ? m->frustum : none;
+}
+void Renderer::addCulled(u32 count) {
+    if (m) m->stats.culled += count;
+}
+bool Renderer::supportsDebugView(DebugView view) const {
+    if (view == DebugView::None) return true;
+    if (!m || view >= DebugView::Count) return false;
+#if !MKRENDER_DEBUG_VIEWS
+    if (view >= DebugView::BaseColor) return false; // built without their shader (MKRENDER_DEBUG_VIEWS off)
+#endif
+    return m->debugViews; // without them (shipping builds) only None
+}
+mkrhi::GpuMemory Renderer::gpuMemory() const { return m ? m->device.gpuMemory() : mkrhi::GpuMemory{}; }
+
+const char* gpuPassName(GpuPass pass) {
+    switch (pass) {
+    case GpuPass::Opaque: return "opaque";
+    case GpuPass::Shadow: return "shadow";
+    case GpuPass::Post: return "post";
+    case GpuPass::Vfx: return "vfx";
+    case GpuPass::Ui: return "ui";
+    case GpuPass::LightCull: return "lightcull";
+    default: return "?";
+    }
+}
+
+} // namespace mkrender

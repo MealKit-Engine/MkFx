@@ -20,6 +20,9 @@ std::vector<std::string> projectEffectsFrom(const std::string& project, const st
 // Files under assets/ with one of these extensions (lower case), as an effect names them: "models/rock.glb"
 std::vector<std::string> assetFiles(const std::string& project, const std::vector<std::string>& extensions);
 
+// The project's particle shaders (assets/shaders/<name>.particle.hlsl), as Emitter::shader names them
+std::vector<std::string> shaderNames(const std::string& project);
+
 // Lines of the project's .feedback files (assets/, subfolders too) that name the effect
 int countProjectUses(const std::string& project, const std::string& name);
 

@@ -21,6 +21,7 @@ constexpr const char* kIconInspector = "\xEE\xA2\xBD"; // panel_right: Effect (i
 constexpr const char* kIconAdd = "\xEF\x84\x89";       // add
 constexpr const char* kIconCopy = "\xEF\x8C\xAB";      // copy: duplicate
 constexpr const char* kIconRemove = "\xEE\xAF\x90";    // subtract: remove from a list
+constexpr const char* kIconImport = "\xEF\x85\x99";    // arrow_import
 constexpr const char* kIconUp = "\xEF\x86\x9B";        // arrow_up
 constexpr const char* kIconDown = "\xEF\x85\x88";      // arrow_down
 
@@ -29,9 +30,13 @@ constexpr std::pair<const char*, const char*> kChoiceLabels[] = {
     {"add", trn("Add (glow)")}, {"alpha", trn("Alpha (cover)")}, {"no", trn("No")}, {"yes", trn("Yes")},
     {"birth", trn("When it is born")}, {"death", trn("When it is gone")}, {"collision", trn("When it hits something")},
     {"sphere", trn("Sphere")}, {"cone", trn("Cone")}, {"box", trn("Box")}, {"ring", trn("Ring")}, {"edge", trn("Edge")}, {"mesh", trn("Model surface")},
+    {"multiply", trn("Multiply (darken)")}, {"sprite", trn("Facing the camera")}, {"stretched", trn("Stretched")}, {"ribbon", trn("Ribbon")}, {"beam", trn("Beam")},
+    {"distortion", trn("Distortion")}, {"distance", trn("Nearer to the camera")}, {"first", trn("The first")}, {"random", trn("By chance")},
     {"world", trn("World")}, {"local", trn("Local")}, {"none", trn("Nothing")}, {"floor", trn("Floor")},
 };
-const char* choiceLabel(const char* word) {
+const char* choiceLabel(const char* word, std::string_view field) {
+    if (field == "draw" && std::string_view(word) == "mesh") return tr("Model");
+    if (field == "sort" && std::string_view(word) == "birth") return tr("Born later");
     for (const auto& [key, label] : kChoiceLabels)
         if (std::string_view(key) == word) return tr(label);
     return word;
@@ -274,19 +279,26 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
             break;
         case Kind::Text: {
             std::string& v = *static_cast<std::string*>(at(e, f));
-            const bool emitter = std::string_view(f.key) == "from";
-            form::label(tr(f.label), tr(f.tooltip));
+            const bool emitter = std::string_view(f.key) == "from", picture = std::string_view(f.key) == "texture", shader = std::string_view(f.key) == "shader";
+            const float width = form::label(tr(f.label), tr(f.tooltip));
+            if (picture) ImGui::SetNextItemWidth(std::max(width - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x, 1.0f));
             if (ImGui::BeginCombo("##v", !v.empty() ? v.c_str() : emitter ? tr("the effect") : tr("nothing"))) {
                 if (ImGui::Selectable(emitter ? tr("the effect") : tr("nothing"), v.empty())) v.clear(), changed = true;
                 if (emitter) {
                     for (const Emitter& other : fx.emitters)
                         if (other.name != e.name && ImGui::Selectable(other.name.c_str(), v == other.name)) v = other.name, changed = true;
                 } else {
-                    if (ImGui::IsWindowAppearing()) m_assetNames = assetFiles(m_project, {".glb", ".gltf"});
+                    if (ImGui::IsWindowAppearing()) {
+                        m_assetNames = shader ? shaderNames(m_project) : picture ? assetFiles(m_project, {".png"}) : assetFiles(m_project, {".glb", ".gltf"});
+                    }
                     for (const std::string& file : m_assetNames)
                         if (ImGui::Selectable(file.c_str(), v == file)) v = file, changed = true;
                 }
                 ImGui::EndCombo();
+            }
+            if (picture) {
+                ImGui::SameLine();
+                if (mkkit::iconButton(kIconImport, tr("Import pictures"), {.iconFont = iconFont})) browsePictures();
             }
             if (emitter && sourceMissing(fx, static_cast<size_t>(m_emitter))) {
                 ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
@@ -299,10 +311,15 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
         case Kind::Choice: {
             form::label(tr(f.label), tr(f.tooltip));
             uint32_t& v = *static_cast<uint32_t*>(at(e, f));
-            if (ImGui::BeginCombo("##v", choiceLabel(f.choices[std::min<size_t>(v, f.choices.size() - 1)]))) {
+            if (ImGui::BeginCombo("##v", choiceLabel(f.choices[std::min<size_t>(v, f.choices.size() - 1)], f.key))) {
                 for (uint32_t i = 0; i < f.choices.size(); ++i)
-                    if (ImGui::Selectable(choiceLabel(f.choices[i]), i == v)) v = i, changed = true;
+                    if (ImGui::Selectable(choiceLabel(f.choices[i], f.key), i == v)) v = i, changed = true;
                 ImGui::EndCombo();
+            }
+            if (const char* why = std::string_view(f.key) == "gpu" ? gpuProblem(fx, static_cast<size_t>(m_emitter)) : nullptr) {
+                ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
+                ImGui::TextWrapped("%s", trf("The processor moves them: %s", tr(why)).c_str());
+                ImGui::PopStyleColor();
             }
             break;
         }

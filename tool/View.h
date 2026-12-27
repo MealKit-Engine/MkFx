@@ -1,7 +1,7 @@
 #pragma once
 
 // The camera of the preview: an orbit around a point a little above the effect
-#include "mkfx/Effect.h"
+#include "mkfx/Sim.h"
 
 #include <imgui.h>
 
@@ -40,14 +40,22 @@ inline View makeView(float yaw, float pitch, float distance, ImVec2 a, ImVec2 b)
     const Vec3 f{kTarget.x - v.eye.x, kTarget.y - v.eye.y, kTarget.z - v.eye.z};
     const float fl = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
     v.forward = Vec3{f.x / fl, f.y / fl, f.z / fl};
-    const Vec3 r{-v.forward.z, 0.0f, v.forward.x}; // forward x world up
+    const Vec3 r{v.forward.z, 0.0f, -v.forward.x}; // world up x forward: x to the right when z goes away, as in the game
     const float rl = std::max(1e-4f, std::sqrt(r.x * r.x + r.z * r.z));
     v.right = Vec3{r.x / rl, 0.0f, r.z / rl};
-    v.up = Vec3{v.right.y * v.forward.z - v.right.z * v.forward.y, v.right.z * v.forward.x - v.right.x * v.forward.z,
-                v.right.x * v.forward.y - v.right.y * v.forward.x};
+    v.up = Vec3{v.forward.y * v.right.z - v.forward.z * v.right.y, v.forward.z * v.right.x - v.forward.x * v.right.z,
+                v.forward.x * v.right.y - v.forward.y * v.right.x};
     v.center = ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
     v.focal = (b.y - a.y) * 0.5f / std::tan(kFov * 0.5f);
     return v;
+}
+
+// The ground is all there is of a world for particles that collide with it
+inline bool meetGround(float ground, Vec3 from, Vec3 to, Hit& hit) {
+    if (from.y < ground || to.y >= ground) return false;
+    const float t = from.y > to.y ? (from.y - ground) / (from.y - to.y) : 0.0f;
+    hit = {{from.x + (to.x - from.x) * t, ground, from.z + (to.z - from.z) * t}, {0.0f, 1.0f, 0.0f}};
+    return true;
 }
 
 } // namespace mkfx::tool

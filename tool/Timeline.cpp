@@ -51,14 +51,10 @@ bool App::hidden(const Doc& doc, const std::string& emitter) const {
     return anySolo ? !has(m_solo, emitter) : has(m_muted, emitter);
 }
 
-void App::prepare(Simulation& sim) const {
+void App::prepare(Simulation& sim) {
     const float ground = -m_height;
-    sim.collider = [ground](Vec3 from, Vec3 to, Hit& hit) { // the ground of the preview is all there is of a world
-        if (from.y < ground || to.y >= ground) return false;
-        const float t = from.y > to.y ? (from.y - ground) / (from.y - to.y) : 0.0f;
-        hit = {{from.x + (to.x - from.x) * t, ground, from.z + (to.z - from.z) * t}, {0.0f, 1.0f, 0.0f}};
-        return true;
-    };
+    sim.collider = [ground](Vec3 from, Vec3 to, Hit& hit) { return meetGround(ground, from, to, hit); };
+    sim.meshes = [this](const std::string& file) { return m_shapes.get(file); };
     sim.setQuality(m_quality);
 }
 
@@ -69,6 +65,7 @@ void App::showInPreview(const Effect& fx) {
     else if (*m_shown == fx) return;
     else m_sim.set(0, fx);
     m_shown = fx;
+    ++m_edits;
     m_states.clear();
     if (m_scrubbed && m_paused) scrub(m_playTime); // the same moment of the changed effect
 }
@@ -83,21 +80,45 @@ Vec3 App::motionAt(double time) const {
     return {};
 }
 
+void App::clearPreview() {
+    m_sim.clear();
+    m_reacting.clear();
+    m_sound.stop();
+}
+
+void App::react(float late) {
+    const Reaction* r = m_reactionOn ? reaction() : nullptr;
+    if (!r) return;
+    m_reacting.play(*r, m_place, m_strength);
+    if (late > 0.0f) {
+        m_reacting.step(late);
+        return;
+    }
+    if (!m_soundOn || r->sound.empty()) return;
+    std::string error;
+    if (!m_sound.play(r->sound, !r->positionFrom.empty(), m_place, r->soundParam, m_strength, error) && error != m_soundError)
+        m_notices.warn(trf("The sound of %s isn't played: %s", r->name.c_str(), tr((m_soundError = error).c_str())));
+}
+
 void App::play() {
     Doc* d = current();
     if (!d) return;
     showInPreview(previewed(*d));
-    if (m_scrubbed) m_sim.clear(); // what the scrubbing left
+    if (m_scrubbed) m_sim.clear(), m_reacting.clear(); // what the scrubbing left
     m_scrubbed = false;
+    m_sim.gpu = !m_simple && m_view.gpuParticles(); // not while scrubbing: only the graphics card knows where those are
     if (loops(*m_shown)) m_sim.stop(m_handle); // it would go on beside the new one
     m_place = motionAt(m_motionTime);
     m_handle = m_sim.play(0, m_place, {}, m_strength);
     m_sinceBurst = 0.0f;
     m_playTime = 0.0f;
     m_previewOf = m_selected;
+    react(0.0f);
 }
 
 void App::advance(float step) {
+    m_reacting.step(step);
+    if (m_reacting.stopped()) return; // a hit stop
     m_motionTime += step;
     m_place = motionAt(m_motionTime);
     m_sim.move(m_handle, m_place);
@@ -132,6 +153,8 @@ void App::scrub(float time) {
     m_motionTime = target * static_cast<double>(kScrubStep);
     m_place = motionAt(m_motionTime);
     m_sinceBurst = time;
+    m_reacting.clear();
+    react(std::max(time, 1e-4f));
 }
 
 // ---------------------------------------------------------------- [Timeline]
