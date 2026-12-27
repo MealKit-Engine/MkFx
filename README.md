@@ -32,6 +32,7 @@ build reread it on their own, so a save shows in the game at once.
   over the particle's life, take a value between two (each particle its own), or be multiplied by a parameter. On a curve or color ramp a
   double-click adds a point, drag moves it, right-click removes it; a picked point says how it goes on to the next (straight, smooth, slow start, slow end, hold).
   Lines the engine would ignore are listed; saving drops them. Undo/redo (Ctrl+Z / Ctrl+Y), save (Ctrl+S), save all (Ctrl+Shift+S).
+  The **History** panel lists the steps by name; a click goes to one.
 - **Starts from**: an effect may start from another one (`base`): it has all of it and keeps only what you change. **Copy emitter** and **Paste emitters**
   (Edit) go between effects and projects, as text.
 - **Cost** (status bar): the most particles of one play alive at once and the pixels they draw over each other seen from 5 m, in screens

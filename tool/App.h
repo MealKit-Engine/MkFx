@@ -54,6 +54,7 @@ public:
     std::string title() const;
     void requestQuit() { m_quitAsked = true; }
     bool canQuit() const { return m_quitConfirmed; }
+    void showCrash(const std::string& report); // of MkFx itself, the last time it ran (mkkit/CrashNotice.h)
     void shutdown();
 
 private:
@@ -96,6 +97,7 @@ private:
     void deleteEffect();
     void selectName(const std::string& name);
     void undo(bool redo);
+    void drawHistory();
     void noteEdit(bool changed, std::vector<Doc>&& before); // one undo step per drag, typed value or picker session
     void updateLive();
     // Guides.cpp

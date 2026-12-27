@@ -240,11 +240,12 @@ int main(int argc, char** argv) {
         else if (!common.select.empty()) app.select(common.select);
         if (!emitter.empty()) app.selectEmitter(emitter);
         if (!imports.empty()) app.importPictures(imports);
+        app.showCrash(host.crashReport);
     };
     hooks.requestQuit = [&] { app.requestQuit(); };
     hooks.done = [&] { return app.canQuit(); };
     hooks.frame = [&](double dt) { app.frame(dt); };
     hooks.title = [&] { return app.title(); };
     hooks.stop = [&] { app.shutdown(); };
-    return mkkit::runSdlApp({.title = "MkFx", .width = 1400, .height = 860, .docking = true, .layoutName = "MkFx", .iconPng = kAppIconPng, .iconPngSize = sizeof(kAppIconPng)}, common, hooks);
+    return mkkit::runSdlApp({.title = "MkFx", .width = 1400, .height = 860, .docking = true, .layoutName = "MkFx", .iconPng = kAppIconPng, .iconPngSize = sizeof(kAppIconPng), .version = MKFX_VERSION}, common, hooks);
 }

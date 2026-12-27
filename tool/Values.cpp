@@ -4,7 +4,9 @@
 
 #include <mkkit/ColorPicker.h>
 #include <mkkit/Controls.h>
+#include <mkkit/Curve.h>
 #include <mkkit/Form.h>
+#include <mkkit/Gradient.h>
 #include <mkkit/Style.h>
 
 #include <imgui.h>
@@ -19,29 +21,16 @@ namespace {
 constexpr const char* kIconAdd = "\xEF\x84\x89";    // add
 constexpr const char* kIconRemove = "\xEE\xAF\x90"; // subtract
 constexpr const char* kIconMore = "\xEE\xA0\xA4"; // more_horizontal
-constexpr float kGap = 0.01f; // least distance between two points, as a share of life
 constexpr const char* kEaseLabels[] = {trn("Straight"), trn("Smooth"), trn("Slow start"), trn("Slow end"), trn("Hold")}; // by Ease
 
 ImU32 imColor(Color c) { return IM_COL32(c.r(), c.g(), c.b(), c.a()); }
-float rounded(float v) { return std::round(v * 1000.0f) / 1000.0f; } // short numbers in the file
 
 // A new key at this share of life, in order; its index, or -1 when there is no room between the neighbors
 template <class V>
 int insertKey(std::vector<Key<V>>& keys, Key<V> key) {
-    key.at = rounded(key.at);
-    size_t i = 0;
-    while (i < keys.size() && keys[i].at < key.at) ++i;
-    if ((i && key.at - keys[i - 1].at < kGap) || (i < keys.size() && keys[i].at - key.at < kGap)) return -1;
-    if (i) key.ease = keys[i - 1].ease; // the two halves go on as the segment did
-    keys.insert(keys.begin() + static_cast<std::ptrdiff_t>(i), key);
-    return static_cast<int>(i);
-}
-
-template <class V>
-void moveKey(std::vector<Key<V>>& keys, int point, float at) {
-    const size_t i = static_cast<size_t>(point);
-    const float lo = i ? keys[i - 1].at + kGap : 0.0f, hi = i + 1 < keys.size() ? keys[i + 1].at - kGap : 1.0f;
-    if (lo <= hi) keys[i].at = std::clamp(rounded(at), lo, hi);
+    const int i = mkkit::insertPoint(keys, key);
+    if (i > 0) keys[static_cast<size_t>(i)].ease = keys[static_cast<size_t>(i - 1)].ease; // the two halves go on as the segment did
+    return i;
 }
 
 template <class V>
@@ -62,7 +51,7 @@ bool pointRows(std::vector<Key<V>>& keys, int point) {
     form::label(tr("Point at"));
     float percent = key.at * 100.0f;
     bool changed = ImGui::DragFloat("##at", &percent, 0.5f, 0.0f, 100.0f, "%.1f%%", ImGuiSliderFlags_AlwaysClamp);
-    if (changed) moveKey(keys, point, percent / 100.0f);
+    if (changed) mkkit::movePoint(keys, point, percent / 100.0f);
     if (point + 1 < static_cast<int>(keys.size())) {
         form::label(tr("To the next"), tr("How the value goes on to the next point"));
         if (ImGui::BeginCombo("##ease", tr(kEaseLabels[static_cast<size_t>(key.ease)]))) {
@@ -140,159 +129,55 @@ void boundNote(const Emitter& emitter, const Field& field) {
     if (const std::string* param = boundParam(emitter, field.key)) form::labelText("", trf("times %s", param->c_str()).c_str());
 }
 
-struct Scale { // of a curve's graph
-    float lo = 0.0f, hi = 1.0f;
-};
-
-Scale scaleOf(const Curve& c) {
-    Scale s{0.0f, 0.0f};
-    for (const std::vector<CurveKey>* keys : {&c.keys, &c.to})
-        for (const CurveKey& key : *keys) s.lo = std::min(s.lo, key.value), s.hi = std::max(s.hi, key.value);
-    const float room = std::max((s.hi - s.lo) * 0.25f, 0.01f);
-    return {s.lo < 0.0f ? s.lo - room : 0.0f, s.hi + room};
+// What the kit's editors report (mkkit/KeyPoints.h), done to the keys of one side. False: nothing changed
+template <class V>
+bool applyEdit(const mkkit::PointEdit& edit, std::vector<Key<V>>& keys, const Key<V>& fresh, mkkit::PointPick& pick) {
+    using Action = mkkit::PointEdit::Action;
+    if (edit.action == Action::Add) {
+        const int added = insertKey(keys, fresh);
+        if (added >= 0) pick = {edit.line, added};
+        return added >= 0;
+    }
+    if (edit.action == Action::Remove) {
+        keys.erase(keys.begin() + edit.point);
+        if (keys.size() == 1) keys[0].at = 0.0f; // one value: no place
+        return true;
+    }
+    if (edit.action != Action::Move) return false;
+    if (keys.size() > 1) mkkit::movePoint(keys, edit.point, edit.at);
+    return true;
 }
 
 bool curveGraph(Curve& c, const Field& field, Picked& picked) {
-    const float dpi = form::dpi(), pad = 8.0f * dpi, reach = 9.0f * dpi;
-    const ImVec2 a = ImGui::GetCursorScreenPos(), size(std::max(ImGui::GetContentRegionAvail().x, 4.0f * pad), 96.0f * dpi);
-    ImGui::InvisibleButton("##curve", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    ImGui::SetItemTooltip("%s", tr("Double-click to add a point, drag to move it, right-click to remove it.")); // on a point, its value (below)
-    const bool hovered = ImGui::IsItemHovered(), held = ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
-    // The scale holds still while a point is dragged; a drag past the edge makes room when it is let go
-    static Scale held_;
-    if (!held || ImGui::IsItemActivated()) held_ = scaleOf(c);
-    const Scale s = held ? held_ : scaleOf(c);
-    const float w = size.x - 2.0f * pad, h = size.y - 2.0f * pad;
-    const auto place = [&](float at, float value) { return ImVec2(a.x + pad + w * at, a.y + pad + h * (1.0f - (value - s.lo) / (s.hi - s.lo))); };
-    const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const float at = std::clamp((mouse.x - a.x - pad) / w, 0.0f, 1.0f);
-    float value = s.lo + (1.0f - (mouse.y - a.y - pad) / h) * (s.hi - s.lo);
-    value = std::round(value * 1000.0f) / 1000.0f;
-    if (field.lo >= 0.0f) value = std::max(value, 0.0f);
-
-    Picked over;
-    if (hovered && (!held || ImGui::IsItemActivated())) {
-        float nearest = reach;
-        for (int side = 0; side < (c.random() ? 2 : 1); ++side)
-            for (int i = 0; i < static_cast<int>(sideOf(c, side).size()); ++i) {
-                const CurveKey& key = sideOf(c, side)[static_cast<size_t>(i)];
-                const ImVec2 p = place(key.at, key.value);
-                const float d = std::hypot(p.x - mouse.x, p.y - mouse.y);
-                if (d < nearest) nearest = d, over.side = side, over.point = i;
-            }
-    }
-    bool changed = false;
-    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        picked.point = over.point;
-        if (over.point >= 0) picked.side = over.side;
-    }
-    if (hovered && over.point < 0 && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-        // On the curve that is closer to the mouse
-        const int side = c.random() && std::fabs(sample(c.to, at) - value) < std::fabs(sample(c.keys, at) - value) ? 1 : 0;
-        if (const int added = insertKey(sideOf(c, side), CurveKey{at, value, Ease::Linear}); added >= 0) picked.side = side, picked.point = added, changed = true;
-    } else if (over.point >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && sideOf(c, over.side).size() > 1) {
-        std::vector<CurveKey>& keys = sideOf(c, over.side);
-        keys.erase(keys.begin() + over.point);
-        if (keys.size() == 1) keys[0].at = 0.0f; // one value: no place
-        picked.point = -1, over.point = -1, changed = true;
-    } else if (held && holds(c, picked) && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
-        std::vector<CurveKey>& keys = sideOf(c, picked.side);
-        if (keys.size() > 1) moveKey(keys, picked.point, at);
-        keys[static_cast<size_t>(picked.point)].value = value;
-        changed = true;
-    }
-
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    const ImVec2 b(a.x + size.x, a.y + size.y);
-    draw->AddRectFilled(a, b, ImGui::GetColorU32(ImGuiCol_FrameBg), 4.0f * dpi);
-    draw->PushClipRect(a, b, true);
-    const ImU32 gridColor = ImGui::GetColorU32(mkkit::gray(6));
-    for (int i = 0; i <= 4; ++i) {
-        const float x = a.x + pad + w * static_cast<float>(i) / 4.0f;
-        draw->AddLine(ImVec2(x, a.y + pad), ImVec2(x, a.y + pad + h), gridColor);
-    }
-    draw->AddLine(place(0.0f, 0.0f), place(1.0f, 0.0f), gridColor);
-    const ImU32 lineColor = ImGui::GetColorU32(form::accent());
-    const int steps = std::clamp(static_cast<int>(w / (3.0f * dpi)), 16, 256);
-    if (c.random()) { // what the particles can take; without soft edges, which would show between the strips
-        const ImDrawListFlags flags = draw->Flags;
-        draw->Flags &= ~ImDrawListFlags_AntiAliasedFill;
-        for (int i = 0; i < steps; ++i) {
-            const float t0 = static_cast<float>(i) / static_cast<float>(steps), t1 = static_cast<float>(i + 1) / static_cast<float>(steps);
-            draw->AddQuadFilled(place(t0, sample(c.keys, t0)), place(t1, sample(c.keys, t1)), place(t1, sample(c.to, t1)), place(t0, sample(c.to, t0)), ImGui::GetColorU32(form::accent(0.18f)));
-        }
-        draw->Flags = flags;
-    }
+    std::vector<mkkit::CurvePoint> points[2];
+    std::vector<mkkit::CurveLine> lines;
     for (int side = 0; side < (c.random() ? 2 : 1); ++side) {
         const std::vector<CurveKey>& keys = sideOf(c, side);
-        for (int i = 0; i < steps; ++i) {
-            const float t0 = static_cast<float>(i) / static_cast<float>(steps), t1 = static_cast<float>(i + 1) / static_cast<float>(steps);
-            draw->AddLine(place(t0, sample(keys, t0)), place(t1, sample(keys, t1)), lineColor, 2.0f * dpi);
-        }
-        for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
-            const ImVec2 p = place(keys[static_cast<size_t>(i)].at, keys[static_cast<size_t>(i)].value);
-            const bool isOver = over.point == i && over.side == side, isPicked = picked.point == i && picked.side == side;
-            draw->AddCircleFilled(p, (isOver ? 6.0f : 4.5f) * dpi, isPicked ? lineColor : ImGui::GetColorU32(ImGuiCol_FrameBg));
-            draw->AddCircle(p, (isOver ? 6.0f : 4.5f) * dpi, isPicked ? ImGui::GetColorU32(ImGuiCol_Text) : lineColor, 0, 1.5f * dpi);
-        }
+        for (const CurveKey& key : keys) points[side].push_back({key.at, key.value});
+        lines.push_back({points[side], [&keys](float at) { return sample(keys, at); }});
     }
-    draw->PopClipRect();
-    const Picked& shown = over.point >= 0 ? over : picked;
-    if ((over.point >= 0 || held) && holds(c, shown)) {
-        const CurveKey& key = sideOf(c, shown.side)[static_cast<size_t>(shown.point)];
-        ImGui::SetTooltip("%s", trf("%.0f%% of life: %.3g", static_cast<double>(key.at * 100.0f), static_cast<double>(key.value)).c_str());
+    mkkit::PointPick pick{picked.side, picked.point};
+    const mkkit::PointEdit edit = mkkit::curveEditor("##curve", lines, pick, {.positive = field.lo >= 0.0f, .text = [](const mkkit::CurvePoint& p) {
+        return trf("%.0f%% of life: %.3g", static_cast<double>(p.at * 100.0f), static_cast<double>(p.value));
+    }});
+    bool changed = false;
+    if (edit) {
+        std::vector<CurveKey>& keys = sideOf(c, edit.line);
+        changed = applyEdit(edit, keys, CurveKey{edit.at, edit.value, Ease::Linear}, pick);
+        if (edit.action == mkkit::PointEdit::Action::Move) keys[static_cast<size_t>(edit.point)].value = edit.value;
     }
+    picked.side = pick.line, picked.point = pick.point;
     return changed;
 }
 
 bool ramp(std::vector<ColorKey>& keys, int side, Picked& picked) {
-    const float dpi = form::dpi(), pad = 8.0f * dpi, bar = 24.0f * dpi, handle = 6.0f * dpi;
-    const ImVec2 a = ImGui::GetCursorScreenPos(), size(std::max(ImGui::GetContentRegionAvail().x, 4.0f * pad), bar + handle * 2.0f + 4.0f * dpi);
-    ImGui::PushID(side);
-    ImGui::InvisibleButton("##ramp", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    ImGui::SetItemTooltip("%s", tr("Double-click to add a point, drag to move it, right-click to remove it."));
-    const bool hovered = ImGui::IsItemHovered(), held = ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
-    const float w = size.x - 2.0f * pad, x0 = a.x + pad;
-    const float mouse = ImGui::GetIO().MousePos.x, at = std::clamp((mouse - x0) / w, 0.0f, 1.0f);
-    int over = -1;
-    if (hovered)
-        for (int i = 0; i < static_cast<int>(keys.size()); ++i)
-            if (std::fabs(x0 + w * keys[static_cast<size_t>(i)].at - mouse) < 9.0f * dpi) over = i;
-    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) picked.point = over, picked.side = side;
-    bool changed = false;
-    if (hovered && over < 0 && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-        if (const int added = insertKey(keys, ColorKey{at, sample(keys, at), Ease::Linear}); added >= 0) picked.point = added, changed = true;
-    } else if (over >= 0 && keys.size() > 1 && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-        keys.erase(keys.begin() + over);
-        if (keys.size() == 1) keys[0].at = 0.0f;
-        picked.point = over = -1, changed = true;
-    } else if (held && picked.side == side && picked.point >= 0 && picked.point < static_cast<int>(keys.size()) && keys.size() > 1 && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
-        moveKey(keys, picked.point, at);
-        changed = true;
-    }
-
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    const float cell = bar * 0.5f; // a checkerboard behind it shows the alpha
-    for (int i = 0; static_cast<float>(i) * cell < w; ++i)
-        for (int j = 0; j < 2; ++j)
-            draw->AddRectFilled(ImVec2(x0 + static_cast<float>(i) * cell, a.y + static_cast<float>(j) * cell),
-                                ImVec2(std::min(x0 + static_cast<float>(i + 1) * cell, x0 + w), a.y + static_cast<float>(j + 1) * cell),
-                                ((i + j) & 1) ? IM_COL32(110, 110, 110, 255) : IM_COL32(70, 70, 70, 255));
-    const int steps = std::clamp(static_cast<int>(w / (4.0f * dpi)), 16, 200);
-    for (int i = 0; i < steps; ++i) {
-        const float t0 = static_cast<float>(i) / static_cast<float>(steps), t1 = static_cast<float>(i + 1) / static_cast<float>(steps);
-        const ImU32 c0 = imColor(sample(keys, t0)), c1 = imColor(sample(keys, t1));
-        draw->AddRectFilledMultiColor(ImVec2(x0 + w * t0, a.y), ImVec2(x0 + w * t1, a.y + bar), c0, c1, c1, c0);
-    }
-    for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
-        const ColorKey& k = keys[static_cast<size_t>(i)];
-        const bool isPicked = picked.side == side && picked.point == i;
-        const ImVec2 c(x0 + w * k.at, a.y + bar + 3.0f * dpi + handle), lo(c.x - handle, c.y - handle), hi(c.x + handle, c.y + handle);
-        draw->AddRectFilled(lo, hi, imColor(Color::rgb(k.value.r(), k.value.g(), k.value.b())), 3.0f * dpi);
-        draw->AddRect(lo, hi, ImGui::GetColorU32(isPicked ? form::accent() : i == over ? mkkit::gray(12) : mkkit::gray(9)), 3.0f * dpi, 0, (isPicked ? 2.0f : 1.0f) * dpi);
-    }
-    if (over >= 0) ImGui::SetTooltip("%s", trf("%.0f%% of life", static_cast<double>(keys[static_cast<size_t>(over)].at * 100.0f)).c_str());
-    ImGui::PopID();
+    std::vector<mkkit::GradientStop> stops;
+    for (const ColorKey& key : keys) stops.push_back({key.at, imColor(key.value)});
+    mkkit::PointPick pick{picked.side, picked.point};
+    const mkkit::PointEdit edit = mkkit::gradientBar(side ? "##ramp1" : "##ramp0", stops, [&keys](float at) { return imColor(sample(keys, at)); }, pick,
+                                                     {.line = side, .text = [](float at) { return trf("%.0f%% of life", static_cast<double>(at * 100.0f)); }});
+    const bool changed = edit && applyEdit(edit, keys, ColorKey{edit.at, sample(keys, edit.at), Ease::Linear}, pick);
+    picked.side = pick.line, picked.point = pick.point;
     return changed;
 }
 

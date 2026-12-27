@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.6.0 LANGUAGES C CXX)
+project(mkfx VERSION 0.7.0 LANGUAGES C CXX)
 
 # The library: the .fx format and the particle update, without the engine and without a window. The engine vendors it (MealKit
 # third_party/mkfx, tools/update_tool.ps1 mkfx) and gets only this; standalone the tool and the tests are built too.
@@ -140,7 +140,7 @@ add_test(NAME mkfx_strings_test COMMAND mkfx_strings_test)
 # .fx read/write against the engine's files, the particle update against the particles the engine recorded (tests/data/particles.golden), renaming
 add_executable(mkfx_tests tests/EffectTests.cpp tool/ProjectFiles.cpp tool/Images.cpp tool/Model.cpp tool/Reaction.cpp)
 target_include_directories(mkfx_tests SYSTEM PRIVATE third_party/stb third_party/cgltf)
-target_link_libraries(mkfx_tests PRIVATE mkfx mkcontract)
+target_link_libraries(mkfx_tests PRIVATE mkfx mkcontract mkkit_strings)
 target_include_directories(mkfx_tests PRIVATE tool) # Doc.h
 target_compile_definitions(mkfx_tests PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
     MKFX_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden" MKFX_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/test_project")
