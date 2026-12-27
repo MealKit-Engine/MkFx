@@ -1,5 +1,6 @@
 // mkfx: .fx text of both formats (tests/data holds format 1 files the engine wrote), curves, and the particle update.
 #include "Doc.h"
+#include "EditNames.h"
 #include "Images.h"
 #include "Model.h"
 #include "ProjectFiles.h"
@@ -1063,7 +1064,35 @@ void upright() {
 
 } // namespace
 
+// The names in the History panel
+void editNames() {
+    using mkfx::tool::Doc;
+    using mkfx::tool::editName;
+    const auto doc = [](const char* name) {
+        Doc d;
+        d.name = name;
+        d.fx.emitters.resize(2);
+        d.fx.emitters[0].name = "sparks", d.fx.emitters[1].name = "smoke";
+        return d;
+    };
+    const std::vector<Doc> one = {doc("fire")};
+    std::vector<Doc> two = {doc("fire"), doc("ice")};
+    CHECK(editName(one, two) == "+ ice" && editName(two, one) == "- ice" && editName(one, one).empty());
+    std::vector<Doc> edited = two;
+    edited[1].fx.emitters[1].drag = mkfx::Curve(3.0f);
+    CHECK(editName(two, edited) == "ice  smoke: + drag 3");
+    two = edited;
+    edited[1].fx.emitters[1].drag = mkfx::Curve(4.0f);
+    CHECK(editName(two, edited) == "ice  smoke: drag 3 → 4");
+    // An effect that only follows the one it starts from isn't what the step was about
+    two[0].fx.base = "ice", edited[0].fx.base = "ice";
+    two[0].base = mkfx::tool::standalone(two[1].fx), edited[0].base = mkfx::tool::standalone(edited[1].fx);
+    two[0].fx.emitters = two[1].fx.emitters, edited[0].fx.emitters = edited[1].fx.emitters;
+    CHECK(editName(two, edited) == "ice  smoke: drag 3 → 4");
+}
+
 int main() {
+    editNames();
     oldFiles();
     comments();
     format2();

@@ -1,4 +1,5 @@
 #include "App.h"
+#include "EditNames.h"
 #include "ProjectFiles.h"
 #include "mkfx/Presets.h"
 #include "Strings.h"
@@ -7,10 +8,13 @@
 #include <mkcontract/User.h>
 #include <mkkit/Style.h>
 #include <mkkit/Controls.h>
+#include <mkkit/Crash.h>
+#include <mkkit/CrashNotice.h>
 #include <mkkit/Dialogs.h>
 #include <mkkit/StatusBar.h>
 #include <mkkit/Form.h>
 #include <mkkit/FuzzyMatch.h>
+#include <mkkit/HistoryPanel.h>
 #include <mkkit/Language.h>
 
 #include <imgui.h>
@@ -150,6 +154,7 @@ void App::buildCommands() {
         {.name = trn("Preview"), .run = [this] { m_shell.dock.show("Preview"); }},
         {.name = trn("Effect"), .run = [this] { m_shell.dock.show("Effect"); }},
         {.name = trn("Timeline"), .run = [this] { m_shell.dock.show("Timeline"); }},
+        {.name = trn("History"), .run = [this] { m_shell.dock.show("History"); }},
         {.name = trn("Reset layout"), .run = [this] { m_resetLayout = true; }},
     });
     m_shell.shortcuts.fixedTitle = trn("Preview");
@@ -190,6 +195,7 @@ bool App::openProject(const std::string& folder) {
         return false;
     }
     m_project = mkcontract::normalizeDirectory(folder);
+    mkkit::crashInfo("project", m_project);
     mkcontract::readProject(m_project, m_info); // without mealkit.project the folder's name is shown
     m_folder = mkcontract::utf8Of(root / "assets" / kFolder);
     m_docs.clear();
@@ -454,6 +460,13 @@ void App::undo(bool redo) {
     if (m_selected < 0 && !m_docs.empty()) m_selected = 0;
 }
 
+void App::drawHistory() {
+    const auto names = [this] { return m_history.names(m_docs, editName); };
+    for (int n = mkkit::historyPanel(m_shell.dock, "Effects", m_history.steps(true), names); n != 0; n += n < 0 ? 1 : -1) undo(n > 0);
+}
+
+void App::showCrash(const std::string& report) { mkkit::crashNotice(m_notices, "MkFx", report); }
+
 void App::noteEdit(bool changed, std::vector<Doc>&& before) {
     if (changed && !m_editOpen) { // the state before its first change
         m_history.push(std::move(before));
@@ -571,6 +584,7 @@ void App::frame(double dt) {
     drawPreview(dt);
     drawTimeline();
     drawInspector();
+    drawHistory();
     followBases(m_docs); // an effect shows the edits of the one it starts from
     updateLive();
     drawNameDialog();
@@ -601,6 +615,7 @@ void App::layoutDocks(unsigned dockspace) {
     const ImGuiID left = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.18f, nullptr, &rest);
     const ImGuiID right = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.34f, nullptr, &rest);
     ImGui::DockBuilderDockWindow("###Effects", left);
+    ImGui::DockBuilderDockWindow("###History", left);
     const ImGuiID below = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Down, 0.24f, nullptr, &rest);
     ImGui::DockBuilderDockWindow("###Preview", rest);
     ImGui::DockBuilderDockWindow("###Timeline", below);
@@ -649,7 +664,7 @@ void App::drawMenu() {
         c.menuItem("Command Palette");
         c.menuItem("Keyboard Shortcuts");
         ImGui::Separator();
-        m_shell.panelItems({"Effects", "Preview", "Timeline", "Effect"});
+        m_shell.panelItems({"Effects", "Preview", "Timeline", "Effect", "History"});
         ImGui::Separator();
         c.menuItem("Maximize Panel", m_shell.dock.maximized());
         c.menuItem("Reset layout");

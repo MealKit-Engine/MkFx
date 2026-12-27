@@ -5,6 +5,7 @@
 #include <mkkit/Controls.h>
 #include <mkkit/Form.h>
 #include <mkkit/Style.h>
+#include <mkkit/Timeline.h>
 
 #include <algorithm>
 #include <cmath>
@@ -178,27 +179,17 @@ void App::drawTimeline() {
     if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) m_timeSpan = std::clamp(playLength(fx) * 1.05f, 0.25f, kLongestShown);
     const ImVec2 corner = ImGui::GetCursorScreenPos();
     const float x0 = corner.x + names + 8.0f * dpi, width = std::max(ImGui::GetContentRegionAvail().x - names - 16.0f * dpi, 20.0f);
-    const auto xOf = [&](float t) { return x0 + width * t / m_timeSpan; };
-    const float mouseTime = std::max((ImGui::GetIO().MousePos.x - x0) / width * m_timeSpan, 0.0f);
+    const mkkit::TimeArea area(x0, width, m_timeSpan);
+    const auto xOf = [&](float t) { return area.xOf(t); };
+    const float mouseTime = area.mouseTime();
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    const ImU32 lineColor = ImGui::GetColorU32(mkkit::gray(6)), textColor = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const ImU32 textColor = ImGui::GetColorU32(ImGuiCol_TextDisabled);
 
     // The ruler, where the mouse picks the moment that is shown
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(trf("%.2f s", static_cast<double>(m_playTime)).c_str());
-    ImGui::SetCursorScreenPos(ImVec2(x0, corner.y));
-    ImGui::InvisibleButton("##ruler", ImVec2(width, ImGui::GetFrameHeight()));
-    ImGui::SetItemTooltip("%s", tr("Drag to see the effect at a moment. Play goes on from the start."));
-    if (ImGui::IsItemActive()) scrub(std::min(mouseTime, m_timeSpan));
-    float every = 0.05f; // round numbers, not closer than 56 px
-    for (const float next : {0.1f, 0.25f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f})
-        if (width * every / m_timeSpan < 56.0f * dpi) every = next;
     const float bottom = corner.y + ImGui::GetFrameHeight() + rowHeight * static_cast<float>(fx.emitters.size()) + 6.0f * dpi;
-    for (int i = 0; static_cast<float>(i) * every <= m_timeSpan; ++i) {
-        const float x = xOf(static_cast<float>(i) * every);
-        draw->AddLine(ImVec2(x, corner.y + ImGui::GetFrameHeight() * 0.6f), ImVec2(x, bottom), lineColor);
-        draw->AddText(ImVec2(x + 4.0f * dpi, corner.y), textColor, trf("%g s", static_cast<double>(static_cast<float>(i) * every)).c_str());
-    }
+    if (area.ruler("##ruler", corner.y, ImGui::GetFrameHeight(), bottom, tr("Drag to see the effect at a moment. Play goes on from the start."))) scrub(std::min(mouseTime, m_timeSpan));
 
     std::vector<Doc> before = m_docs;
     bool changed = false;
@@ -247,13 +238,9 @@ void App::drawTimeline() {
 
         // Drag its end, a burst, or all of it. offset: what the emitters before it take
         const auto grip = [&](const char* id, float lo, float hi, const char* tooltip, ImGuiMouseCursor cursor) {
-            ImGui::SetCursorScreenPos(ImVec2(lo, top));
-            ImGui::SetNextItemAllowOverlap();
-            ImGui::InvisibleButton(id, ImVec2(std::max(hi - lo, 1.0f), low - top));
-            if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(cursor);
-            ImGui::SetItemTooltip("%s", tooltip);
-            if (ImGui::IsItemActivated()) m_emitter = i, m_grabbed = mouseTime;
-            return ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1.0f);
+            const mkkit::TimeArea::Grip g = area.grip(id, lo, hi, top, low, tooltip, cursor);
+            if (g.taken) m_emitter = i, m_grabbed = mouseTime;
+            return g.dragging;
         };
         if (grip("##move", a, std::max(b, a + 8.0f * dpi), trf("%s: starts at %.2f s", e.name.c_str(), static_cast<double>(start)).c_str(), ImGuiMouseCursor_ResizeAll)) {
             const float delay = rounded(std::max(e.delay + mouseTime - m_grabbed, 0.0f));
@@ -271,8 +258,7 @@ void App::drawTimeline() {
                 changed |= moveBurst(e, static_cast<size_t>(k), rounded(mouseTime - start)); // between its neighbors
             }
             ImGui::PopID();
-            const float middle = (top + low) * 0.5f, r = 5.0f * dpi;
-            draw->AddQuadFilled(ImVec2(x - r, middle), ImVec2(x, middle - r), ImVec2(x + r, middle), ImVec2(x, middle + r), ImGui::GetColorU32(ImGuiCol_Text));
+            mkkit::keyMark(*draw, ImVec2(x, (top + low) * 0.5f), 5.0f * dpi, ImGui::GetColorU32(ImGuiCol_Text));
         }
         ImGui::PopID();
     }
@@ -280,8 +266,7 @@ void App::drawTimeline() {
     ImGui::SetCursorScreenPos(ImVec2(corner.x, bottom));
     ImGui::Dummy(ImVec2(1.0f, 1.0f));
     // The moment that is shown; an effect that goes on without an end leaves it at the right edge
-    const float now = xOf(std::min(m_playTime, m_timeSpan));
-    draw->AddLine(ImVec2(now, corner.y), ImVec2(now, bottom), ImGui::GetColorU32(mkkit::warning()), 1.5f * dpi);
+    area.playhead(m_playTime, corner.y, bottom, ImGui::GetColorU32(mkkit::warning()));
     ImGui::End();
 }
 
