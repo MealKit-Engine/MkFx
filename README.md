@@ -9,6 +9,7 @@ build reread it on their own, so a save shows in the game at once.
   switches projects (unsaved effects are asked about first) and opens this one in the editor or another tool. Unsaved work is kept in the user's folder every 10 seconds; after a crash the next start offers to recover it.
 - **Effects** list: every `.fx` of the project with a small picture, search (Ctrl+F), new (Ctrl+N), duplicate (Ctrl+D), rename (F2),
   delete (Delete); a new one starts from a preset (`src/Presets.cpp`: sparks, explosion, smoke, trail, lightning, ...); a dot marks unsaved edits. Rename also changes the `.feedback` lines that use the effect; delete says how many there are and leaves them. Names in game code (`playEffect`) stay as they are.
+  A name with a slash (`fire/torch`) is a folder; tags are words the search finds too. **Save as preset** (Edit) keeps an effect as a preset of your own for every project.
   Files changed on disk are reread (edits you haven't saved are kept, with a notice).
 - **Preview**: the effect drawn by the game's renderer (`mkrender`, through the same `mkfx/Render.h` as the engine): fog, tone mapping, soft fade, light,
   distortion, project shaders and GPU particles look as in the game. Play (F5 / Space), repeat (L), pause (P), clear (Esc); drag to turn the camera, wheel to
@@ -21,6 +22,9 @@ build reread it on their own, so a save shows in the game at once.
   - Without a graphics card that can, or with **Drawn by: Simple**, it draws flat pictures instead: no fog, tone mapping, project shaders or distortion.
     The `...` button says why.
 - **Timeline**: a row per emitter, drag its start, end and bursts, hide or solo it; drag the ruler to see the effect at a moment.
+- **Shown in the game** (Preview menu, on by default): unsaved edits show in a running dev build and the editor of the same project; **Play in the game** plays
+  the effect there, in front of the camera. The game goes back to its files 5 seconds after MkFx is gone.
+- **Compare with A** (Preview menu): switches between your edits and the saved file, or the state **Keep this as A** kept; **Go back to A** is one undo step.
 - **Import pictures** (File, or the button beside **Picture**): one picture as it is, or the frames of an animation packed into one flipbook in
   `assets/textures`; the emitter gets the picture, columns and rows.
 - **Effect** inspector: the effect's **emitters** (add, duplicate, remove, order: a later one is drawn in front), its **parameters** (numbers and
@@ -28,7 +32,8 @@ build reread it on their own, so a save shows in the game at once.
   over the particle's life, take a value between two (each particle its own), or be multiplied by a parameter. On a curve or color ramp a
   double-click adds a point, drag moves it, right-click removes it; a picked point says how it goes on to the next (straight, smooth, slow start, slow end, hold).
   Lines the engine would ignore are listed; saving drops them. Undo/redo (Ctrl+Z / Ctrl+Y), save (Ctrl+S), save all (Ctrl+Shift+S).
-
+- **Starts from**: an effect may start from another one (`base`): it has all of it and keeps only what you change. **Copy emitter** and **Paste emitters**
+  (Edit) go between effects and projects, as text.
 - **Cost** (status bar): the most particles of one play alive at once and the pixels they draw over each other seen from 5 m, in screens
   (1 = every pixel once), in the warning color above 2. It is an estimate from the sizes, not a GPU timing.
 

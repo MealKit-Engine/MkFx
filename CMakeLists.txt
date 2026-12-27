@@ -89,6 +89,7 @@ if(TARGET mkrender)
     # A project's particle shaders are compiled for the preview with this build's DXC and flags; the shaders they include are beside the program
     target_compile_definitions(MkFx PRIVATE MKFX_HAS_RENDERER=1 MKFX_DXC_PATH="${MKRENDER_DXC}" MKFX_DXC_VERSION="v1.9.2609"
         MKFX_SHADER_FLAGS="${MKRENDER_HOT_FLAGS}" MKFX_SHADER_DIR="${MKRENDER_SHADER_DIR}")
+    add_custom_command(TARGET MkFx POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory ${MKFX_MKRENDER_DIR}/shaders $<TARGET_FILE_DIR:MkFx>/shaders) # in the packaged bin folder
     install(DIRECTORY ${MKFX_MKRENDER_DIR}/shaders DESTINATION .)
 endif()
 target_compile_definitions(MkFx PRIVATE MKFX_VERSION="${PROJECT_VERSION}")
