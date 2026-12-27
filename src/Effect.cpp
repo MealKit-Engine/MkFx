@@ -9,12 +9,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <system_error>
 
 namespace mkfx {
 namespace {
 
-#define MKFX_FIELD(key, kind, label, tip, group, lo, hi, log) {#key, Kind::kind, label, tip, group, lo, hi, log, offsetof(Effect, key)}
+#define MKFX_FIELD(key, kind, label, tip, group, lo, hi, log) {#key, Kind::kind, label, tip, group, lo, hi, log, offsetof(Emitter, key), {}}
+#define MKFX_CHOICE(key, label, tip, group, ...) {#key, Kind::Choice, label, tip, group, 0, 0, false, offsetof(Emitter, key), {__VA_ARGS__}}
+
+constexpr std::string_view kBlank = " \t";
 
 std::string_view trim(std::string_view t) {
     while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.remove_prefix(1);
@@ -22,7 +26,7 @@ std::string_view trim(std::string_view t) {
     return t;
 }
 
-// The engine's parseFloats: values separated by spaces, nothing else after them
+// Values separated by spaces, nothing else after them
 bool parseFloats(std::string_view text, float* out, int count) {
     const char* p = text.data();
     const char* const end = p + text.size();
@@ -47,6 +51,12 @@ void writeFloats(std::string& out, const float* values, int count) {
     }
 }
 
+std::string floatText(float v) {
+    std::string out;
+    writeFloats(out, &v, 1);
+    return out;
+}
+
 std::string colorText(Color c) {
     char text[16];
     if (c.a() == 0xFF) std::snprintf(text, sizeof(text), "#%02X%02X%02X", c.r(), c.g(), c.b());
@@ -66,29 +76,126 @@ bool parseColor(std::string_view text, Color& out) {
     return true;
 }
 
+bool parseUInt(std::string_view text, uint32_t& out) {
+    unsigned long long x = 0;
+    const std::from_chars_result r = std::from_chars(text.data(), text.data() + text.size(), x);
+    if (r.ec != std::errc{} || r.ptr != text.data() + text.size()) return false;
+    out = static_cast<uint32_t>(x);
+    return true;
+}
+
+bool parseOne(std::string_view text, float& out) { return parseFloats(text, &out, 1); }
+bool parseOne(std::string_view text, Color& out) { return parseColor(text, out); }
+std::string oneText(float v) { return floatText(v); }
+std::string oneText(Color c) { return colorText(c); }
+
 // The first word of rest, which moves on to the one after it
 std::string_view nextWord(std::string_view& rest) {
-    const size_t end = std::min(rest.find_first_of(" \t"), rest.size());
+    const size_t end = std::min(rest.find_first_of(kBlank), rest.size());
     const std::string_view word = rest.substr(0, end);
     rest = trim(rest.substr(end));
     return word;
 }
 
-// What the game can use as written (Feedback.cpp spawn, Particle.hlsl, render::particleSoftFlags). Speed, gravity, drag and spin may be
-// anything: below 0 they turn around
+// "<value>" or "<at> <value> [ease], <at> <value> [ease] ..."
+template <class V>
+bool parseKeys(std::string_view text, std::vector<Key<V>>& out) {
+    out.clear();
+    V single{};
+    text = trim(text);
+    if (text.find(',') == std::string_view::npos && parseOne(text, single)) {
+        out.push_back({0.0f, single, Ease::Linear});
+        return true;
+    }
+    for (bool more = true; more;) {
+        const size_t comma = text.find(',');
+        more = comma != std::string_view::npos;
+        std::string_view point = trim(text.substr(0, comma));
+        if (more) text = text.substr(comma + 1);
+        Key<V> key;
+        if (!parseOne(nextWord(point), key.at) || !(key.at >= 0.0f && key.at <= 1.0f) || (!out.empty() && key.at <= out.back().at)) return false;
+        if (!parseOne(nextWord(point), key.value)) return false;
+        if (!point.empty()) {
+            const auto ease = std::find(std::begin(kEaseNames), std::end(kEaseNames), point);
+            if (ease == std::end(kEaseNames)) return false;
+            key.ease = static_cast<Ease>(ease - std::begin(kEaseNames));
+        }
+        out.push_back(key);
+    }
+    return true;
+}
+
+template <class V>
+bool parseTrack(std::string_view text, Track<V>& out) {
+    const size_t bar = text.find('|');
+    Track<V> track;
+    if (!parseKeys(text.substr(0, bar), track.keys)) return false;
+    if (bar != std::string_view::npos && !parseKeys(text.substr(bar + 1), track.to)) return false;
+    out = std::move(track);
+    return true;
+}
+
+template <class V>
+std::string keysText(const std::vector<Key<V>>& keys) {
+    if (keys.empty()) return oneText(V{});
+    if (keys.size() == 1 && keys[0].at == 0.0f) return oneText(keys[0].value);
+    std::string out;
+    for (const Key<V>& key : keys) {
+        if (!out.empty()) out += ", ";
+        out += floatText(key.at) + " " + oneText(key.value);
+        if (key.ease != Ease::Linear) out += std::string(" ") + kEaseNames[static_cast<size_t>(key.ease)];
+    }
+    return out;
+}
+
+template <class V>
+std::string trackText(const Track<V>& track) {
+    return keysText(track.keys) + (track.to.empty() ? std::string() : " | " + keysText(track.to));
+}
+
+// The place between two points, and which: the segment a curve is in at `at`
+template <class V, class Mix>
+V sampleKeys(const std::vector<Key<V>>& keys, float at, Mix&& mix) {
+    if (keys.empty()) return V{};
+    if (at < keys[0].at) return keys[0].value;
+    for (size_t i = 1; i < keys.size(); ++i) {
+        const Key<V>&from = keys[i - 1], &to = keys[i];
+        if (at < to.at) return mix(from.value, to.value, eased(from.ease, (at - from.at) / (to.at - from.at)));
+    }
+    return keys.back().value;
+}
+
+float mixFloat(float a, float b, float t) { return a + (b - a) * t; }
+Color mixOne(Color a, Color b, float t) { return Color{mixColor(a, b, t)}; }
+
+// What the game can use as written (Sim.cpp, Particle.hlsl, render::particleSoftFlags). Speed, gravity, drag and spin may be anything: below 0
+// they turn around
 struct Range {
     std::string_view key;
     float lo, hi;
 };
 constexpr float kNoLimit = std::numeric_limits<float>::infinity();
 constexpr Range kRanges[] = {
-    {"count", 1.0f, static_cast<float>(kMaxParticles)}, {"lifetime", 0.01f, kNoLimit}, {"lifetimeRandom", 0.0f, 1.0f}, {"radius", 0.0f, kNoLimit},
-    {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"sizeStart", 0.0f, kNoLimit}, {"sizeEnd", 0.0f, kNoLimit}, {"sizeKeys", 0.0f, kNoLimit},
-    {"softness", 0.0f, 1.0f}, {"softDepth", 0.0f, 65.5f},
+    {"count", 1.0f, static_cast<float>(kMaxParticles)}, {"delay", 0.0f, kNoLimit}, {"lifetime", 0.01f, kNoLimit}, {"lifetimeRandom", 0.0f, 1.0f},
+    {"radius", 0.0f, kNoLimit}, {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"size", 0.0f, kNoLimit}, {"softness", 0.0f, 1.0f},
+    {"softDepth", 0.0f, 65.5f},
+    {"sizeStart", 0.0f, kNoLimit}, {"sizeEnd", 0.0f, kNoLimit}, {"sizeKeys", 0.0f, kNoLimit}, // format 1
 };
 
-// Why the game can't use this value as written, empty when it can. text: a value parseValue took
-std::string rangeProblem(const Effect& effect, const Field& field, std::string_view text) {
+// Why the game can't use these values of a line as written, empty when it can
+std::string rangeProblem(std::string_view key, std::string_view text, const std::vector<float>& values, bool whole = false) {
+    const std::string shown = std::string(key) + " " + std::string(text);
+    if (std::any_of(values.begin(), values.end(), [](float v) { return !std::isfinite(v); })) return shown + " is not a finite number";
+    for (const Range& r : kRanges) {
+        if (r.key != key || std::all_of(values.begin(), values.end(), [&](float v) { return v >= r.lo && v <= r.hi; })) continue;
+        if (r.hi == kNoLimit) return shown + " is out of range (" + floatText(r.lo) + " or more)";
+        return shown + " is out of range (" + floatText(r.lo) + " to " + (whole ? std::to_string(static_cast<uint32_t>(r.hi)) : floatText(r.hi)) + ")";
+    }
+    return {};
+}
+
+std::string rangeProblem(const Emitter& emitter, const Field& field, std::string_view text) {
+    const void* p = at(emitter, field);
     std::vector<float> values;
     switch (field.kind) {
     case Kind::UInt: { // from the text: the field holds only the low 32 bits of a bigger number
@@ -97,40 +204,118 @@ std::string rangeProblem(const Effect& effect, const Field& field, std::string_v
         values.push_back(static_cast<float>(x));
         break;
     }
-    case Kind::Float: values.push_back(*static_cast<const float*>(at(effect, field))); break;
+    case Kind::Float: values.push_back(*static_cast<const float*>(p)); break;
     case Kind::Vec3: {
-        const Vec3 v = *static_cast<const Vec3*>(at(effect, field));
+        const Vec3 v = *static_cast<const Vec3*>(p);
         values = {v.x, v.y, v.z};
         break;
     }
-    case Kind::SizeKeys:
-        for (const SizeKey& key : *static_cast<const std::vector<SizeKey>*>(at(effect, field))) values.push_back(key.size);
+    case Kind::Curve:
+        for (const CurveKey& key : static_cast<const Curve*>(p)->keys) values.push_back(key.value);
+        for (const CurveKey& key : static_cast<const Curve*>(p)->to) values.push_back(key.value);
         break;
-    case Kind::Color:
-    case Kind::Bool:
-    case Kind::ColorKeys: return {};
+    case Kind::Gradient:
+    case Kind::Choice: return {};
     }
-    const std::string shown = std::string(field.key) + " " + std::string(text);
-    if (std::any_of(values.begin(), values.end(), [](float v) { return !std::isfinite(v); })) return shown + " is not a finite number";
-    for (const Range& r : kRanges) {
-        if (r.key != field.key || std::all_of(values.begin(), values.end(), [&](float v) { return v >= r.lo && v <= r.hi; })) continue;
-        std::string range;
-        writeFloats(range, &r.lo, 1);
-        if (r.hi == kNoLimit) return shown + " is out of range (" + range + " or more)";
-        range += " to ";
-        if (field.kind == Kind::UInt) range += std::to_string(static_cast<uint32_t>(r.hi));
-        else writeFloats(range, &r.hi, 1);
-        return shown + " is out of range (" + range + ")";
+    return rangeProblem(field.key, text, values, field.kind == Kind::UInt);
+}
+
+// ---------------------------------------------------------------- Format 1: the look was a start value, keys between, and an end value
+
+struct Old {
+    float sizeStart = 0.25f, sizeEnd = 0.05f;
+    std::vector<CurveKey> sizeKeys;
+    Color colorStart = Color::rgb(255, 220, 140), colorEnd = Color::rgb(255, 80, 20, 0);
+    std::vector<ColorKey> colorKeys;
+};
+
+// "<at> <value> <at> <value> ...", places above 0 and below 1
+template <class V>
+bool parseOldKeys(std::string_view text, std::vector<Key<V>>& out) {
+    std::vector<Key<V>> keys;
+    for (std::string_view rest = trim(text); !rest.empty();) {
+        Key<V> key;
+        if (!parseOne(nextWord(rest), key.at) || !(key.at > (keys.empty() ? 0.0f : keys.back().at) && key.at < 1.0f) || !parseOne(nextWord(rest), key.value)) return false;
+        keys.push_back(key);
     }
-    return {};
+    out = std::move(keys);
+    return true;
+}
+
+template <class V>
+Track<V> joined(V start, const std::vector<Key<V>>& keys, V end) {
+    if (keys.empty() && start == end) return Track<V>(start);
+    Track<V> track(start);
+    track.keys.insert(track.keys.end(), keys.begin(), keys.end());
+    track.keys.push_back({1.0f, end, Ease::Linear});
+    return track;
+}
+
+// One line of format 1 that format 2 writes differently. Nothing: not such a line; false: a bad value
+std::optional<bool> parseOld(Old& old, Emitter& emitter, std::string_view key, std::string_view value, std::string& range) {
+    std::vector<float> values;
+    bool ok = false;
+    if (key == "sizeStart" || key == "sizeEnd") {
+        float& v = key == "sizeStart" ? old.sizeStart : old.sizeEnd;
+        ok = parseOne(value, v);
+        values.push_back(v);
+    } else if (key == "sizeKeys") {
+        ok = parseOldKeys(value, old.sizeKeys);
+        for (const CurveKey& k : old.sizeKeys) values.push_back(k.value);
+    } else if (key == "colorStart" || key == "colorEnd") ok = parseColor(value, key == "colorStart" ? old.colorStart : old.colorEnd);
+    else if (key == "colorKeys") ok = parseOldKeys(value, old.colorKeys);
+    else if (key == "additive") {
+        const bool on = value == "true" || value == "1";
+        ok = on || value == "false" || value == "0";
+        if (ok) emitter.blend = on ? Blend::Add : Blend::Alpha;
+    } else return std::nullopt;
+    if (ok) range = rangeProblem(key, value, values);
+    return ok;
+}
+
+// "<value> * <param>" cut in two; param is empty without one
+std::string_view cutParam(std::string_view text, std::string_view& param) {
+    const size_t star = text.rfind('*');
+    param = {};
+    if (star == std::string_view::npos) return text;
+    param = trim(text.substr(star + 1));
+    return trim(text.substr(0, star));
+}
+
+bool parseParam(std::string_view text, Param& out) {
+    out = {};
+    std::string_view rest = trim(text);
+    out.name = std::string(nextWord(rest));
+    if (!validName(out.name)) return false;
+    if (!rest.empty() && rest[0] == '#') {
+        out.isColor = true;
+        return parseColor(rest, out.color);
+    }
+    float v[3];
+    if (parseFloats(rest, v, 3)) {
+        out.value = v[0], out.lo = v[1], out.hi = v[2];
+        return out.lo <= out.hi;
+    }
+    return parseFloats(rest, &out.value, 1);
+}
+
+std::string paramText(const Param& p) {
+    if (p.isColor) return p.name + " " + colorText(p.color);
+    return p.name + " " + floatText(p.value) + (p.lo < p.hi ? " " + floatText(p.lo) + " " + floatText(p.hi) : std::string());
+}
+
+Color multiply(Color a, Color b) {
+    const auto ch = [](uint8_t x, uint8_t y) { return static_cast<uint8_t>((static_cast<uint32_t>(x) * y + 127u) / 255u); };
+    return Color::rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()));
 }
 
 } // namespace
 
 const std::vector<Field>& fields() {
-    // Same order, keys and defaults as module-feedback Feedback.h MEALKIT_STRUCT(Effect)
+    // The order of the lines in a file and of the rows in an inspector
     static const std::vector<Field> list = {
         MKFX_FIELD(count, UInt, "Count", "Particles at full strength", "Emission", 1, 512, true),
+        MKFX_FIELD(delay, Float, "Delay", "Starts this long after the effect (s)", "Emission", 0, 5, false),
         MKFX_FIELD(lifetime, Float, "Lifetime", "Lifetime (s)", "Emission", 0.02f, 5.0f, true),
         MKFX_FIELD(lifetimeRandom, Float, "Lifetime random", "Lifetime random part (0 to 1)", "Emission", 0, 1, false),
         MKFX_FIELD(radius, Float, "Radius", "Start inside this sphere (m)", "Emission", 0, 5, false),
@@ -138,18 +323,14 @@ const std::vector<Field>& fields() {
         MKFX_FIELD(spread, Float, "Spread", "Spread (0 straight, 1 every way)", "Emission", 0, 1, false),
         MKFX_FIELD(speed, Float, "Speed", "Speed (m/s)", "Motion", 0, 30, false),
         MKFX_FIELD(speedRandom, Float, "Speed random", "Speed random part (0 to 1)", "Motion", 0, 1, false),
-        MKFX_FIELD(gravity, Float, "Gravity", "Gravity (m/s2, down)", "Motion", -20, 30, false),
-        MKFX_FIELD(drag, Float, "Drag", "Drag (1/s)", "Motion", 0, 10, false),
-        MKFX_FIELD(sizeStart, Float, "Size at start", "Size at start (m)", "Look", 0, 3, false),
-        MKFX_FIELD(sizeEnd, Float, "Size at end", "Size at end (m)", "Look", 0, 3, false),
-        MKFX_FIELD(sizeKeys, SizeKeys, "Size keys", "Sizes in between: share of life and size (m), like 0.2 0.6 0.5 0.3 (empty is straight)", "Look", 0, 3, false),
-        MKFX_FIELD(colorStart, Color, "Color at start", "Color at start", "Look", 0, 1, false),
-        MKFX_FIELD(colorEnd, Color, "Color at end", "Color at end", "Look", 0, 1, false),
-        MKFX_FIELD(colorKeys, ColorKeys, "Color keys", "Colors in between: share of life and color, like 0.2 #FFFFFF 0.6 #FF8800 (empty is straight)", "Look", 0, 1, false),
+        MKFX_FIELD(gravity, Curve, "Gravity", "Gravity (m/s2, down)", "Motion", -20, 30, false),
+        MKFX_FIELD(drag, Curve, "Drag", "Drag (1/s)", "Motion", 0, 10, false),
+        MKFX_FIELD(size, Curve, "Size", "Size (m)", "Look", 0, 3, false),
+        MKFX_FIELD(color, Gradient, "Color", "Color and opacity", "Look", 0, 1, false),
         MKFX_FIELD(softness, Float, "Softness", "Edge softness (0 to 1)", "Look", 0, 1, false),
         MKFX_FIELD(softDepth, Float, "Soft depth", "Soft depth fade (m, 0: hard where it meets a surface)", "Look", 0, 2, false),
-        MKFX_FIELD(spin, Float, "Spin", "Spin (turns per second, random sign)", "Look", 0, 5, false),
-        MKFX_FIELD(additive, Bool, "Additive", "Additive (glow)", "Look", 0, 1, false),
+        MKFX_FIELD(spin, Curve, "Spin", "Spin (turns per second, random sign)", "Look", 0, 5, false),
+        MKFX_CHOICE(blend, "Blend", "How particles mix with what is behind them: add glows, alpha covers", "Look", "add", "alpha"),
     };
     return list;
 }
@@ -160,93 +341,176 @@ const Field* findField(std::string_view key) {
     return nullptr;
 }
 
-std::string formatValue(const Effect& effect, const Field& field) {
-    const void* p = at(effect, field);
+bool bindable(const Field& field, bool colorParam) {
+    if (colorParam) return field.kind == Kind::Gradient;
+    return field.kind == Kind::UInt || field.kind == Kind::Float || field.kind == Kind::Curve;
+}
+
+float eased(Ease ease, float t) {
+    switch (ease) {
+    case Ease::Linear: return t;
+    case Ease::Smooth: return t * t * (3.0f - 2.0f * t);
+    case Ease::In: return t * t;
+    case Ease::Out: return 1.0f - (1.0f - t) * (1.0f - t);
+    case Ease::Hold: return 0.0f;
+    }
+    return t;
+}
+
+uint32_t mixColor(Color a, Color b, float t) {
+    auto ch = [&](uint32_t shift) {
+        const float x = static_cast<float>((a.value >> shift) & 0xFF), y = static_cast<float>((b.value >> shift) & 0xFF);
+        return static_cast<uint32_t>(x + (y - x) * t + 0.5f) << shift;
+    };
+    return ch(0) | ch(8) | ch(16) | ch(24);
+}
+
+float sample(const std::vector<CurveKey>& keys, float at) { return sampleKeys(keys, at, mixFloat); }
+Color sample(const std::vector<ColorKey>& keys, float at) { return sampleKeys(keys, at, mixOne); }
+float sample(const Curve& curve, float at, float mix) {
+    const float a = sample(curve.keys, at);
+    return curve.to.empty() ? a : mixFloat(a, sample(curve.to, at), mix);
+}
+Color sample(const Gradient& gradient, float at, float mix) {
+    const Color a = sample(gradient.keys, at);
+    return gradient.to.empty() ? a : mixOne(a, sample(gradient.to, at), mix);
+}
+
+const Param* findParam(const Effect& effect, std::string_view name) {
+    for (const Param& p : effect.params)
+        if (p.name == name) return &p;
+    return nullptr;
+}
+
+const std::string* boundParam(const Emitter& emitter, std::string_view field) {
+    for (const Binding& b : emitter.bindings)
+        if (b.field == field) return &b.param;
+    return nullptr;
+}
+
+void bindParam(Emitter& emitter, std::string_view field, std::string_view param) {
+    std::erase_if(emitter.bindings, [&](const Binding& b) { return b.field == field; });
+    if (param.empty()) return;
+    emitter.bindings.push_back({std::string(field), std::string(param)});
+    // In the order of the fields, so that two emitters with the same bindings are equal however they were made
+    const auto place = [](const Binding& b) { return findField(b.field); };
+    std::stable_sort(emitter.bindings.begin(), emitter.bindings.end(), [&](const Binding& a, const Binding& b) { return place(a) < place(b); });
+}
+
+Emitter resolved(const Emitter& emitter, const std::vector<Param>& params) {
+    Emitter out = emitter;
+    out.bindings.clear();
+    for (const Binding& b : emitter.bindings) {
+        const Field* field = findField(b.field);
+        const auto param = std::find_if(params.begin(), params.end(), [&](const Param& p) { return p.name == b.param; });
+        if (!field || param == params.end() || !bindable(*field, param->isColor)) continue;
+        void* p = at(out, *field);
+        const float by = param->value;
+        switch (field->kind) {
+        case Kind::UInt: {
+            uint32_t& v = *static_cast<uint32_t*>(p);
+            v = static_cast<uint32_t>(std::clamp(static_cast<float>(v) * by + 0.5f, 0.0f, static_cast<float>(kMaxParticles)));
+            break;
+        }
+        case Kind::Float: *static_cast<float*>(p) *= by; break;
+        case Kind::Curve:
+            for (std::vector<CurveKey>* keys : {&static_cast<Curve*>(p)->keys, &static_cast<Curve*>(p)->to})
+                for (CurveKey& key : *keys) key.value *= by;
+            break;
+        case Kind::Gradient:
+            for (std::vector<ColorKey>* keys : {&static_cast<Gradient*>(p)->keys, &static_cast<Gradient*>(p)->to})
+                for (ColorKey& key : *keys) key.value = multiply(key.value, param->color);
+            break;
+        case Kind::Vec3:
+        case Kind::Choice: break;
+        }
+    }
+    return out;
+}
+
+std::string formatValue(const Emitter& emitter, const Field& field) {
+    const void* p = at(emitter, field);
     std::string out;
     switch (field.kind) {
     case Kind::UInt: out = std::to_string(*static_cast<const uint32_t*>(p)); break;
     case Kind::Float: writeFloats(out, static_cast<const float*>(p), 1); break;
     case Kind::Vec3: writeFloats(out, &static_cast<const Vec3*>(p)->x, 3); break;
-    case Kind::Bool: out = *static_cast<const bool*>(p) ? "true" : "false"; break;
-    case Kind::Color: {
-        out = colorText(*static_cast<const Color*>(p));
-        break;
+    case Kind::Curve: out = trackText(*static_cast<const Curve*>(p)); break;
+    case Kind::Gradient: out = trackText(*static_cast<const Gradient*>(p)); break;
+    case Kind::Choice: out = field.choices[std::min<size_t>(*static_cast<const uint32_t*>(p), field.choices.size() - 1)]; break;
     }
-    case Kind::SizeKeys:
-        for (const SizeKey& key : *static_cast<const std::vector<SizeKey>*>(p)) {
-            if (!out.empty()) out += ' ';
-            const float v[2] = {key.at, key.size};
-            writeFloats(out, v, 2);
-        }
-        break;
-    case Kind::ColorKeys:
-        for (const ColorKey& key : *static_cast<const std::vector<ColorKey>*>(p)) {
-            if (!out.empty()) out += ' ';
-            writeFloats(out, &key.at, 1);
-            out += " " + colorText(key.color);
-        }
-        break;
-    }
+    if (const std::string* param = boundParam(emitter, field.key)) out += " * " + *param;
     return out;
 }
 
-bool parseValue(Effect& effect, const Field& field, std::string_view text) {
-    void* p = at(effect, field);
+bool parseValue(Emitter& emitter, const Field& field, std::string_view text) {
+    std::string_view param;
+    const std::string_view value = cutParam(trim(text), param);
+    if (value.size() != trim(text).size() && (!validName(param) || (!bindable(field, false) && !bindable(field, true)))) return false;
+    void* p = at(emitter, field);
+    bool ok = false;
     switch (field.kind) {
-    case Kind::UInt: {
-        unsigned long long x = 0;
-        const std::from_chars_result r = std::from_chars(text.data(), text.data() + text.size(), x);
-        if (r.ec != std::errc{} || r.ptr != text.data() + text.size()) return false;
-        *static_cast<uint32_t*>(p) = static_cast<uint32_t>(x);
-        return true;
+    case Kind::UInt: ok = parseUInt(value, *static_cast<uint32_t*>(p)); break;
+    case Kind::Float: {
+        float v = 0.0f;
+        if ((ok = parseOne(value, v))) *static_cast<float*>(p) = v;
+        break;
     }
-    case Kind::Float: return parseFloats(text, static_cast<float*>(p), 1);
     case Kind::Vec3: {
         float v[3];
-        if (!parseFloats(text, v, 3)) return false;
-        *static_cast<Vec3*>(p) = Vec3{v[0], v[1], v[2]};
-        return true;
+        if ((ok = parseFloats(value, v, 3))) *static_cast<Vec3*>(p) = Vec3{v[0], v[1], v[2]};
+        break;
     }
-    case Kind::Bool:
-        if (text == "true" || text == "1") *static_cast<bool*>(p) = true;
-        else if (text == "false" || text == "0") *static_cast<bool*>(p) = false;
-        else return false;
-        return true;
-    case Kind::Color: {
-        return parseColor(text, *static_cast<Color*>(p));
+    case Kind::Curve: ok = parseTrack(value, *static_cast<Curve*>(p)); break;
+    case Kind::Gradient: ok = parseTrack(value, *static_cast<Gradient*>(p)); break;
+    case Kind::Choice:
+        for (size_t i = 0; i < field.choices.size(); ++i)
+            if (value == field.choices[i]) *static_cast<uint32_t*>(p) = static_cast<uint32_t>(i), ok = true;
+        break;
     }
-    case Kind::SizeKeys: {
-        std::vector<SizeKey> keys;
-        for (std::string_view rest = trim(text); !rest.empty();) {
-            SizeKey key;
-            if (!parseFloats(nextWord(rest), &key.at, 1) || !(key.at > (keys.empty() ? 0.0f : keys.back().at) && key.at < 1.0f) ||
-                !parseFloats(nextWord(rest), &key.size, 1))
-                return false;
-            keys.push_back(key);
-        }
-        *static_cast<std::vector<SizeKey>*>(p) = std::move(keys);
-        return true;
-    }
-    case Kind::ColorKeys: {
-        std::vector<ColorKey> keys;
-        for (std::string_view rest = trim(text); !rest.empty();) {
-            ColorKey key;
-            if (!parseFloats(nextWord(rest), &key.at, 1) || !(key.at > (keys.empty() ? 0.0f : keys.back().at) && key.at < 1.0f) ||
-                !parseColor(nextWord(rest), key.color))
-                return false;
-            keys.push_back(key);
-        }
-        *static_cast<std::vector<ColorKey>*>(p) = std::move(keys);
-        return true;
-    }
-    }
-    return false;
+    if (ok) bindParam(emitter, field.key, param);
+    return ok;
 }
+
+uint32_t versionOf(std::string_view text) {
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = std::min(text.find('\n', start), text.size());
+        std::string_view line = trim(text.substr(start, end - start));
+        start = end + 1;
+        if (line.empty() || line[0] == '#') continue;
+        if (line.substr(0, 8) != "@format ") return 1;
+        line = trim(line.substr(8));
+        nextWord(line);
+        uint32_t version = 1;
+        parseUInt(line, version);
+        return version;
+    }
+    return 1;
+}
+
+constexpr std::string_view kHeaderStart = "# MealKit particle effect"; // kHeader and what older versions wrote there: not a comment of the user
 
 bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems, std::vector<Problem>* outOfRange) {
     const auto report = [&](int line, std::string message) {
         if (problems) problems->push_back({line, std::move(message)});
     };
+    const uint32_t version = versionOf(text);
+    effect.comment.clear();
+    effect.params.clear();
+    effect.emitters.clear();
+    std::string comment; // lines not given to the effect or an emitter yet
+    const auto keepComment = [&](std::string& to) {
+        to += comment;
+        comment.clear();
+    };
+    Old old;
+    if (version < 2) effect.emitters.emplace_back();
+    struct Bound { // checked at the end: a param line may come after the emitter that uses it
+        int line;
+        const Field* field;
+        std::string param;
+    };
+    std::vector<Bound> bound;
     size_t start = 0;
     int lineNo = 0;
     while (start < text.size()) {
@@ -255,42 +519,107 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
         const std::string_view line = trim(text.substr(start, end - start));
         start = end + 1;
         ++lineNo;
-        if (line.empty() || line[0] == '#') continue;
-        if (line[0] == '@') { // "@format effect 1" (core/TextFormat.h readFormatLine)
-            const std::string_view rest = trim(line.substr(1));
-            if (rest.substr(0, 7) != "format ") {
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            if (line.substr(0, kHeaderStart.size()) != kHeaderStart) comment += std::string(line) + "\n";
+            continue;
+        }
+        if (version < 2 || line[0] == '@') keepComment(effect.comment);
+        if (line[0] == '@') { // "@format effect 2" (engine core/TextFormat.h readFormatLine)
+            std::string_view rest = trim(line.substr(1));
+            if (nextWord(rest) != "format") {
                 report(lineNo, "unknown line '" + std::string(line) + "'");
                 continue;
             }
-            const std::string_view value = trim(rest.substr(7));
-            const size_t space = value.find(' ');
-            const std::string_view kind = value.substr(0, space);
+            const std::string_view kind = nextWord(rest);
             if (kind != kFormatKind) {
                 report(lineNo, "this is a '" + std::string(kind) + "' file, not an effect");
+                effect = {};
                 return false;
             }
-            const unsigned long version = space == std::string_view::npos ? 1 : std::strtoul(std::string(value.substr(space + 1)).c_str(), nullptr, 10);
-            if (version > kFormatVersion) report(lineNo, "format version " + std::to_string(version) + " is newer than this tool reads; only known keys are read");
+            if (version > kFormatVersion) report(lineNo, "format version " + std::to_string(version) + " is newer than this reads; only known keys are read");
             continue;
         }
-        const size_t space = line.find(' ');
-        const std::string_view key = line.substr(0, space);
-        const std::string_view value = space == std::string_view::npos ? std::string_view() : trim(line.substr(space + 1));
+        std::string_view value = line;
+        const std::string_view key = nextWord(value);
+        if (version >= 2 && key == "param") {
+            keepComment(effect.comment);
+            Param param;
+            if (!parseParam(value, param)) report(lineNo, "bad parameter '" + std::string(value) + "' (a name, then a number and maybe its range, or a color; line ignored)");
+            else if (findParam(effect, param.name)) report(lineNo, "a second parameter '" + param.name + "' (line ignored)");
+            else effect.params.push_back(std::move(param));
+            continue;
+        }
+        if (version >= 2 && key == "emitter") {
+            Emitter e;
+            e.name = std::string(value);
+            if (!validName(e.name)) {
+                report(lineNo, "'" + e.name + "' can't name an emitter (letters, digits, _ and -)");
+                e.name = freeEmitterName(effect, "emitter");
+            } else if (const std::string free = freeEmitterName(effect, e.name); free != e.name) {
+                report(lineNo, "a second emitter '" + e.name + "' (read as " + free + ")");
+                e.name = free;
+            }
+            keepComment(e.comment);
+            effect.emitters.push_back(std::move(e));
+            continue;
+        }
+        if (effect.emitters.empty()) {
+            report(lineNo, "'" + std::string(key) + "' before the first emitter (line ignored)");
+            continue;
+        }
+        Emitter& emitter = effect.emitters.back();
+        keepComment(emitter.comment);
+        std::string range;
+        if (version < 2) {
+            if (const std::optional<bool> ok = parseOld(old, emitter, key, value, range)) {
+                if (!*ok) report(lineNo, "bad value '" + std::string(value) + "' for " + std::string(key) + " (line ignored)");
+                else if (outOfRange && !range.empty()) outOfRange->push_back({lineNo, std::move(range)});
+                continue;
+            }
+        }
         const Field* field = findField(key);
         if (!field) {
             report(lineNo, "unknown field '" + std::string(key) + "' (line ignored)");
             continue;
         }
-        if (!parseValue(effect, *field, value)) report(lineNo, "bad value '" + std::string(value) + "' for " + field->key + " (line ignored)");
-        else if (outOfRange)
-            if (std::string why = rangeProblem(effect, *field, value); !why.empty()) outOfRange->push_back({lineNo, std::move(why)});
+        if (!parseValue(emitter, *field, value)) {
+            report(lineNo, "bad value '" + std::string(value) + "' for " + field->key + " (line ignored)");
+            continue;
+        }
+        if (const std::string* param = boundParam(emitter, field->key)) bound.push_back({lineNo, field, *param});
+        if (outOfRange) {
+            std::string_view param;
+            range = rangeProblem(emitter, *field, cutParam(value, param));
+            if (!range.empty()) outOfRange->push_back({lineNo, std::move(range)});
+        }
     }
+    keepComment(version < 2 || effect.emitters.empty() ? effect.comment : effect.emitters.back().comment);
+    if (version < 2) {
+        effect.emitters[0].size = joined(old.sizeStart, old.sizeKeys, old.sizeEnd);
+        effect.emitters[0].color = joined(old.colorStart, old.colorKeys, old.colorEnd);
+    }
+    for (const Bound& b : bound) {
+        const Param* param = findParam(effect, b.param);
+        if (!param) report(b.line, "no parameter named '" + b.param + "' (" + b.field->key + " is not multiplied)");
+        else if (!bindable(*b.field, param->isColor))
+            report(b.line, std::string(b.field->key) + " can't be multiplied by " + (param->isColor ? "the color " : "the number ") + b.param);
+    }
+    if (effect.emitters.empty()) report(std::max(lineNo, 1), "no emitter: the effect draws nothing");
     return true;
 }
 
 std::string write(const Effect& effect) {
-    std::string out = std::string("# ") + kHeader + "\n@format " + kFormatKind + " " + std::to_string(kFormatVersion) + "\n";
-    for (const Field& f : fields()) out += std::string(f.key) + " " + formatValue(effect, f) + "\n";
+    std::string out = std::string("# ") + kHeader + "\n" + effect.comment + "@format " + kFormatKind + " " + std::to_string(kFormatVersion) + "\n";
+    for (const Param& p : effect.params) out += "param " + paramText(p) + "\n";
+    static const Emitter defaults;
+    for (const Emitter& e : effect.emitters) {
+        out += "\n" + e.comment + "emitter " + e.name + "\n";
+        for (const Field& f : fields()) {
+            const std::string value = formatValue(e, f);
+            if (value != formatValue(defaults, f)) out += std::string("  ") + f.key + " " + value + "\n";
+        }
+    }
     return out;
 }
 
@@ -299,6 +628,12 @@ bool validName(std::string_view name) {
     for (const char c : name)
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
     return true;
+}
+
+std::string freeEmitterName(const Effect& effect, std::string_view base) {
+    std::string name(base);
+    for (int i = 2; std::any_of(effect.emitters.begin(), effect.emitters.end(), [&](const Emitter& e) { return e.name == name; }); ++i) name = std::string(base) + std::to_string(i);
+    return name;
 }
 
 namespace {

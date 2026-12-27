@@ -1,10 +1,22 @@
 #pragma once
 
-// One particle effect = assets/effects/<name>.fx (engine module-feedback `feedback::Effect`, `@format effect 1`,
-// engine docs/DECISIONS.md 2026-10-27 "Particles use our own runtime"). This is the same struct without the engine: the
-// fields, their order, defaults and text form are the engine's, so a file MkFx writes is the file the editor would write.
-// When the engine adds a field, add it here in the same place (kFields) and bump nothing else: readers skip unknown keys.
+// One particle effect = assets/effects/<name>.fx ("@format effect 2", engine docs/DECISIONS.md "The effect file gets a format 2" and
+// "Effect format 2 as written"). This library is the format and the particle update of both MkFx and the engine (module-feedback), which
+// vendors it in third_party/mkfx, so the preview and the game can't differ. No engine headers here.
+//
+//   @format effect 2
+//   param power 1 0 3              <- a number (or a color) a game may set by name: name, default, and the slider's range
+//
+//   emitter sparks                 <- one block per emitter; only fields that differ from the default are written
+//     count 40 * power             <- "* <param>" multiplies a value by a parameter
+//     size 0 0.1, 0.3 0.4 smooth, 1 0      <- a curve over the particle's life: place, value and how it goes on to the next point
+//     gravity 4 | 9                <- between two curves (or numbers): each particle takes its own mix
+//     color 0 #FFF0C0, 1 #FF501400
+//
+// Format 1 (one emitter, its fields without a block) is still read and becomes one emitter named "main" that gives the same particles.
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,63 +41,130 @@ struct Color {
     bool operator==(const Color&) const = default;
 };
 
-// A point the size or color goes through between start and end: its place is a share of the life, above 0 and below 1, in order
-struct SizeKey {
-    float at = 0.0f, size = 0.0f;
-    bool operator==(const SizeKey&) const = default;
-};
-struct ColorKey {
+// How a curve goes from a point to the next one
+enum class Ease : uint8_t { Linear, Smooth, In, Out, Hold };
+inline constexpr const char* kEaseNames[] = {"linear", "smooth", "in", "out", "hold"};
+float eased(Ease ease, float t); // t and the result: 0..1
+
+// A point of a curve. at: its place, 0..1 of the particle's life, each point after the one before
+template <class V>
+struct Key {
     float at = 0.0f;
-    Color color;
-    bool operator==(const ColorKey&) const = default;
+    V value{};
+    Ease ease = Ease::Linear;
+    bool operator==(const Key&) const = default;
 };
 
-struct Effect {
+// A value over a particle's life. One point: always that value. Before the first and after the last point it stays.
+// to: a second curve; each particle then has its own fixed mix of the two (empty: every particle takes keys)
+template <class V>
+struct Track {
+    std::vector<Key<V>> keys, to;
+    Track() = default;
+    Track(V constant) : keys{{0.0f, constant, Ease::Linear}} {}
+    Track(std::initializer_list<Key<V>> points) : keys(points) {}
+    bool constant() const { return keys.size() == 1 && to.empty(); }
+    bool random() const { return !to.empty(); }
+    bool operator==(const Track&) const = default;
+};
+using Curve = Track<float>;
+using Gradient = Track<Color>;
+using CurveKey = Key<float>;
+using ColorKey = Key<Color>;
+
+float sample(const std::vector<CurveKey>& keys, float at);
+Color sample(const std::vector<ColorKey>& keys, float at);
+// mix: 0..1, the particle's place between keys and to
+float sample(const Curve& curve, float at, float mix);
+Color sample(const Gradient& gradient, float at, float mix);
+uint32_t mixColor(Color a, Color b, float t); // per channel in sRGB bytes
+
+enum class Blend : uint32_t { Add, Alpha };
+
+// "<field> <value> * <param>": the emitter's field times an effect's parameter
+struct Binding {
+    std::string field, param;
+    bool operator==(const Binding&) const = default;
+};
+
+// One source of particles in an effect
+struct Emitter {
+    std::string name = "main";
+    // Emission
     uint32_t count = 24;
+    float delay = 0.0f;
     float lifetime = 0.6f;
     float lifetimeRandom = 0.3f;
     float radius = 0.1f;
     Vec3 direction{0.0f, 1.0f, 0.0f};
     float spread = 0.6f;
+    // Motion
     float speed = 4.0f;
     float speedRandom = 0.5f;
-    float gravity = 6.0f;
-    float drag = 2.0f;
-    float sizeStart = 0.25f;
-    float sizeEnd = 0.05f;
-    std::vector<SizeKey> sizeKeys; // the engine keeps the text and reads it at load; the file is the same
-    Color colorStart = Color::rgb(255, 220, 140);
-    Color colorEnd = Color::rgb(255, 80, 20, 0);
-    std::vector<ColorKey> colorKeys;
+    Curve gravity{6.0f};
+    Curve drag{2.0f};
+    // Look
+    Curve size{{0.0f, 0.25f}, {1.0f, 0.05f}};
+    Gradient color{{0.0f, Color::rgb(255, 220, 140)}, {1.0f, Color::rgb(255, 80, 20, 0)}};
     float softness = 0.6f;
-    float softDepth = 0.0f; // not in the preview: it has no surfaces
-    float spin = 0.0f;
-    bool additive = true;
+    float softDepth = 0.0f;
+    Curve spin{0.0f};
+    Blend blend = Blend::Add;
 
+    std::vector<Binding> bindings;
+    std::string comment; // "# ..." lines of the file about this emitter, kept when it is saved (written above the block)
+
+    bool operator==(const Emitter&) const = default;
+};
+
+// A named value of the effect. A number has a range for sliders (lo < hi; equal: none), a color multiplies per channel
+struct Param {
+    std::string name;
+    bool isColor = false;
+    float value = 1.0f, lo = 0.0f, hi = 0.0f;
+    Color color;
+    bool operator==(const Param&) const = default;
+};
+
+struct Effect {
+    std::string comment; // like Emitter::comment: the lines above the first emitter
+    std::vector<Param> params;
+    std::vector<Emitter> emitters{Emitter{}};
     bool operator==(const Effect&) const = default;
 };
 
-enum class Kind { UInt, Float, Vec3, Color, Bool, SizeKeys, ColorKeys };
+const Param* findParam(const Effect& effect, std::string_view name);
+const std::string* boundParam(const Emitter& emitter, std::string_view field); // null: the field has no parameter
+void bindParam(Emitter& emitter, std::string_view field, std::string_view param); // param "": none
+// The emitter with its parameters multiplied in, as the simulation uses it. params: the values to use (an effect's own when they are its)
+Emitter resolved(const Emitter& emitter, const std::vector<Param>& params);
 
-// One field: the key in the file, the engine's description (English, the inspector's tooltip goes through tr()), the
-// inspector group, and the slider range (values outside it are still kept: the file is the truth)
+enum class Kind { UInt, Float, Vec3, Curve, Gradient, Choice };
+
+// One emitter field: the key in the file, texts (English; a tool shows them through tr()), the inspector group and the slider range
+// (values outside it are still kept: the file is the truth)
 struct Field {
     const char* key;
     Kind kind;
-    const char* label;   // English, short (tr() in the tool)
-    const char* tooltip; // English: the engine's MEALKIT_FIELD description
-    const char* group;   // "Emission", "Motion", "Look"
+    const char* label;
+    const char* tooltip;
+    const char* group; // "Emission", "Motion", "Look"
     float lo, hi;
     bool logarithmic;
     size_t offset;
+    std::vector<const char*> choices; // Kind::Choice: the words in the file, by value (stored as uint32_t)
 };
 
 const std::vector<Field>& fields();
-inline void* at(Effect& e, const Field& f) { return reinterpret_cast<char*>(&e) + f.offset; }
-inline const void* at(const Effect& e, const Field& f) { return reinterpret_cast<const char*>(&e) + f.offset; }
+const Field* findField(std::string_view key);
+inline void* at(Emitter& e, const Field& f) { return reinterpret_cast<char*>(&e) + f.offset; }
+inline const void* at(const Emitter& e, const Field& f) { return reinterpret_cast<const char*>(&e) + f.offset; }
+bool bindable(const Field& field, bool colorParam); // can this field be multiplied by such a parameter?
+
+inline constexpr uint32_t kMaxCount = 16384; // the most particles alive, of all effects together (render::kMaxParticlesPerFrame)
 
 inline constexpr const char* kFormatKind = "effect";
-inline constexpr uint32_t kFormatVersion = 1;
+inline constexpr uint32_t kFormatVersion = 2;
 inline constexpr const char* kFolder = "effects"; // relative to <project>/assets, files are <name>.fx
 inline constexpr const char* kExtension = ".fx";
 inline constexpr const char* kHeader = "MealKit particle effect. Edit it in MkFx or the editor's [Feedback] panel.";
@@ -95,22 +174,24 @@ struct Problem {
     std::string message;
 };
 
-// Reads .fx text into effect (starting from the defaults the caller passed). Lines the engine would ignore (unknown keys,
-// bad values, a newer format version) are reported and skipped, like the engine's loadTextFile. False only when the text
-// isn't an effect at all (another @format kind)
-// outOfRange: values that are read but that the game can't use as written: it clamps or caps them, or they can't be drawn.
-// Not the sliders' ranges, which are only what the inspector offers
+// Reads .fx text of any version into effect (what it held before is dropped). Lines that say nothing (unknown keys, bad values, a newer
+// format version) are reported and skipped. False only when the text isn't an effect at all (another @format kind).
+// outOfRange: values that are read but that the game can't use as written: it clamps or caps them, or they can't be drawn. Not the
+// sliders' ranges, which are only what an inspector offers
 bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems = nullptr, std::vector<Problem>* outOfRange = nullptr);
-// The file text: header comment, format line, then every field in order (the engine's saveTextFile)
+// The version a file's text has (no format line: 1)
+uint32_t versionOf(std::string_view text);
+// The file text, always the newest format
 std::string write(const Effect& effect);
 
-// Text of one value, the engine's form: shortest floats that read back, colors #RRGGBB or #RRGGBBAA, true/false
-std::string formatValue(const Effect& effect, const Field& field);
-bool parseValue(Effect& effect, const Field& field, std::string_view text);
-const Field* findField(std::string_view key);
+// Text of one value with its "* <param>": shortest floats that read back, colors #RRGGBB or #RRGGBBAA
+std::string formatValue(const Emitter& emitter, const Field& field);
+bool parseValue(Emitter& emitter, const Field& field, std::string_view text);
 
-// "<name>.fx" names in <project>/assets/effects that a name may use (letters, digits, _ and -, like the engine's pick list)
+// The name of an effect, an emitter or a parameter: letters, digits, _ and -
 bool validName(std::string_view name);
+// base, or base2, base3 ... when an emitter has it
+std::string freeEmitterName(const Effect& effect, std::string_view base);
 
 // How many `effect <name>` lines a .feedback file has for this effect (assets/*.feedback): what a rename or a delete leaves behind
 int countUses(std::string_view feedback, std::string_view name);

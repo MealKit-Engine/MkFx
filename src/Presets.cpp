@@ -8,46 +8,67 @@ const std::vector<Preset>& presets() {
             return Color::rgb(static_cast<uint8_t>(hex >> 16), static_cast<uint8_t>(hex >> 8), static_cast<uint8_t>(hex), a);
         };
         std::vector<Preset> out;
-        out.push_back({"effect", "Basic", {}});
-        Effect fx;
-        fx.count = 40, fx.lifetime = 0.45f, fx.lifetimeRandom = 0.6f, fx.radius = 0.05f, fx.spread = 0.8f, fx.speed = 8.0f, fx.speedRandom = 0.7f, fx.gravity = 12.0f;
-        fx.drag = 1.0f, fx.sizeStart = 0.09f, fx.sizeEnd = 0.02f, fx.colorStart = rgb(0xFFF4C8), fx.colorEnd = rgb(0xFF5A14, 0), fx.softness = 0.4f;
-        fx.colorKeys = {{0.4f, rgb(0xFFB040)}};
-        out.push_back({"sparks", "Sparks", fx});
+        const auto add = [&](const char* id, const char* name, Emitter e) {
+            Effect fx;
+            fx.emitters = {std::move(e)};
+            out.push_back({id, name, std::move(fx)});
+        };
+        add("effect", "Basic", {});
+        Emitter e;
+        e.name = "sparks";
+        e.count = 40, e.lifetime = 0.45f, e.lifetimeRandom = 0.6f, e.radius = 0.05f, e.spread = 0.8f, e.speed = 8.0f, e.speedRandom = 0.7f, e.gravity = 12.0f;
+        e.drag = 1.0f, e.size = {{0.0f, 0.09f}, {1.0f, 0.02f}}, e.softness = 0.4f;
+        e.color = {{0.0f, rgb(0xFFF4C8)}, {0.4f, rgb(0xFFB040)}, {1.0f, rgb(0xFF5A14, 0)}};
+        add("sparks", "Sparks", e);
+        const Emitter sparks = e;
 
-        fx = Effect{};
-        fx.count = 60, fx.lifetime = 0.6f, fx.lifetimeRandom = 0.4f, fx.radius = 0.4f, fx.spread = 1.0f, fx.speed = 10.0f, fx.speedRandom = 0.6f, fx.gravity = 1.0f, fx.drag = 4.0f;
-        fx.sizeStart = 0.3f, fx.sizeEnd = 0.2f, fx.colorStart = rgb(0xFFF0C0), fx.colorEnd = rgb(0x801808, 0), fx.softness = 0.8f, fx.spin = 0.2f;
-        fx.sizeKeys = {{0.2f, 0.9f}}, fx.colorKeys = {{0.3f, rgb(0xFF9A30, 200)}};
-        out.push_back({"explosion", "Explosion", fx});
+        e = {};
+        e.name = "fire";
+        e.count = 60, e.lifetime = 0.6f, e.lifetimeRandom = 0.4f, e.radius = 0.4f, e.spread = 1.0f, e.speed = 10.0f, e.speedRandom = 0.6f, e.gravity = 1.0f, e.drag = 4.0f;
+        e.size = {{0.0f, 0.3f}, {0.2f, 0.9f}, {1.0f, 0.2f}}, e.softness = 0.8f, e.spin = 0.2f;
+        e.color = {{0.0f, rgb(0xFFF0C0)}, {0.3f, rgb(0xFF9A30, 200)}, {1.0f, rgb(0x801808, 0)}};
+        const Emitter fire = e;
 
-        fx = Effect{};
-        fx.count = 24, fx.lifetime = 2.2f, fx.lifetimeRandom = 0.4f, fx.radius = 0.2f, fx.spread = 0.35f, fx.speed = 1.6f, fx.speedRandom = 0.5f, fx.gravity = -0.6f, fx.drag = 0.8f;
-        fx.sizeStart = 0.3f, fx.sizeEnd = 1.4f, fx.colorStart = rgb(0x8C9098, 0), fx.colorEnd = rgb(0x5A5E66, 0), fx.softness = 1.0f, fx.spin = 0.08f, fx.additive = false;
-        fx.sizeKeys = {{0.3f, 0.9f}}, fx.colorKeys = {{0.12f, rgb(0x8C9098, 120)}, {0.5f, rgb(0x6E727A, 80)}};
-        out.push_back({"smoke", "Smoke", fx});
+        e = {};
+        e.name = "smoke";
+        e.count = 24, e.lifetime = 2.2f, e.lifetimeRandom = 0.4f, e.radius = 0.2f, e.spread = 0.35f, e.speed = 1.6f, e.speedRandom = 0.5f, e.gravity = -0.6f, e.drag = 0.8f;
+        e.size = {{0.0f, 0.3f}, {0.3f, 0.9f}, {1.0f, 1.4f}}, e.softness = 1.0f, e.spin = 0.08f, e.blend = Blend::Alpha;
+        e.color = {{0.0f, rgb(0x8C9098, 0)}, {0.12f, rgb(0x8C9098, 120)}, {0.5f, rgb(0x6E727A, 80)}, {1.0f, rgb(0x5A5E66, 0)}};
+        const Emitter smoke = e;
 
-        fx = Effect{};
-        fx.count = 14, fx.lifetime = 0.7f, fx.lifetimeRandom = 0.4f, fx.radius = 0.2f, fx.spread = 0.8f, fx.speed = 1.8f, fx.speedRandom = 0.5f, fx.gravity = 0.4f, fx.drag = 3.0f;
-        fx.sizeStart = 0.2f, fx.sizeEnd = 0.7f, fx.colorStart = rgb(0xC8B89A, 150), fx.colorEnd = rgb(0xC8B89A, 0), fx.softness = 1.0f, fx.spin = 0.1f, fx.additive = false;
-        out.push_back({"dust", "Dust", fx});
+        // Three emitters: the smoke behind first, then fire, then sparks over both
+        Effect explosion;
+        explosion.emitters = {smoke, fire, sparks};
+        explosion.emitters[0].delay = 0.12f, explosion.emitters[0].radius = 0.6f, explosion.emitters[0].spread = 0.8f;
+        explosion.emitters[2].speed = 14.0f, explosion.emitters[2].lifetime = 0.8f;
+        out.push_back({"explosion", "Explosion", explosion});
+        add("smoke", "Smoke", smoke);
 
-        fx = Effect{};
-        fx.count = 50, fx.lifetime = 0.8f, fx.lifetimeRandom = 0.4f, fx.radius = 0.15f, fx.spread = 0.45f, fx.speed = 5.0f, fx.speedRandom = 0.6f, fx.gravity = 14.0f, fx.drag = 0.3f;
-        fx.sizeStart = 0.12f, fx.sizeEnd = 0.05f, fx.colorStart = rgb(0xE8F6FF, 230), fx.colorEnd = rgb(0x9FD0F0, 0), fx.softness = 0.3f, fx.additive = false;
-        out.push_back({"splash", "Splash", fx});
+        e = {};
+        e.name = "dust";
+        e.count = 14, e.lifetime = 0.7f, e.lifetimeRandom = 0.4f, e.radius = 0.2f, e.spread = 0.8f, e.speed = 1.8f, e.speedRandom = 0.5f, e.gravity = 0.4f, e.drag = 3.0f;
+        e.size = {{0.0f, 0.2f}, {1.0f, 0.7f}}, e.color = {{0.0f, rgb(0xC8B89A, 150)}, {1.0f, rgb(0xC8B89A, 0)}}, e.softness = 1.0f, e.spin = 0.1f, e.blend = Blend::Alpha;
+        add("dust", "Dust", e);
 
-        fx = Effect{};
-        fx.count = 36, fx.lifetime = 1.4f, fx.lifetimeRandom = 0.5f, fx.radius = 0.6f, fx.spread = 0.5f, fx.speed = 1.2f, fx.speedRandom = 0.6f, fx.gravity = -0.8f, fx.drag = 1.0f;
-        fx.sizeStart = 0.0f, fx.sizeEnd = 0.0f, fx.colorStart = rgb(0x9AE8FF), fx.colorEnd = rgb(0xB040FF, 0), fx.softness = 0.7f;
-        fx.sizeKeys = {{0.15f, 0.16f}, {0.7f, 0.1f}}, fx.colorKeys = {{0.5f, rgb(0x7A8CFF)}};
-        out.push_back({"magic", "Magic", fx});
+        e = {};
+        e.name = "drops";
+        e.count = 50, e.lifetime = 0.8f, e.lifetimeRandom = 0.4f, e.radius = 0.15f, e.spread = 0.45f, e.speed = 5.0f, e.speedRandom = 0.6f, e.gravity = 14.0f, e.drag = 0.3f;
+        e.size = {{0.0f, 0.12f}, {1.0f, 0.05f}}, e.color = {{0.0f, rgb(0xE8F6FF, 230)}, {1.0f, rgb(0x9FD0F0, 0)}}, e.softness = 0.3f, e.blend = Blend::Alpha;
+        add("splash", "Splash", e);
 
-        fx = Effect{};
-        fx.count = 20, fx.lifetime = 2.5f, fx.lifetimeRandom = 0.3f, fx.radius = 0.8f, fx.spread = 0.8f, fx.speed = 1.5f, fx.speedRandom = 0.6f, fx.gravity = 1.4f, fx.drag = 1.5f;
-        fx.sizeStart = 0.14f, fx.sizeEnd = 0.1f, fx.colorStart = rgb(0x86A84A), fx.colorEnd = rgb(0xB07A34, 0), fx.softness = 0.1f, fx.spin = 0.6f, fx.additive = false;
-        fx.colorKeys = {{0.8f, rgb(0xB88A3A)}};
-        out.push_back({"leaves", "Leaves", fx});
+        e = {};
+        e.name = "magic";
+        e.count = 36, e.lifetime = 1.4f, e.lifetimeRandom = 0.5f, e.radius = 0.6f, e.spread = 0.5f, e.speed = 1.2f, e.speedRandom = 0.6f, e.gravity = -0.8f, e.drag = 1.0f;
+        e.size = {{0.0f, 0.0f}, {0.15f, 0.16f}, {0.7f, 0.1f}, {1.0f, 0.0f}}, e.softness = 0.7f;
+        e.color = {{0.0f, rgb(0x9AE8FF)}, {0.5f, rgb(0x7A8CFF)}, {1.0f, rgb(0xB040FF, 0)}};
+        add("magic", "Magic", e);
+
+        e = {};
+        e.name = "leaves";
+        e.count = 20, e.lifetime = 2.5f, e.lifetimeRandom = 0.3f, e.radius = 0.8f, e.spread = 0.8f, e.speed = 1.5f, e.speedRandom = 0.6f, e.gravity = 1.4f, e.drag = 1.5f;
+        e.size = {{0.0f, 0.14f}, {1.0f, 0.1f}}, e.softness = 0.1f, e.spin = 0.6f, e.blend = Blend::Alpha;
+        e.color = {{0.0f, rgb(0x86A84A)}, {0.8f, rgb(0xB88A3A)}, {1.0f, rgb(0xB07A34, 0)}};
+        add("leaves", "Leaves", e);
         return out;
     }();
     return list;

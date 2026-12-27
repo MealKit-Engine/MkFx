@@ -4,6 +4,7 @@
 // engine's particle update (mkfx/Sim.h) and in an inspector of its fields. Saving writes the file the editor and a running
 // game reread on their own (module-feedback pollEffects), so a save shows in the game at once.
 #include "Doc.h"
+#include "Values.h"
 #include "mkfx/Effect.h"
 #include "mkfx/Sim.h"
 
@@ -37,6 +38,7 @@ public:
     void init(const std::string& project, const std::string& userDir);
     mkkit::Shell& shell() { return m_shell; }
     void select(const std::string& name); // --file: a name, "<name>.fx" or a path to one
+    void selectEmitter(const std::string& name); // --emitter: of the selected effect
     void frame(double dt);
     std::string title() const;
     void requestQuit() { m_quitAsked = true; }
@@ -50,7 +52,10 @@ private:
     void drawMenu();
     void drawList();
     void drawPreview(double dt);
-    void drawInspector();
+    void drawInspector(); // Inspector.cpp
+    bool drawParams(Effect& fx);
+    bool drawEmitters(Effect& fx);
+    bool drawFields(Effect& fx, const std::string& effect);
     void drawStart();
     void drawToasts();
     void drawStatusBar();
@@ -76,6 +81,8 @@ private:
     void selectName(const std::string& name);
     void undo(bool redo);
     void play();
+    void showInPreview(const Effect& fx);
+    static std::string effectDetail(const Effect& fx);
     std::string effectPath(const std::string& name) const;
     Doc* current() { return m_selected >= 0 && m_selected < static_cast<int>(m_docs.size()) ? &m_docs[static_cast<size_t>(m_selected)] : nullptr; }
     bool anyDirty() const;
@@ -84,7 +91,6 @@ private:
     void drawParticle(ImDrawList& draw, const Drawn& p, ImVec2 center, float half);
     void effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx);
     void drawPresets();
-    bool drawOverLife(Effect& fx, const std::string& name);
     std::string freeName(const std::string& base) const;
 
     mkkit::Shell m_shell;
@@ -122,7 +128,8 @@ private:
     std::atomic<bool> m_dialogDone{false};
 
     // Preview
-    Emitter m_emitter;
+    Simulation m_sim;
+    std::optional<Effect> m_shown; // what m_sim holds as effect 0
     Cost m_cost; // of m_costOf, for the status bar
     std::optional<Effect> m_costOf;
     std::vector<Drawn> m_drawn;
@@ -135,12 +142,17 @@ private:
     // Pictures of the effects by name, simulated again when the effect changes
     struct Thumb {
         Effect fx;
+        bool made = false;
         std::vector<Drawn> drawn;
         float center[2] = {}, extent = 1.0f;
     };
     std::map<std::string, Thumb> m_thumbs;
-    std::string m_curvesOf; // the effect the picked curve points belong to
-    int m_sizePoint = -1, m_colorPoint = -1;
+    // Inspector
+    int m_emitter = 0;          // selected emitter of the effect
+    std::string m_emitterOf;    // the effect it belongs to
+    Picked m_picked;            // the curve point in hand
+    char m_emitterName[65] = {}, m_paramName[65] = {};
+    std::string m_naming;       // "<effect>.<emitter>": whose name m_emitterName holds
     std::map<int, SDL_Texture*> m_discs; // by softness step * 2 + additive
 };
 

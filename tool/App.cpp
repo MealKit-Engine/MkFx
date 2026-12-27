@@ -1,5 +1,4 @@
 #include "App.h"
-#include "Curves.h"
 #include "ProjectFiles.h"
 #include "mkfx/Presets.h"
 #include "Strings.h"
@@ -43,7 +42,6 @@ constexpr const char* kIconMore = "\xEE\xA0\xA4"; // more_horizontal
 constexpr const char* kIconStop = "\xEF\x9C\xAA";       // stop: clear the particles
 constexpr const char* kIconEffects = "\xEF\x9E\xAE";    // text_bullet_list_tree: Effects (list)
 constexpr const char* kIconPreview = "\xEF\x8D\x99";    // desktop: Preview
-constexpr const char* kIconInspector = "\xEE\xA2\xBD";  // panel_right: Effect (inspector)
 
 constexpr float kPi = 3.14159265f;
 constexpr float kFov = 50.0f * kPi / 180.0f;
@@ -157,7 +155,7 @@ void App::buildCommands() {
          },
          .flags = mkkit::kWhileTyping},
         {.name = trn("Play"), .chord = ImGuiKey_F5, .chord2 = ImGuiKey_Space, .enabled = has, .run = [this] { play(); }, .section = trn("Preview")},
-        {.name = trn("Clear particles"), .chord = ImGuiKey_Escape, .run = [this] { m_emitter.clear(); },
+        {.name = trn("Clear particles"), .chord = ImGuiKey_Escape, .run = [this] { m_sim.clear(); },
          .keysApply = [] { return !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId); }},
         {.name = trn("Pause"), .chord = ImGuiKey_P, .run = [this] { m_paused = !m_paused; }},
         {.name = trn("Repeat bursts"), .chord = ImGuiKey_L, .run = [this] { m_loop = !m_loop; }},
@@ -217,7 +215,7 @@ bool App::openProject(const std::string& folder) {
     m_docs.clear();
     m_history.clear();
     m_selected = -1;
-    m_emitter.clear();
+    m_sim.clear();
     scan();
     if (!m_docs.empty()) m_selected = 0;
     m_recovery.open(m_userDir, m_project);
@@ -344,6 +342,14 @@ void App::select(const std::string& name) {
     m_notices.add(trf("No effect named %s", n.c_str()), true);
 }
 
+void App::selectEmitter(const std::string& name) {
+    const Doc* d = current();
+    if (!d) return;
+    m_emitterOf = d->name;
+    for (int i = 0; i < static_cast<int>(d->fx.emitters.size()); ++i)
+        if (d->fx.emitters[static_cast<size_t>(i)].name == name) m_emitter = i;
+}
+
 void App::selectName(const std::string& name) {
     for (int i = 0; i < static_cast<int>(m_docs.size()); ++i)
         if (m_docs[static_cast<size_t>(i)].name == name) m_selected = i;
@@ -418,7 +424,7 @@ void App::deleteEffect() {
     m_docs.erase(m_docs.begin() + m_selected);
     m_selected = std::min(m_selected, static_cast<int>(m_docs.size()) - 1);
     m_previewOf = -1;
-    m_emitter.clear();
+    m_sim.clear();
     m_notices.add(trf("Deleted %s (Undo brings it back)", name.c_str()));
 }
 
@@ -437,10 +443,19 @@ void App::undo(bool redo) {
     if (m_selected < 0 && !m_docs.empty()) m_selected = 0;
 }
 
+// The preview's simulation holds one effect, number 0; an edit changes the particles already in flight
+void App::showInPreview(const Effect& fx) {
+    if (!m_shown) m_sim.add(fx);
+    else if (*m_shown == fx) return;
+    else m_sim.set(0, fx);
+    m_shown = fx;
+}
+
 void App::play() {
     Doc* d = current();
     if (!d) return;
-    m_emitter.spawn(d->fx, Vec3{}, m_strength);
+    showInPreview(d->fx);
+    m_sim.spawn(0, Vec3{}, m_strength);
     m_sinceBurst = 0.0f;
     m_previewOf = m_selected;
 }
@@ -606,14 +621,21 @@ void App::drawStatusBar() {
             m_costOf = d->fx;
             m_cost = measureCost(d->fx);
         }
-        cost.text = trf("Burst: %u particles, %.2f screens", m_cost.particles, static_cast<double>(m_cost.screens));
+        cost.text = trf("Peak: %u particles, %.2f screens", m_cost.particles, static_cast<double>(m_cost.screens));
         if (m_cost.screens > kHeavyScreens) cost.color = mkkit::warning();
-        cost.tooltip = trf("How much one burst draws over itself, seen from %.0f m: 1 screen is every pixel once. Above %.0f it can slow the game down; fewer or smaller particles help.",
+        cost.tooltip = trf("How much the effect draws over itself at its worst moment, seen from %.0f m: 1 screen is every pixel once. Above %.0f it can slow the game down; fewer or smaller particles help.",
                            static_cast<double>(kCostDistance), static_cast<double>(kHeavyScreens));
     }
     mkkit::statusBar({mkkit::unsavedStatus(dirty, [this] { saveAll(); }), std::move(bad),
                       {.text = d ? std::string("assets/effects/") + d->name + kExtension : std::string()}},
-                     {std::move(cost), {.text = trf("%d particles", static_cast<int>(m_emitter.sparks().size()))}});
+                     {std::move(cost), {.text = trf("%d particles", static_cast<int>(m_sim.particles().size()))}});
+}
+
+std::string App::effectDetail(const Effect& fx) {
+    uint32_t count = 0;
+    for (const Emitter& e : fx.emitters) count += resolved(e, fx.params).count;
+    const std::string text = trf("%d particles, %.2g s", static_cast<int>(std::min(count, kMaxParticles)), static_cast<double>(playLength(fx)));
+    return fx.emitters.size() == 1 ? text : trf("%d emitters", static_cast<int>(fx.emitters.size())) + ", " + text;
 }
 
 void App::drawList() {
@@ -656,7 +678,7 @@ void App::drawList() {
             const int ignored = static_cast<int>(d.problems.size());
             const std::string tooltip = ignored ? trf("%d line(s) the game ignores", ignored) : std::string();
             if (mkkit::listRow({.id = "effect", .name = d.name,
-                                .detail = trf("%d particles, %.2g s", static_cast<int>(d.fx.count), d.fx.lifetime),
+                                .detail = effectDetail(d.fx),
                                 .state = ignored ? trf("%d ignored", ignored) : std::string(), .stateColor = mkkit::warning(),
                                 .picture = [&](ImDrawList& draw, ImVec2 min, float size) { effectPicture(draw, min, size, d.name, d.fx); },
                                 .selected = i == m_selected, .unsaved = d.dirty(), .tooltip = tooltip.c_str()})) {
@@ -687,17 +709,18 @@ void App::drawList() {
 // A small picture of the effect: a burst seen from the front, a third into its life, on the preview's dark
 void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx) {
     Thumb& t = m_thumbs[key];
-    if (t.drawn.empty() || !(t.fx == fx)) {
+    if (!t.made || !(t.fx == fx)) {
+        t.made = true;
         t.fx = fx;
         t.drawn.clear();
         Effect few = fx;
-        few.count = std::clamp(few.count, 1u, 64u);
-        Emitter emitter;
-        emitter.spawn(few, Vec3{});
-        const float life = burstLength(few) * 0.35f;
+        for (Emitter& e : few.emitters) e.count = std::clamp(e.count, 1u, 64u);
+        Simulation sim;
+        sim.spawn(sim.add(few), Vec3{});
+        const float life = std::min(playLength(few) * 0.35f, 10.0f);
         const int steps = std::clamp(static_cast<int>(life * 60.0f), 1, 120);
-        for (int i = 0; i < steps; ++i) emitter.step(few, life / static_cast<float>(steps));
-        emitter.draw(few, t.drawn);
+        for (int i = 0; i < steps; ++i) sim.step(life / static_cast<float>(steps));
+        sim.draw(t.drawn);
         float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
         for (const Drawn& p : t.drawn) {
             const float at[2] = {p.position.x, p.position.y}, half = p.size * 0.35f; // the soft edge may be cut
@@ -718,7 +741,7 @@ void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::str
 }
 
 void App::drawParticle(ImDrawList& draw, const Drawn& p, ImVec2 c, float half) {
-    SDL_Texture* tex = discTexture(p.softness, p.additive);
+    SDL_Texture* tex = discTexture(p.softness, p.blend == Blend::Add);
     if (!tex) return;
     const float s = std::sin(p.rotation), co = std::cos(p.rotation);
     ImVec2 q[4];
@@ -798,13 +821,14 @@ void App::drawPreview(double dt) {
     Doc* d = current();
     // The particles follow the selected effect; another one selected: start over with it
     if (m_previewOf != m_selected) {
-        m_emitter.clear();
+        m_sim.clear();
         m_previewOf = m_selected;
         m_sinceBurst = 1e9f;
     }
     if (d && !m_paused) {
         const float step = static_cast<float>(std::min(dt, 0.1)) * m_timeScale; // the engine clamps a frame to 0.1 s too
-        m_emitter.step(d->fx, step);
+        showInPreview(d->fx);
+        m_sim.step(step);
         m_sinceBurst += step;
         if (m_loop && m_sinceBurst >= std::max(m_interval, 0.05f)) play();
     }
@@ -822,7 +846,7 @@ void App::drawPreview(double dt) {
         ImGui::EndPopup();
     }
     ImGui::SameLine();
-    if (mkkit::iconButton(kIconStop, tr("Clear particles"), {.iconFont = iconFont})) m_emitter.clear();
+    if (mkkit::iconButton(kIconStop, tr("Clear particles"), {.iconFont = iconFont})) m_sim.clear();
     if (ImGui::BeginPopupContextItem("##clearctx")) {
         m_shell.commands.menuItem("Clear particles", false, kIconStop);
         ImGui::EndPopup();
@@ -886,25 +910,30 @@ void App::drawPreview(double dt) {
             line(Vec3{static_cast<float>(i), 0, -5}, Vec3{static_cast<float>(i), 0, 5}, lineColor, i == 0 ? 2.0f : 1.0f);
             line(Vec3{-5, 0, static_cast<float>(i)}, Vec3{5, 0, static_cast<float>(i)}, lineColor, i == 0 ? 2.0f : 1.0f);
         }
-    if (d && m_guides) { // start sphere (three circles) and main direction
-        const ImU32 guide = IM_COL32(110, 150, 255, 150);
-        const float r = std::max(d->fx.radius, 0.0f);
-        for (int axis = 0; axis < 3 && r > 0.0f; ++axis)
-            for (int i = 0; i < 32; ++i) {
-                const float t0 = i * 2.0f * kPi / 32, t1 = (i + 1) * 2.0f * kPi / 32;
-                const auto at = [&](float t) {
-                    const float c = std::cos(t) * r, s = std::sin(t) * r;
-                    return axis == 0 ? Vec3{c, s, 0} : axis == 1 ? Vec3{c, 0, s} : Vec3{0, c, s};
-                };
-                line(at(t0), at(t1), guide, 1.0f);
-            }
-        const Vec3 dir = d->fx.direction;
-        const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-        if (len > 1e-4f) line(Vec3{}, Vec3{dir.x / len, dir.y / len, dir.z / len}, IM_COL32(255, 200, 80, 200), 2.0f);
-    }
+    if (d && m_guides) // each emitter's start sphere (three circles) and main direction, the selected one's stronger
+        for (int index = 0; index < static_cast<int>(d->fx.emitters.size()); ++index) {
+            const Emitter& e = d->fx.emitters[static_cast<size_t>(index)];
+            const int alpha = index == m_emitter ? 150 : 50;
+            const ImU32 guide = IM_COL32(110, 150, 255, alpha);
+            const float r = std::max(e.radius, 0.0f);
+            for (int axis = 0; axis < 3 && r > 0.0f; ++axis)
+                for (int i = 0; i < 32; ++i) {
+                    const float t0 = i * 2.0f * kPi / 32, t1 = (i + 1) * 2.0f * kPi / 32;
+                    const auto at = [&](float t) {
+                        const float c = std::cos(t) * r, s = std::sin(t) * r;
+                        return axis == 0 ? Vec3{c, s, 0} : axis == 1 ? Vec3{c, 0, s} : Vec3{0, c, s};
+                    };
+                    line(at(t0), at(t1), guide, 1.0f);
+                }
+            const float len = std::sqrt(e.direction.x * e.direction.x + e.direction.y * e.direction.y + e.direction.z * e.direction.z);
+            if (len > 1e-4f) line(Vec3{}, Vec3{e.direction.x / len, e.direction.y / len, e.direction.z / len}, IM_COL32(255, 200, 80, alpha + 50), 2.0f);
+        }
     // Particles in spawn order, like the engine's one draw call (no sorting)
     m_drawn.clear();
-    if (d) m_emitter.draw(d->fx, m_drawn);
+    if (d) {
+        showInPreview(d->fx);
+        m_sim.draw(m_drawn);
+    }
     for (const Drawn& p : m_drawn) {
         ImVec2 c;
         float depth;
@@ -920,103 +949,6 @@ void App::drawPreview(double dt) {
         draw->AddText(ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), textColor, hint);
     }
     draw->PopClipRect();
-    ImGui::End();
-}
-
-bool App::drawOverLife(Effect& fx, const std::string& name) {
-    form::section(tr("Over its life"));
-    if (m_curvesOf != name) m_curvesOf = name, m_sizePoint = m_colorPoint = -1;
-    bool changed = colorRamp(fx, m_colorPoint);
-    changed |= sizeCurve(fx, m_sizePoint);
-    return changed;
-}
-
-void App::drawInspector() {
-    bool* open = m_shell.dock.panel("Effect"); // nullptr: closed
-    if (!open) return;
-    if (ImGui::Begin(panelTitle(kIconInspector, "Effect").c_str(), open)) {
-        Doc* d = current();
-        if (!d) {
-            mkkit::emptyState(tr("Select or add an effect."));
-            ImGui::End();
-            return;
-        }
-        ImGui::TextUnformatted((std::string("assets/effects/") + d->name + kExtension).c_str());
-        if (!d->onDisk) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", tr("(not saved yet)"));
-        }
-        if (!d->problems.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
-            for (const Problem& p : d->problems) ImGui::TextWrapped("%s", trf("Line %d: %s", p.line, p.message.c_str()).c_str());
-            ImGui::PopStyleColor();
-            ImGui::TextDisabled("%s", tr("Saving rewrites the file without these lines."));
-        }
-        std::vector<Doc> before = m_docs; // what undo goes back to if a field changes this frame
-        bool changedAny = false;
-        const char* group = nullptr;
-        for (const Field& f : fields()) {
-            if (f.kind == Kind::SizeKeys || f.kind == Kind::ColorKeys) continue; // edited on the curves (drawOverLife)
-            if (!group || std::string_view(group) != f.group) {
-                group = f.group;
-                if (std::string_view(group) == "Look") changedAny |= drawOverLife(d->fx, d->name);
-                form::section(tr(group));
-            }
-            ImGui::PushID(f.key);
-            form::label(tr(f.label), tr(f.tooltip));
-            void* p = at(d->fx, f);
-            bool activated = false, changed = false;
-            switch (f.kind) {
-            case Kind::UInt: {
-                int v = static_cast<int>(*static_cast<uint32_t*>(p));
-                changed = form::slider("##v", &v, static_cast<int>(f.lo), static_cast<int>(f.hi), "%d",
-                                       ImGuiSliderFlags_Logarithmic);
-                activated = ImGui::IsItemActivated();
-                if (changed) *static_cast<uint32_t*>(p) = static_cast<uint32_t>(std::max(v, 0));
-                break;
-            }
-            case Kind::Float: {
-                float v = *static_cast<float*>(p);
-                changed = form::slider("##v", &v, f.lo, f.hi, "%.3g", f.logarithmic ? ImGuiSliderFlags_Logarithmic : 0);
-                activated = ImGui::IsItemActivated();
-                if (changed) *static_cast<float*>(p) = v;
-                break;
-            }
-            case Kind::Vec3: {
-                Vec3& v = *static_cast<Vec3*>(p);
-                changed = ImGui::DragFloat3("##v", &v.x, 0.01f, -1.0f, 1.0f, "%.2f");
-                activated = ImGui::IsItemActivated();
-                break;
-            }
-            case Kind::Color: {
-                const ImGuiID before = ImGui::GetActiveID();
-                changed = colorField("##v", *static_cast<Color*>(p));
-                activated = changed && before == 0;
-                break;
-            }
-            case Kind::SizeKeys:
-            case Kind::ColorKeys: break;
-            case Kind::Bool: {
-                bool v = *static_cast<bool*>(p);
-                changed = mkkit::checkbox("##v", &v);
-                if (changed) {
-                    activated = true;
-                    *static_cast<bool*>(p) = v;
-                }
-                break;
-            }
-            }
-            (void)activated;
-            changedAny |= changed;
-            ImGui::PopID();
-        }
-        // One undo step per drag, typed value or picker session: the state before its first change
-        if (changedAny && !m_editOpen) {
-            m_history.push(std::move(before));
-            m_editOpen = true;
-        }
-        if (!changedAny && !ImGui::IsAnyItemActive()) m_editOpen = false;
-    }
     ImGui::End();
 }
 

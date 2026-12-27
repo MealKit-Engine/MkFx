@@ -1,9 +1,25 @@
-# MkFx: a MealKit suite tool on MkKit (SDL3 + SDL_Renderer + Dear ImGui).
+# mkfx, the particle effect library, and MkFx, a MealKit suite tool on MkKit (SDL3 + SDL_Renderer + Dear ImGui).
 #   build.bat                 (Windows: vcvars64 + Ninja, build\windows\bin\MkFx.exe, including tests)
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.4.4 LANGUAGES C CXX)
+project(mkfx VERSION 0.5.0 LANGUAGES C CXX)
+
+# The library: the .fx format and the particle update, without the engine and without a window. The engine vendors it (MealKit
+# third_party/mkfx, tools/update_tool.ps1 mkfx) and gets only this; standalone the tool and the tests are built too.
+option(MKFX_BUILD_TOOL "Build MkFx (SDL3 + Dear ImGui) and the tests" ${PROJECT_IS_TOP_LEVEL})
+add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Presets.h include/mkfx/Sim.h src/Effect.cpp src/Presets.cpp src/Sim.cpp)
+target_include_directories(mkfx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_compile_features(mkfx PUBLIC cxx_std_20)
+if(MSVC)
+    target_compile_options(mkfx PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus /fp:precise)
+    target_compile_definitions(mkfx PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(mkfx PRIVATE -Wall -Wextra -ffp-contract=off) # the same particles on every compiler
+endif()
+if(NOT MKFX_BUILD_TOOL)
+    return()
+endif()
 
 # Tool contract (MealKit-Contract, copied into third_party/mkcontract with that repo's tools/vendor.ps1)
 set(MKCONTRACT_BUILD_TESTS OFF)
@@ -33,12 +49,7 @@ set(MKKIT_IMGUI_TARGET mkfx_imgui)
 set(MKKIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mkkit" CACHE PATH "MkKit sources (a checkout while working on both)")
 add_subdirectory(${MKKIT_DIR} ${CMAKE_CURRENT_BINARY_DIR}/mkkit)
 
-# Effect files and the engine's particle update, without the engine (also for other hosts: add_subdirectory + mkfx)
-add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Presets.h include/mkfx/Sim.h src/Effect.cpp src/Presets.cpp src/Sim.cpp)
-target_include_directories(mkfx PUBLIC include)
-target_compile_features(mkfx PUBLIC cxx_std_20)
-
-add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Curves.h tool/Curves.cpp tool/Strings.h tool/Strings.cpp)
+add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Values.h tool/Values.cpp tool/Inspector.cpp tool/Strings.h tool/Strings.cpp)
 target_link_libraries(MkFx PRIVATE mkfx mkfx_imgui mkkit_sdl_app mkcontract SDL3::SDL3-static)
 target_compile_definitions(MkFx PRIVATE MKFX_VERSION="${PROJECT_VERSION}")
 # App icon on the window outside Windows, and beside the exe for the Linux .desktop entry (engine docs/TOOL_DESIGN.md section 5)
@@ -82,7 +93,7 @@ install(FILES ${CMAKE_BINARY_DIR}/bin/mealkit-tool.txt DESTINATION .)
 enable_testing()
 add_executable(mkfx_strings_test tests/StringsTest.cpp tool/Strings.cpp)
 target_include_directories(mkfx_strings_test PRIVATE tool)
-target_link_libraries(mkfx_strings_test PRIVATE mkkit_strings)
+target_link_libraries(mkfx_strings_test PRIVATE mkkit_strings mkfx)
 target_compile_definitions(mkfx_strings_test PRIVATE TOOL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tool")
 add_test(NAME mkfx_strings_test COMMAND mkfx_strings_test)
 # .fx read/write against the engine's files, the particle update against the particles the engine recorded (tests/data/particles.golden), renaming
@@ -93,7 +104,7 @@ target_compile_definitions(mkfx_tests PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SO
     MKFX_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/test_project")
 add_test(NAME mkfx_tests COMMAND mkfx_tests)
 
-foreach(target mkfx MkFx mkfx_strings_test mkfx_tests)
+foreach(target MkFx mkfx_strings_test mkfx_tests)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
         target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)

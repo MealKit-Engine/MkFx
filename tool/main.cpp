@@ -1,7 +1,8 @@
 // MkFx executable: SDL3 window + SDL_Renderer + Dear ImGui (docking), through MkKit. The screen is App.
-//   MkFx [--project <MealKit project folder>] [--file <effect name or .fx path>] [--lang ko|en] [--command <name>]
+//   MkFx [--project <MealKit project folder>] [--file <effect name or .fx path>] [--emitter <name>] [--lang ko|en] [--command <name>]
 //        [--palette <text>] [--frames N --capture <png>]
 //   MkFx --check <file.fx>...   reads each file like the engine and prints its problems and the values out of range (exit code 1 if any)
+//   MkFx --convert <file.fx>...   writes each file again in the newest format (one that is there already stays as it is)
 //   MkFx --rename <effect> <new name> --project <folder>   the .fx file and the .feedback lines that use it
 //   MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   what one burst of each effect costs, heaviest first (mkfx/Sim.h
 //        Cost); exit code 1 when one draws more than n screens (none given: only prints)
@@ -44,6 +45,26 @@ int check(const std::vector<std::string>& files) {
         for (const mkfx::Problem& p : problems) std::printf("%s(%d): %s\n", file.c_str(), p.line, p.message.c_str());
         if (!ok || !problems.empty()) ++bad;
         std::printf("FX %s %s\n", ok && problems.empty() ? "ok" : "FAIL", file.c_str());
+    }
+    return bad ? 1 : 0;
+}
+
+int convert(const std::vector<std::string>& files) {
+    int bad = 0;
+    for (const std::string& file : files) {
+        std::string text;
+        mkfx::Effect fx;
+        std::vector<mkfx::Problem> problems;
+        const char* why = nullptr;
+        if (!mkcontract::readFile(file, text)) why = "cannot read";
+        else if (mkfx::versionOf(text) >= mkfx::kFormatVersion) {
+            std::printf("CONVERT same %s\n", file.c_str());
+            continue;
+        } else if (!mkfx::parse(text, fx, &problems)) why = "not an effect";
+        else if (!problems.empty()) why = "has lines that can't be read (see --check): not changed";
+        else if (!mkcontract::writeFile(file, mkfx::write(fx))) why = "cannot write";
+        if (why) ++bad;
+        std::printf(why ? "CONVERT FAIL %s: %s\n" : "CONVERT ok %s\n", file.c_str(), why);
     }
     return bad ? 1 : 0;
 }
@@ -103,20 +124,22 @@ int costs(const std::string& project, const std::string& only, float maxScreens)
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string project, file, renameFrom, renameTo;
+    std::string project, file, emitter, renameFrom, renameTo;
     std::vector<std::string> checks;
-    bool checking = false, costing = false, renaming = false;
+    bool checking = false, converting = false, costing = false, renaming = false;
     float maxScreens = 0.0f;
     mkkit::CommonArgs common; // --frames, --capture, --lang, --select, --command, --palette (mkkit/AppFrame.h)
     for (int i = 1; i < argc; ++i) {
-        if (checking) {
+        if (checking || converting) {
             checks.push_back(argv[i]);
             continue;
         }
         if (common.take(i, argc, argv)) continue;
         if (std::strcmp(argv[i], "--project") == 0 && i + 1 < argc) project = argv[++i];
         else if (std::strcmp(argv[i], "--file") == 0 && i + 1 < argc) file = argv[++i];
+        else if (std::strcmp(argv[i], "--emitter") == 0 && i + 1 < argc) emitter = argv[++i];
         else if (std::strcmp(argv[i], "--check") == 0) checking = true;
+        else if (std::strcmp(argv[i], "--convert") == 0) converting = true;
         else if (std::strcmp(argv[i], "--rename") == 0) {
             if (i + 2 >= argc) {
                 std::printf("RENAME FAIL: --rename <effect> <new name> --project <folder>\n");
@@ -133,6 +156,7 @@ int main(int argc, char** argv) {
         }
     }
     if (checking) return check(checks);
+    if (converting) return convert(checks);
     if (renaming) return rename(project, renameFrom, renameTo);
     if (costing) return costs(project, file, maxScreens);
     // --file with a path and no --project: the project is the folder above assets/effects
@@ -152,6 +176,7 @@ int main(int argc, char** argv) {
         app.shell().commandLine(common.commands, common.palette ? common.palette->c_str() : nullptr);
         if (!file.empty()) app.select(file);
         else if (!common.select.empty()) app.select(common.select);
+        if (!emitter.empty()) app.selectEmitter(emitter);
     };
     hooks.requestQuit = [&] { app.requestQuit(); };
     hooks.done = [&] { return app.canQuit(); };
