@@ -795,8 +795,10 @@ bool parseAt(std::string_view text, Effect& effect, std::vector<Problem>* proble
                 report(lineNo, "the base has no emitter '" + name + "' to drop");
                 continue;
             }
-            lineOf.erase(lineOf.begin() + (it - effect.emitters.begin()));
+            const size_t dropped = static_cast<size_t>(it - effect.emitters.begin());
+            lineOf.erase(lineOf.begin() + static_cast<std::ptrdiff_t>(dropped));
             effect.emitters.erase(it);
+            if (blocks && dropped < current) --current; // the lines below still belong to the emitter above (which can't be the dropped one: it has a block)
             continue;
         }
         if (version >= 2 && key == "order") {

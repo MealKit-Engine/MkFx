@@ -1,4 +1,5 @@
 #include "Values.h"
+#include "Doc.h"
 #include "Strings.h"
 
 #include <mkkit/ColorPicker.h>
@@ -405,7 +406,7 @@ bool burstRows(Emitter& emitter, const Field& field, bool iconFont) {
     int remove = -1;
     form::label(tr(field.label), tr(field.tooltip));
     if (mkkit::iconButton(kIconAdd, tr("Add burst"), {.iconFont = iconFont})) {
-        list.push_back({list.empty() ? 0.0f : std::min(list.back().at + 0.1f, std::max(emitter.duration, list.back().at)), 10u});
+        addBurst(emitter, 10u);
         changed = true;
     }
     for (int i = 0; i < static_cast<int>(list.size()); ++i) {
@@ -414,8 +415,9 @@ bool burstRows(Emitter& emitter, const Field& field, bool iconFont) {
         const float width = form::label("", tr("When (s) and how many")), gap = ImGui::GetStyle().ItemInnerSpacing.x, half = std::max((width - moreWidth() - gap) * 0.5f, 1.0f);
         ImGui::SetNextItemWidth(half);
         // Between its neighbors, so that the rows stay in order while it is dragged
-        const float lo = i ? list[static_cast<size_t>(i - 1)].at : 0.0f, hi = i + 1 < static_cast<int>(list.size()) ? list[static_cast<size_t>(i + 1)].at : std::max(emitter.duration, b.at);
-        changed |= ImGui::DragFloat("##at", &b.at, 0.01f, lo, std::max(hi, lo + 0.001f), "%.2f s", ImGuiSliderFlags_AlwaysClamp);
+        const auto [lo, hi] = burstRoom(emitter, static_cast<size_t>(i));
+        float to = b.at;
+        if (ImGui::DragFloat("##at", &to, 0.01f, lo, std::max(hi, lo + 0.001f), "%.2f s", ImGuiSliderFlags_AlwaysClamp)) changed |= moveBurst(emitter, static_cast<size_t>(i), to);
         ImGui::SameLine(0.0f, gap);
         ImGui::SetNextItemWidth(half);
         int count = static_cast<int>(b.count);

@@ -268,10 +268,7 @@ void App::drawTimeline() {
             const float x = xOf(start + burst.at);
             ImGui::PushID(k);
             if (grip("##burst", x - 5.0f * dpi, x + 5.0f * dpi, trf("%u particles at %.2f s", burst.count, static_cast<double>(burst.at)).c_str(), ImGuiMouseCursor_ResizeEW)) {
-                // Between its neighbors: the file has them in order
-                const float lo = k ? e.bursts[static_cast<size_t>(k - 1)].at : 0.0f, hi = k + 1 < static_cast<int>(e.bursts.size()) ? e.bursts[static_cast<size_t>(k + 1)].at : e.duration;
-                const float to = std::clamp(rounded(mouseTime - start), lo, std::max(lo, hi));
-                if (to != burst.at) burst.at = to, changed = true;
+                changed |= moveBurst(e, static_cast<size_t>(k), rounded(mouseTime - start)); // between its neighbors
             }
             ImGui::PopID();
             const float middle = (top + low) * 0.5f, r = 5.0f * dpi;

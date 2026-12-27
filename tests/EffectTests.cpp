@@ -538,6 +538,10 @@ void bases() {
         p.clear();
         CHECK(mkfx::parse(head + bad, fx, &p, nullptr, find) && p.size() == 1);
     }
+    // `drop` after a block: the lines below it still belong to that block's emitter
+    p.clear();
+    CHECK(mkfx::parse(head + "base fire\n\nemitter sparks\n  count 7\ndrop smoke\n  speed 6\n", fx, &p, nullptr, find) && p.empty());
+    CHECK(fx.emitters.size() == fire.emitters.size() - 1 && fx.emitters.back().name == "sparks" && fx.emitters.back().count == 7 && fx.emitters.back().speed == 6.0f && fx.emitters[0].speed == fire.emitters[1].speed);
     p.clear();
     CHECK(mkfx::parse(head + "base gone\n\nemitter flames\n  speed 9\n", fx, &p, nullptr, find) && mkfx::write(fx) == head + "base gone\n\nemitter flames\n  speed 9\n"); // nothing lost
     CHECK(mkfx::validEffectName("fire/torch-2") && !mkfx::validEffectName("/x") && !mkfx::validEffectName("x/") && !mkfx::validEffectName("a/../b"));
@@ -810,12 +814,45 @@ void openBases() {
     CHECK(docs[0].dirty() && !docs[1].dirty() && docs[2].dirty());
     CHECK(textOf(docs[0]).find("count") == std::string::npos && textOf(docs[0]).find("speed 9") != std::string::npos);
     CHECK(startsFrom(docs, "a", "c") && !startsFrom(docs, "c", "a"));
+    // The base passes an own value on its way, and rests on it: the value stays the effect's own, unsaved or not
+    docs[0].saved = docs[0].fx, docs[0].savedBase = docs[0].base;
+    for (const float speed : {5.0f, 9.0f, 12.0f}) {
+        docs[2].fx.emitters[0].speed = speed;
+        followBases(docs);
+    }
+    CHECK(docs[1].fx.emitters[0].speed == 12.0f && docs[0].fx.emitters[0].speed == 9.0f && docs[0].saved.emitters[0].speed == 9.0f && !docs[0].dirty());
+    docs[0].fx.emitters[0].speed = 3.0f; // edited since: the new value is its own
+    docs[2].fx.emitters[0].speed = 13.0f;
+    followBases(docs);
+    CHECK(docs[0].fx.emitters[0].speed == 3.0f);
     // Its base is gone: the values stay
     docs.erase(docs.begin() + 2);
     followBases(docs);
     CHECK(docs[1].fx.emitters.size() == 1 && docs[1].fx.emitters[0].count == 99);
     std::vector<Doc> circle{doc("a", "b"), doc("b", "a")};
     CHECK(!followBases(circle));
+}
+
+// However bursts are dragged and added, the file reads them again
+void burstEdits() {
+    using namespace mkfx::tool;
+    const auto kept = [](const mkfx::Emitter& e) {
+        mkfx::Effect fx, back;
+        fx.emitters = {e};
+        std::vector<mkfx::Problem> problems;
+        return mkfx::parse(mkfx::write(fx), back, &problems) && problems.empty() && back.emitters[0].bursts == e.bursts;
+    };
+    mkfx::Emitter e;
+    e.duration = 0.3f;
+    for (int i = 0; i < 40; ++i) { // more than fit into the duration
+        addBurst(e, 10);
+        CHECK(e.bursts.size() == static_cast<size_t>(i) + 1 && kept(e));
+    }
+    e.bursts = {{0.1f, 1}, {0.2f, 2}, {0.3f, 3}};
+    CHECK(moveBurst(e, 1, 0.3f) && e.bursts[1].at < 0.3f && kept(e));
+    CHECK(moveBurst(e, 1, 0.0f) && e.bursts[1].at > 0.1f && kept(e));
+    CHECK(moveBurst(e, 2, 0.0f) && kept(e) && moveBurst(e, 0, 9.0f) == false && kept(e));
+    CHECK(moveBurst(e, 2, 9.0f) && e.bursts[2].at == 0.3f && kept(e));
 }
 
 // Looks beyond the round spot: what the renderer gets of each kind
@@ -1050,6 +1087,7 @@ int main() {
     upright();
     undoAfterSave();
     openBases();
+    burstEdits();
     looks();
     graphicsCard();
     engineParticles();
