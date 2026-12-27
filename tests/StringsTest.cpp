@@ -15,5 +15,22 @@ int main() {
     };
     for (const mkfx::Field& f : mkfx::fields()) need(f.label), need(f.tooltip), need(f.group);
     for (const mkfx::Preset& p : mkfx::presets()) need(p.name);
+    // What the inspector says about an emitter the graphics card can't move
+    const auto reason = [&](void (*edit)(mkfx::Effect&)) {
+        mkfx::Effect fx;
+        fx.emitters.resize(2);
+        fx.emitters[0].name = "a", fx.emitters[1].name = "b", fx.emitters[0].gpu = mkfx::YesNo::Yes;
+        edit(fx);
+        const char* why = mkfx::gpuProblem(fx, 0);
+        if (why) need(why);
+        else ++missing, std::printf("  FAIL mkfx: gpuProblem has nothing to say\n");
+    };
+    reason([](mkfx::Effect& fx) { fx.emitters[0].from = "b"; });
+    reason([](mkfx::Effect& fx) { fx.emitters[1].from = "a"; });
+    reason([](mkfx::Effect& fx) { fx.emitters[0].draw = mkfx::Draw::Ribbon; });
+    reason([](mkfx::Effect& fx) { fx.emitters[0].shape = mkfx::Shape::Mesh; });
+    reason([](mkfx::Effect& fx) { fx.emitters[0].prewarm = 1.0f; });
+    reason([](mkfx::Effect& fx) { fx.emitters[0].light = 1.0f; });
+    reason([](mkfx::Effect& fx) { fx.emitters[0].sort = mkfx::Sort::Distance; });
     return mkkit::checkStrings(TOOL_SOURCE_DIR, &mkfx::tool::hasTranslation, 10) || missing;
 }

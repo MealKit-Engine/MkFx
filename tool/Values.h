@@ -19,6 +19,7 @@ struct Picked {
 bool curveRows(Emitter& emitter, const Field& field, const std::string& of, Picked& picked, const Effect& effect, bool iconFont);
 bool gradientRows(Emitter& emitter, const Field& field, const std::string& of, Picked& picked, const Effect& effect, bool iconFont);
 bool numberRow(Emitter& emitter, const Field& field, const Effect& effect, bool iconFont); // Kind::UInt and Kind::Float
+bool burstRows(Emitter& emitter, const Field& field, bool iconFont);
 bool colorField(const char* id, Color& c); // MkKit's color edit on a Color
 
 } // namespace mkfx::tool

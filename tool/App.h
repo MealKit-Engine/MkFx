@@ -4,8 +4,15 @@
 // engine's particle update (mkfx/Sim.h) and in an inspector of its fields. Saving writes the file the editor and a running
 // game reread on their own (module-feedback pollEffects), so a save shows in the game at once.
 #include "Doc.h"
+#include "GameView.h"
+#include "LivePreview.h"
+#include "Model.h"
+#include "Reaction.h"
+#include "Sound.h"
 #include "Values.h"
+#include "View.h"
 #include "mkfx/Effect.h"
+#include "mkfx/Presets.h"
 #include "mkfx/Sim.h"
 
 #include <mkkit/ProjectIcons.h>
@@ -19,10 +26,13 @@
 #include <imgui.h>
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mkfx::tool {
@@ -39,6 +49,7 @@ public:
     mkkit::Shell& shell() { return m_shell; }
     void select(const std::string& name); // --file: a name, "<name>.fx" or a path to one
     void selectEmitter(const std::string& name); // --emitter: of the selected effect
+    void importPictures(std::vector<std::string> files); // --import: opens the dialog for the selected emitter
     void frame(double dt);
     std::string title() const;
     void requestQuit() { m_quitAsked = true; }
@@ -51,10 +62,11 @@ private:
     void layoutDocks(unsigned dockspace);
     void drawMenu();
     void drawList();
-    void drawPreview(double dt);
+    void drawPreview(double dt); // Preview.cpp
     void drawInspector(); // Inspector.cpp
+    bool drawEffectFields(Doc& doc);
     bool drawParams(Effect& fx);
-    bool drawEmitters(Effect& fx);
+    bool drawEmitters(Doc& doc);
     bool drawFields(Effect& fx, const std::string& effect);
     void drawStart();
     void drawToasts();
@@ -64,8 +76,12 @@ private:
     void drawNameDialog();
     void drawDeleteDialog();
     void drawPreviewOptions();
+    void drawImportDialog(); // Import.cpp
 
     void browse();                                // the folder dialog
+    void browsePictures();                        // the one for pictures, then the import dialog. For the selected emitter
+    void takePictures();
+    void packImport();
     void takePick(mkkit::ProjectPick pick);       // from the start screen or the project menu
     void requestProject(const std::string& folder); // asks about unsaved work first
     bool openProject(const std::string& folder);
@@ -74,23 +90,58 @@ private:
     void readDoc(Doc& doc);
     bool save(Doc& doc);
     bool saveAll();
-    enum class NameFor { New, Duplicate, Rename };
+    enum class NameFor { New, Duplicate, Rename, Preset };
     void askName(NameFor what);
     void applyName(const std::string& name);
     void deleteEffect();
     void selectName(const std::string& name);
     void undo(bool redo);
+    void noteEdit(bool changed, std::vector<Doc>&& before); // one undo step per drag, typed value or picker session
+    void updateLive();
+    // Guides.cpp
+    struct ViewHandle {
+        enum What { None, Direction, Radius, Size, Attract, Floor };
+        What what = None;
+        Vec3 at; // from the effect's place
+        const char* tip = "";
+    };
+    std::vector<ViewHandle> handlesOf(const Emitter& emitter) const;
+    bool dragHandle(Emitter& emitter, ViewHandle::What what, Vec3 to);
+    void drawGuides(ImDrawList& draw, const View& view, const Effect& fx);
+    bool drawHandles(ImDrawList& draw, const View& view, Doc& doc, bool hovered);
+    // Timeline.cpp
     void play();
+    void advance(float step);
+    void scrub(float time);
+    void prepare(Simulation& sim);
+    void clearPreview();
+    void react(float late); // plays the reaction of the effect as it was this long ago
+    Vec3 motionAt(double time) const;
+    Effect previewed(const Doc& doc) const;
+    bool hidden(const Doc& doc, const std::string& emitter) const;
     void showInPreview(const Effect& fx);
+    void drawTimeline();
+    void copyEmitter();
+    void pasteEmitter();
+    void loadPresets();
     static std::string effectDetail(const Effect& fx);
     std::string effectPath(const std::string& name) const;
     Doc* current() { return m_selected >= 0 && m_selected < static_cast<int>(m_docs.size()) ? &m_docs[static_cast<size_t>(m_selected)] : nullptr; }
     bool anyDirty() const;
     void beforeEdit() { m_history.push(m_docs); }
+    // Preview.cpp
+    bool drawGame(ImDrawList& draw, ImVec2 a, ImVec2 size, const View& view);
+    void drawLegend(ImDrawList& draw, ImVec2 at) const;
+    void readReactionsOf(const std::string& effect);
+    const Reaction* reaction() const; // the one that plays with the effect
     SDL_Texture* discTexture(float softness, bool additive);
-    void drawParticle(ImDrawList& draw, const Drawn& p, ImVec2 center, float half);
+    SDL_Texture* fileTexture(const std::string& file, bool additive);
+    void clearPictures();
+    using Place = std::function<bool(Vec3 position, ImVec2& at, float& pixelsPerMeter)>;
+    void drawParticle(ImDrawList& draw, const Drawn& p, const Place& place);
     void effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx);
     void drawPresets();
+    void drawEffectRow(int index);
     std::string freeName(const std::string& base) const;
 
     mkkit::Shell m_shell;
@@ -105,6 +156,7 @@ private:
     std::vector<Doc> m_docs;
     int m_selected = -1;
     char m_search[64] = {};
+    std::set<std::string> m_tagsOn; // the list shows the effects that have all of them
     bool m_focusSearch = false, m_listFocused = false;
     bool m_layoutDone = false;
     bool m_resetLayout = false;
@@ -117,9 +169,11 @@ private:
     bool m_nameOpen = false, m_nameFocus = false;
     NameFor m_nameFor = NameFor::New;
     int m_uses = 0; // of the effect the name or delete dialog is about
+    int m_derived = 0; // effects that start from it
     bool m_deleteOpen = false;
-    char m_name[65] = {};
-    int m_preset = 0;      // new effect: index in presets()
+    char m_name[129] = {};
+    int m_preset = 0;      // new effect: index in presets(), then in m_ownPresets
+    std::vector<std::pair<std::string, Effect>> m_ownPresets; // <userDir>/presets/<name>.fx
     std::string m_offered; // the name the dialog filled in; a preset changes it only while it is untouched
 
     // Open project folder dialog (SDL calls back on any thread)
@@ -137,12 +191,65 @@ private:
     bool m_paused = false, m_loop = true, m_guides = true, m_grid = true;
     float m_strength = 1.0f, m_timeScale = 1.0f, m_interval = 1.0f;
     float m_sinceBurst = 0.0f;
+    Handle m_handle;          // the last play
+    float m_playTime = 0.0f;  // since its start
+    bool m_scrubbed = false;  // the timeline chose the moment that is shown
+    std::map<int, Simulation> m_states; // by scrub step: where scrubbing goes on from
+    float m_timeSpan = 1.0f, m_grabbed = 0.0f; // of the timeline: seconds it shows, where a drag began
+    enum class Motion { Still, Circle, Line };
+    Motion m_motion = Motion::Still;
+    double m_motionTime = 0.0;
+    float m_motionSpeed = 3.0f, m_height = 0.0f, m_quality = 1.0f; // m/s, m above the ground, share of the particles
+    Vec3 m_place;             // where the effect is now
+    std::set<std::string> m_muted, m_solo; // "<effect>.<emitter>"
+    ViewHandle m_held;        // under the mouse button
+    float m_heldDepth = 0.0f;
+    // A/B: the edits against the saved file, or against a state that was kept
+    bool m_showA = false;
+    std::map<std::string, Effect> m_keptA; // by effect
+    // Edits shown in running games
+    LivePreview m_livePreview;
+    bool m_live = true;
+    double m_liveCheck = 0.0;
+    std::vector<mkcontract::live::Instance> m_games;
     int m_background = 0; // 0 dark, 1 gray, 2 light
+    // As the game draws it. Where that can't be, or m_simple: soft discs and flat pictures through ImGui
+    GameView m_view;
+    bool m_viewTried = false, m_simple = false;
+    std::string m_viewWhy; // why there is none
+    int m_viewFailed = 0;  // frames in a row without a picture
+    SDL_Texture* m_picture = nullptr; // the last one
+    Image m_pixels;
+    struct Drawing { // what the last picture shows
+        Vec3 eye, forward;
+        uint32_t width = 0, height = 0, edits = 0;
+        size_t particles = 0;
+        float time = 0.0f;
+        ViewSettings settings;
+        bool operator==(const Drawing&) const = default;
+    } m_pictureOf;
+    double m_pictureTime = 0.0;
+    uint32_t m_edits = 0; // times showInPreview changed the effect
+    ViewSettings::Behind m_behind = ViewSettings::Behind::Nothing;
+    std::string m_behindFile;
+    float m_fog = 0.0f, m_exposure = 0.0f;
+    bool m_toneMapping = true, m_softFade = true, m_shadows = true, m_overdraw = false;
+    ShapeMeshes m_shapes; // models that emitters start on
+    // The reaction of the game that plays the effect
+    std::vector<Reaction> m_reactions; // those of m_reactionsOf
+    std::string m_reactionsOf, m_reactionName; // m_reactionName empty: the first one
+    double m_reactionsRead = 0.0;
+    ReactionPlayer m_reacting;
+    bool m_reactionOn = true, m_soundOn = false;
+    float m_volume = 0.7f;
+    Sound m_sound;
+    std::string m_soundError; // told already
     float m_yaw = 0.6f, m_pitch = 0.35f, m_distance = 6.0f;
     // Pictures of the effects by name, simulated again when the effect changes
     struct Thumb {
         Effect fx;
         bool made = false;
+        Simulation sim; // drawn points into it
         std::vector<Drawn> drawn;
         float center[2] = {}, extent = 1.0f;
     };
@@ -151,9 +258,22 @@ private:
     int m_emitter = 0;          // selected emitter of the effect
     std::string m_emitterOf;    // the effect it belongs to
     Picked m_picked;            // the curve point in hand
-    char m_emitterName[65] = {}, m_paramName[65] = {};
+    char m_emitterName[65] = {}, m_paramName[65] = {}, m_tags[256] = {};
+    std::vector<std::string> m_assetNames; // of the open file list
+    std::string m_tagsOf; // the effect and tags m_tags was filled from
     std::string m_naming;       // "<effect>.<emitter>": whose name m_emitterName holds
     std::map<int, SDL_Texture*> m_discs; // by softness step * 2 + additive
+    std::map<std::pair<std::string, bool>, SDL_Texture*> m_files; // pictures of assets, for the simple preview; null: can't be read
+    // Pictures to import (Import.cpp)
+    std::vector<std::string> m_dialogPictures; // under m_dialogMutex
+    std::atomic<bool> m_picturesDone{false};
+    bool m_importOpen = false, m_importBlack = false;
+    std::vector<std::string> m_import;
+    int m_importColumns = 0, m_importCell = 0;
+    char m_importName[65] = {};
+    Packed m_packed; // what the choices give
+    std::string m_packError;
+    SDL_Texture* m_packedTexture = nullptr;
 };
 
 } // namespace mkfx::tool

@@ -1,11 +1,11 @@
 #include "ProjectFiles.h"
 
-#include "mkfx/Effect.h"
-
 #include <mkcontract/Files.h>
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -23,6 +23,65 @@ std::vector<std::string> feedbackFiles(const std::string& project) {
 }
 
 } // namespace
+
+std::vector<std::string> effectNames(const std::string& project) {
+    std::vector<std::string> names;
+    const fs::path folder = mkcontract::pathOf(project) / "assets" / kFolder;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code ignored;
+        if (!it->is_regular_file(ignored) || it->path().extension() != kExtension) continue;
+        fs::path name = it->path().lexically_relative(folder);
+        std::string text = mkcontract::utf8Of(name.replace_extension());
+        std::replace(text.begin(), text.end(), '\\', '/');
+        names.push_back(std::move(text));
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+std::string effectFile(const std::string& project, const std::string& name) {
+    return mkcontract::joinPath(project, std::string("assets/") + kFolder + "/" + name + kExtension);
+}
+
+std::vector<std::string> assetFiles(const std::string& project, const std::vector<std::string>& extensions) {
+    std::vector<std::string> names;
+    const fs::path folder = mkcontract::pathOf(project) / "assets";
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string extension = mkcontract::utf8Of(it->path().extension());
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (std::find(extensions.begin(), extensions.end(), extension) == extensions.end()) continue;
+        std::string text = mkcontract::utf8Of(it->path().lexically_relative(folder));
+        std::replace(text.begin(), text.end(), '\\', '/');
+        names.push_back(std::move(text));
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+std::vector<std::string> shaderNames(const std::string& project) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (fs::directory_iterator it(mkcontract::pathOf(project) / "assets" / "shaders", ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string file = mkcontract::utf8Of(it->path().filename());
+        if (file.ends_with(kShaderSuffix)) names.push_back(file.substr(0, file.size() - std::string_view(kShaderSuffix).size()));
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+FindBase baseFiles(const std::string& project) {
+    return [project](const std::string& name, std::string& text) { return mkcontract::readFile(effectFile(project, name), text); };
+}
+
+std::vector<std::string> projectEffectsFrom(const std::string& project, const std::string& name) {
+    std::vector<std::string> out;
+    std::string text;
+    for (const std::string& effect : effectNames(project))
+        if (mkcontract::readFile(effectFile(project, effect), text) && baseOf(text) == name) out.push_back(effect);
+    return out;
+}
 
 int countProjectUses(const std::string& project, const std::string& name) {
     int count = 0;
@@ -50,6 +109,16 @@ Renamed renameEffect(const std::string& project, const std::string& from, const 
             changes.push_back(std::move(c));
         }
     }
+    for (const std::string& effect : projectEffectsFrom(project, from)) {
+        Change c{effectFile(project, effect), {}, {}};
+        if (!mkcontract::readFile(c.file, c.before)) {
+            result.file = c.file;
+            return result;
+        }
+        c.after = c.before;
+        result.effects += renameBase(c.after, from, to);
+        changes.push_back(std::move(c));
+    }
     const fs::path folder = mkcontract::pathOf(project) / "assets" / kFolder;
     const fs::path source = folder / mkcontract::pathOf(from + kExtension), target = folder / mkcontract::pathOf(to + kExtension);
     std::error_code ec;
@@ -60,6 +129,7 @@ Renamed renameEffect(const std::string& project, const std::string& from, const 
         return result;
     }
     if (moves) {
+        fs::create_directories(target.parent_path(), ec); // a new name may have a new folder
         fs::rename(source, target, ec);
         if (ec) {
             result.file = mkcontract::utf8Of(source);

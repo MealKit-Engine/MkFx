@@ -69,6 +69,34 @@ const std::vector<Preset>& presets() {
         e.size = {{0.0f, 0.14f}, {1.0f, 0.1f}}, e.softness = 0.1f, e.spin = 0.6f, e.blend = Blend::Alpha;
         e.color = {{0.0f, rgb(0x86A84A)}, {0.8f, rgb(0xB88A3A)}, {1.0f, rgb(0xB07A34, 0)}};
         add("leaves", "Leaves", e);
+
+        // What draws more than round spots: a ribbon behind each head, a beam that jitters, a ring that bends the picture
+        Effect trail;
+        trail.emitters.clear();
+        e = {};
+        e.name = "heads";
+        e.count = 6, e.lifetime = 1.1f, e.lifetimeRandom = 0.3f, e.radius = 0.1f, e.spread = 0.6f, e.speed = 6.0f, e.speedRandom = 0.4f, e.gravity = 7.0f, e.drag = 0.6f;
+        e.size = 0.12f, e.softness = 0.7f, e.color = {{0.0f, rgb(0xFFFFFF)}, {1.0f, rgb(0x9AE8FF, 0)}};
+        trail.emitters.push_back(e);
+        e = {};
+        e.name = "tails", e.from = "heads", e.when = When::Birth;
+        e.count = 0, e.rate = 40.0f, e.duration = 1.1f, e.lifetime = 0.45f, e.lifetimeRandom = 0.0f, e.radius = 0.0f, e.speed = 0.0f, e.gravity = 0.0f;
+        e.draw = Draw::Ribbon, e.size = {{0.0f, 0.1f}, {1.0f, 0.0f}}, e.softness = 0.8f, e.color = {{0.0f, rgb(0x7AC8FF)}, {1.0f, rgb(0x3A5CFF, 0)}};
+        trail.emitters.push_back(e);
+        out.push_back({"trail", "Trail", trail});
+
+        e = {};
+        e.name = "bolt";
+        e.count = 3, e.lifetime = 0.25f, e.lifetimeRandom = 0.5f, e.radius = 0.0f, e.speed = 0.0f, e.gravity = 0.0f;
+        e.draw = Draw::Beam, e.beamTo = {0.0f, 4.0f, 0.0f}, e.beamNoise = 0.35f, e.beamParts = 16, e.size = {{0.0f, 0.12f}, {1.0f, 0.03f}}, e.softness = 0.8f;
+        e.color = {{0.0f, rgb(0xF0F4FF)}, {1.0f, rgb(0x6080FF, 0)}}, e.light = 1.5f, e.lightRange = 6.0f;
+        add("lightning", "Lightning", e);
+
+        e = {};
+        e.name = "ring";
+        e.count = 1, e.lifetime = 0.5f, e.lifetimeRandom = 0.0f, e.radius = 0.0f, e.speed = 0.0f, e.gravity = 0.0f;
+        e.draw = Draw::Distortion, e.distort = 0.04f, e.distortRing = 0.35f, e.size = {{0.0f, 0.3f, Ease::Out}, {1.0f, 5.0f}}, e.color = {{0.0f, rgb(0xFFFFFF)}, {1.0f, rgb(0xFFFFFF, 0)}};
+        add("shockwave", "Shockwave", e);
         return out;
     }();
     return list;

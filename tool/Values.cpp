@@ -1,4 +1,5 @@
 #include "Values.h"
+#include "Doc.h"
 #include "Strings.h"
 
 #include <mkkit/ColorPicker.h>
@@ -15,6 +16,8 @@ namespace mkfx::tool {
 namespace form = mktool::form;
 namespace {
 
+constexpr const char* kIconAdd = "\xEF\x84\x89";    // add
+constexpr const char* kIconRemove = "\xEE\xAF\x90"; // subtract
 constexpr const char* kIconMore = "\xEE\xA0\xA4"; // more_horizontal
 constexpr float kGap = 0.01f; // least distance between two points, as a share of life
 constexpr const char* kEaseLabels[] = {trn("Straight"), trn("Smooth"), trn("Slow start"), trn("Slow end"), trn("Hold")}; // by Ease
@@ -394,6 +397,36 @@ bool gradientRows(Emitter& emitter, const Field& field, const std::string& of, P
         }
     }
     boundNote(emitter, field);
+    return changed;
+}
+
+bool burstRows(Emitter& emitter, const Field& field, bool iconFont) {
+    std::vector<Burst>& list = *static_cast<std::vector<Burst>*>(at(emitter, field));
+    bool changed = false;
+    int remove = -1;
+    form::label(tr(field.label), tr(field.tooltip));
+    if (mkkit::iconButton(kIconAdd, tr("Add burst"), {.iconFont = iconFont})) {
+        addBurst(emitter, 10u);
+        changed = true;
+    }
+    for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+        Burst& b = list[static_cast<size_t>(i)];
+        ImGui::PushID(i);
+        const float width = form::label("", tr("When (s) and how many")), gap = ImGui::GetStyle().ItemInnerSpacing.x, half = std::max((width - moreWidth() - gap) * 0.5f, 1.0f);
+        ImGui::SetNextItemWidth(half);
+        // Between its neighbors, so that the rows stay in order while it is dragged
+        const auto [lo, hi] = burstRoom(emitter, static_cast<size_t>(i));
+        float to = b.at;
+        if (ImGui::DragFloat("##at", &to, 0.01f, lo, std::max(hi, lo + 0.001f), "%.2f s", ImGuiSliderFlags_AlwaysClamp)) changed |= moveBurst(emitter, static_cast<size_t>(i), to);
+        ImGui::SameLine(0.0f, gap);
+        ImGui::SetNextItemWidth(half);
+        int count = static_cast<int>(b.count);
+        if (ImGui::DragInt("##count", &count, 0.5f, 0, static_cast<int>(kMaxCount), "%d", ImGuiSliderFlags_AlwaysClamp)) b.count = static_cast<uint32_t>(count), changed = true;
+        ImGui::SameLine();
+        if (mkkit::iconButton(kIconRemove, tr("Remove burst"), {.iconFont = iconFont})) remove = i;
+        ImGui::PopID();
+    }
+    if (remove >= 0) list.erase(list.begin() + remove), changed = true;
     return changed;
 }
 

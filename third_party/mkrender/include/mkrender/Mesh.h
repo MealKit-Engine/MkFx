@@ -1,0 +1,107 @@
+#pragma once
+
+#include "mkrender/Math.h"
+
+#include <vector>
+
+// CPU mesh and material data the renderer uploads (Renderer::createMesh, createMaterial).
+// A host can use its own types instead (mkrender/Config.h, MKRENDER_HOST_MESH).
+#ifndef MKRENDER_HOST_MESH
+namespace mkrender {
+
+// 36 bytes: texture coordinates are two halfs, material is an index into the renderer's material table
+struct Vertex {
+    Vec3 position;
+    Vec3 normal;
+    u32 color = 0xFFFFFFFF; // RGBA8 sRGB, multiplied with the instance color and material base color
+    u32 uv = 0;             // half u | half v << 16
+    u16 material = 0;       // Renderer::createMaterial index (0 = default white)
+    u16 reserved = 0;
+};
+
+// Four joints of a skinned vertex: indices u8 x4, weights unorm8 x4 (sum 255)
+struct SkinWeights {
+    u32 joints = 0;
+    u32 weights = 0xFFu; // first joint 1
+};
+
+// One slot of the skin palette (48 bytes read by the vertex shader: three rows, p' = (dot(r0, p1), dot(r1, p1), dot(r2, p1)))
+struct BoneMatrix {
+    f32 rows[3][4];
+};
+
+struct MeshData {
+    std::vector<Vertex> vertices;
+    std::vector<u32> indices;      // with fewer than 65536 vertices, uploaded to the GPU as 16-bit
+    std::vector<SkinWeights> skin; // empty for static meshes, one per vertex if present (skinned mesh)
+};
+
+// Renderer mesh handle (Renderer::createMesh)
+using MeshId = u32;
+inline constexpr MeshId kNoMesh = 0xFFFFFFFFu; // not drawn
+
+// Textures are bindless indices (Renderer::createTexture); kNoTexture = none
+inline constexpr u32 kNoTexture = 0xFFFFFFFFu;
+
+// Material features: chosen inside the shader by material table bits (one draw call even when features mix in a mesh)
+inline constexpr u32 kMaterialOutline = 1u;  // inverted hull pass (the mesh is drawn once more)
+inline constexpr u32 kMaterialWind = 2u;     // wind sway, strength in vertex color alpha
+inline constexpr u32 kMaterialRim = 4u;      // rim light
+inline constexpr u32 kMaterialDissolve = 8u; // disappears by the instance's dissolve progress (instanceDissolve)
+inline constexpr u32 kMaterialDoubleSided = 32u; // glTF doubleSided: back faces are drawn (normal flipped), not culled
+inline constexpr u32 kMaterialBlend = 16u;   // translucent magic: base color alpha blends, the emissive color glows (PSMagic); set for glTF alphaMode BLEND
+// Layered terrain: the four texture slots are four layers (RGB albedo, A height), blended by vertex color RGBA weights (the splat map),
+// slope and height rules and the layers' heights; world-space UVs (terrainTiling meters per repeat), normals from the blended height
+inline constexpr u32 kMaterialTerrain = 64u;
+// Animated emissive: the emissive color (and emissive map) pulses over view time (glowDepth, glowSpeed, glowFlicker); no vertex or pixel cost beyond one multiply
+inline constexpr u32 kMaterialGlow = 256u;
+// Subsurface wrap: the sun light wraps past the terminator and the wrapped part takes subsurfaceTint (skin, wax, leaves); one extra term in the pixel shader
+inline constexpr u32 kMaterialSubsurface = 512u;
+// Water surface (Forward.hlsl waterShade, a horizontal sheet): vertex waves, two scrolling detail normals, Fresnel sky/probe reflection, sun glint, depth-based color and
+// shoreline foam. Implies kMaterialBlend (drawn with the translucent meshes, no shadow). Depth color and foam read the scene depth, so a scene with a water material keeps its
+// depth (no depth read on WebGPU: the color stays at a fixed mid depth and there is no foam). The style slots carry the water fields (Renderer.cpp toGpu)
+inline constexpr u32 kMaterialWater = 1024u;
+
+// glTF PBR metallic-roughness range plus the style features. Colors are linear (shaders/Forward.hlsl Material, 64 bytes on the GPU)
+struct MaterialData {
+    f32 baseColor[4] = {1, 1, 1, 1};
+    f32 emissive[3] = {0, 0, 0};
+    f32 metallic = 0.0f;
+    f32 roughness = 1.0f;
+    f32 normalScale = 1.0f;
+    f32 alphaCutoff = 0.0f; // > 0 means alpha mask
+    u32 baseColorTexture = kNoTexture;
+    u32 normalTexture = kNoTexture;
+    u32 metallicRoughnessTexture = kNoTexture; // G = roughness, B = metal
+    u32 emissiveTexture = kNoTexture;
+    u32 features = 0; // kMaterial* bits
+    f32 outlineWidth = 0.02f; // meters
+    f32 outlineColor[3] = {0, 0, 0};
+    f32 windStrength = 0.1f; // meters at vertex alpha 1 and FrameParams::windStrength 1
+    f32 rimStrength = 0.5f;
+    f32 rimColor[3] = {1, 1, 1};
+    f32 dissolveEdge = 0.05f; // glowing width of the disappearing edge (progress units 0..1)
+    f32 dissolveColor[3] = {4.0f, 1.6f, 0.4f};
+    f32 glowDepth = 0.5f;    // kMaterialGlow: how far the emissive dips (0 = steady, 1 = off at the lowest point)
+    f32 glowSpeed = 1.0f;    // pulses per second of FrameParams::time
+    f32 glowFlicker = 0.0f;  // 0 = smooth sine pulse, 1 = random flicker (value noise at 8 steps per pulse)
+    f32 subsurfaceWrap = 0.5f;                     // kMaterialSubsurface: how far past the terminator the light wraps (0..1)
+    f32 subsurfaceTint[3] = {1.0f, 0.35f, 0.25f};  // linear color of the wrapped light
+    // kMaterialWater only (baseColor = shallow color and opacity, roughness, normalScale = detail normal strength, normalTexture = detail normals (a procedural noise without one))
+    f32 waterDeepColor[3] = {0.01f, 0.05f, 0.07f}; // linear color the water takes with depth
+    f32 waterDepth = 2.0f;                         // meters of water for the deep color to reach about 63% (1 - 1/e)
+    f32 waterWave[4] = {0.12f, 9.0f, 1.0f, 0.6f};  // wave height (m), longest wavelength (m), wave speed (1 = deep water physics), shoreline foam width (m, 0 = none)
+    f32 waterSurface[4] = {6.0f, 0.02f, 1.0f, 0.8f}; // detail normal tiling (m per repeat), detail scroll (repeats per second), reflection strength, foam strength (0..1)
+    // kMaterialTerrain only (per layer 0..3; textures = baseColor, normal, metallicRoughness, emissive slots)
+    f32 terrainTiling[4] = {4.0f, 4.0f, 4.0f, 4.0f};      // meters per texture repeat
+    f32 terrainRoughness[4] = {0.9f, 0.9f, 0.35f, 0.85f};
+    f32 terrainRules[4] = {0.35f, -1000.0f, 0.6f, 0.06f}; // rock slope start (1 - normal y) → layer 3, wet height (world y) → layer 2,
+                                                          // wet band (m), bump height (m)
+};
+
+} // namespace mkrender
+#endif
+
+namespace mkrender {
+static_assert(sizeof(Vertex) == 36 && sizeof(SkinWeights) == 8 && sizeof(BoneMatrix) == 48, "mkrender mesh layouts");
+} // namespace mkrender

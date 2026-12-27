@@ -3,12 +3,12 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.5.0 LANGUAGES C CXX)
+project(mkfx VERSION 0.6.0 LANGUAGES C CXX)
 
 # The library: the .fx format and the particle update, without the engine and without a window. The engine vendors it (MealKit
 # third_party/mkfx, tools/update_tool.ps1 mkfx) and gets only this; standalone the tool and the tests are built too.
 option(MKFX_BUILD_TOOL "Build MkFx (SDL3 + Dear ImGui) and the tests" ${PROJECT_IS_TOP_LEVEL})
-add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Presets.h include/mkfx/Sim.h src/Effect.cpp src/Presets.cpp src/Sim.cpp)
+add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Presets.h include/mkfx/Render.h include/mkfx/Sim.h src/Effect.cpp src/Presets.cpp src/Sim.cpp)
 target_include_directories(mkfx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(mkfx PUBLIC cxx_std_20)
 if(MSVC)
@@ -49,8 +49,49 @@ set(MKKIT_IMGUI_TARGET mkfx_imgui)
 set(MKKIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mkkit" CACHE PATH "MkKit sources (a checkout while working on both)")
 add_subdirectory(${MKKIT_DIR} ${CMAKE_CURRENT_BINARY_DIR}/mkkit)
 
-add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Values.h tool/Values.cpp tool/Inspector.cpp tool/Strings.h tool/Strings.cpp)
-target_link_libraries(MkFx PRIVATE mkfx mkfx_imgui mkkit_sdl_app mkcontract SDL3::SDL3-static)
+# The game's renderer for the preview (MkRender, copied into third_party/mkrender; `MKFX_RENDERER OFF` or no DXC: the simple preview only) and
+# the game's sound runtime (MkAudio, copied into third_party/mkaudio)
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    option(MKFX_RENDERER "Draw the preview with mkrender" ON)
+else()
+    option(MKFX_RENDERER "Draw the preview with mkrender" OFF) # macOS has no renderer without a Vulkan SDK
+endif()
+set(MKFX_MKRENDER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mkrender" CACHE PATH "MkRender sources (a checkout while working on both)")
+if(MKFX_RENDERER)
+    include(cmake/Dxc.cmake)
+endif()
+if(MKFX_RENDERER AND MKRENDER_DXC)
+    if(NOT WIN32)
+        set(MKRHI_BACKEND "Vulkan" CACHE STRING "mkrhi graphics backend (DX12, Vulkan or WebGPU)")
+    endif()
+    set(MKRHI_VULKAN_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vma)
+    set(MKRHI_DX12_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/d3d12ma)
+    set(MKBAKE_BC OFF)
+    set(MKTERRAIN_STB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+    set(MKRENDER_BUILD_TESTS OFF)
+    set(MKRENDER_BUILD_TOOL OFF)
+    add_subdirectory(${MKFX_MKRENDER_DIR} ${CMAKE_CURRENT_BINARY_DIR}/mkrender EXCLUDE_FROM_ALL)
+endif()
+set(MKAUDIO_MINIAUDIO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio)
+set(MKAUDIO_STB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+set(MKAUDIO_BUILD_TESTS OFF)
+set(MKAUDIO_BUILD_TOOL OFF)
+add_subdirectory(third_party/mkaudio EXCLUDE_FROM_ALL)
+
+add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Guides.cpp tool/Timeline.cpp tool/View.h tool/LivePreview.h tool/LivePreview.cpp tool/Values.h tool/Values.cpp tool/Inspector.cpp tool/Preview.cpp tool/Import.cpp tool/Strings.h tool/Strings.cpp
+    tool/Images.h tool/Images.cpp tool/Model.h tool/Model.cpp tool/Reaction.h tool/Reaction.cpp tool/Sound.h tool/Sound.cpp tool/GameView.h tool/GameView.cpp
+    tool/Pictures.h tool/Pictures.cpp)
+target_link_libraries(MkFx PRIVATE mkfx mkfx_imgui mkkit_sdl_app mkcontract mkcontract_client mkaudio SDL3::SDL3-static)
+target_include_directories(MkFx SYSTEM PRIVATE third_party/stb third_party/cgltf)
+if(TARGET mkrender)
+    target_link_libraries(MkFx PRIVATE mkrender)
+    # A project's particle shaders are compiled for the preview with this build's DXC and flags; the shaders they include are beside the program
+    target_compile_definitions(MkFx PRIVATE MKFX_HAS_RENDERER=1 MKFX_DXC_PATH="${MKRENDER_DXC}" MKFX_DXC_VERSION="v1.9.2609"
+        MKFX_SHADER_FLAGS="${MKRENDER_HOT_FLAGS}" MKFX_SHADER_DIR="${MKRENDER_SHADER_DIR}")
+    add_custom_command(TARGET MkFx POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory ${MKFX_MKRENDER_DIR}/shaders $<TARGET_FILE_DIR:MkFx>/shaders) # in the packaged bin folder
+    install(DIRECTORY ${MKFX_MKRENDER_DIR}/shaders DESTINATION .)
+endif()
 target_compile_definitions(MkFx PRIVATE MKFX_VERSION="${PROJECT_VERSION}")
 # App icon on the window outside Windows, and beside the exe for the Linux .desktop entry (engine docs/TOOL_DESIGN.md section 5)
 mkkit_embed_file(MkFx tool/res/MkFx.png kAppIconPng)
@@ -97,12 +138,18 @@ target_link_libraries(mkfx_strings_test PRIVATE mkkit_strings mkfx)
 target_compile_definitions(mkfx_strings_test PRIVATE TOOL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tool")
 add_test(NAME mkfx_strings_test COMMAND mkfx_strings_test)
 # .fx read/write against the engine's files, the particle update against the particles the engine recorded (tests/data/particles.golden), renaming
-add_executable(mkfx_tests tests/EffectTests.cpp tool/ProjectFiles.cpp)
+add_executable(mkfx_tests tests/EffectTests.cpp tool/ProjectFiles.cpp tool/Images.cpp tool/Model.cpp tool/Reaction.cpp)
+target_include_directories(mkfx_tests SYSTEM PRIVATE third_party/stb third_party/cgltf)
 target_link_libraries(mkfx_tests PRIVATE mkfx mkcontract)
 target_include_directories(mkfx_tests PRIVATE tool) # Doc.h
 target_compile_definitions(mkfx_tests PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
-    MKFX_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/test_project")
+    MKFX_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden" MKFX_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/test_project")
 add_test(NAME mkfx_tests COMMAND mkfx_tests)
+
+# Effects through the game's renderer against tests/golden/tests/effects/*.png. Without a graphics card (or a screen) it says SKIP and passes
+if(TARGET mkrender)
+    add_test(NAME mkfx_golden COMMAND MkFx --golden --project ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden)
+endif()
 
 foreach(target MkFx mkfx_strings_test mkfx_tests)
     if(MSVC)

@@ -1,6 +1,9 @@
 // mkfx: .fx text of both formats (tests/data holds format 1 files the engine wrote), curves, and the particle update.
 #include "Doc.h"
+#include "Images.h"
+#include "Model.h"
 #include "ProjectFiles.h"
+#include "Reaction.h"
 #include "mkfx/Effect.h"
 #include "mkfx/Presets.h"
 #include "mkfx/Sim.h"
@@ -254,6 +257,305 @@ void emitters() {
     CHECK(live.idle());
 }
 
+// Emission over time, the same at every frame rate
+void emission() {
+    const std::string still = "  lifetime 10\n  lifetimeRandom 0\n  speed 0\n  gravity 0\n  drag 0\n  radius 0\n";
+    for (const int fps : {13, 60, 240}) {
+        const float dt = 1.0f / static_cast<float>(fps);
+        const auto after = [&](const std::string& body, float seconds, bool hold = false) {
+            mkfx::Simulation sim;
+            const uint32_t fx = sim.add(effectOf("emitter a\n" + still + body));
+            if (hold) sim.play(fx, {});
+            else sim.spawn(fx, {});
+            for (int i = 0; i < static_cast<int>(std::lround(seconds / dt)); ++i) sim.step(dt);
+            return sim.particles().size();
+        };
+        CHECK(after("  count 0\n  rate 20\n", 3.0f) == 20);                      // for its duration of 1 s
+        CHECK(after("  count 5\n  rate 20\n  duration 2\n", 3.0f) == 45);
+        CHECK(after("  count 1\n  bursts 0.25 3, 0.5 4\n", 0.4f) == 4);
+        CHECK(after("  count 1\n  bursts 0.25 3, 0.5 4, 3 100\n", 2.0f) == 8);  // a burst after the duration never comes
+        CHECK(after("  count 2\n  duration 0.5\n  loop yes\n", 2.2f, true) == 10); // rounds at 0, 0.5, 1, 1.5, 2
+        CHECK(after("  count 2\n  duration 0.5\n  loop yes\n", 2.2f) == 2);       // nobody holds it: one round
+        CHECK(after("  count 0\n  rate 10\n  loop yes\n  prewarm 3\n", 0.0f, true) == 30);
+        CHECK(after("  count 0\n  rate 10\n  delay 0.5\n", 1.0f) == 5);
+    }
+    // Per meter, spread along the way
+    mkfx::Simulation sim;
+    const mkfx::Handle h = sim.play(sim.add(effectOf("emitter a\n" + still + "  count 0\n  distance 4\n  loop yes\n")), {});
+    sim.step(0.1f);
+    CHECK(sim.particles().empty()); // it didn't move
+    sim.move(h, {5, 0, 0});
+    sim.step(0.1f);
+    CHECK(sim.particles().size() == 20 && std::fabs(sim.particles()[0].position.x - 0.25f) < 1e-3f && std::fabs(sim.particles()[19].position.x - 5.0f) < 1e-3f);
+    sim.place(h, {50, 0, 0}, {});
+    sim.step(0.1f);
+    CHECK(sim.particles().size() == 20); // a jump leaves no trail
+}
+
+void shapes() {
+    const auto starts = [](const std::string& body, mkfx::Simulation& sim) {
+        sim.spawn(sim.add(effectOf("emitter a\n  count 400\n  speedRandom 0\n" + body)), {});
+        return sim.particles();
+    };
+    mkfx::Simulation box, ring, edge, cone, mesh, none;
+    for (const mkfx::Particle& p : starts("  shape box\n  shapeSize 2 0 4\n", box))
+        CHECK(std::fabs(p.position.x) <= 1.0f && p.position.y == 0.0f && std::fabs(p.position.z) <= 2.0f);
+    for (const mkfx::Particle& p : starts("  shape ring\n  radius 2\n", ring))
+        CHECK(std::fabs(std::sqrt(p.position.x * p.position.x + p.position.z * p.position.z) - 2.0f) < 1e-4f && std::fabs(p.position.y) < 1e-5f);
+    for (const mkfx::Particle& p : starts("  shape edge\n  shapeSize 4 2 0\n", edge)) CHECK(std::fabs(p.position.x - 2.0f * p.position.y) < 1e-5f && std::fabs(p.position.x) <= 2.0f);
+    for (const mkfx::Particle& p : starts("  shape cone\n  spread 0.5\n  radius 1\n", cone)) {
+        CHECK(p.velocity.y > 0.0f && p.velocity.x * p.position.x >= -1e-5f && p.velocity.z * p.position.z >= -1e-5f); // up and outward
+    }
+    mkfx::Mesh square{{{0, 1, 0}, {1, 1, 0}, {1, 1, 1}, {0, 1, 1}}, {0, 1, 2, 0, 2, 3}};
+    mesh.meshes = [&](const std::string& name) { return name == "m.glb" ? &square : nullptr; };
+    float sum = 0.0f;
+    for (const mkfx::Particle& p : starts("  shape mesh\n  shapeMesh m.glb\n", mesh)) {
+        CHECK(std::fabs(p.position.y - 1.0f) < 1e-5f && p.position.x >= 0.0f && p.position.x <= 1.0f && p.position.z >= 0.0f && p.position.z <= 1.0f);
+        sum += p.position.x;
+    }
+    CHECK(std::fabs(sum / 400.0f - 0.5f) < 0.06f);
+    CHECK(starts("  shape mesh\n  shapeMesh gone.glb\n", none).size() == 400); // a model that isn't there: still particles
+}
+
+void forces() {
+    const auto one = [](const std::string& body, float seconds, mkfx::Simulation& sim) {
+        sim.spawn(sim.add(effectOf("emitter a\n  count 1\n  lifetime 20\n  lifetimeRandom 0\n  spread 0\n  speedRandom 0\n  radius 0\n" + body)), {});
+        for (int i = 0; i < static_cast<int>(seconds * 100.0f + 0.5f); ++i) sim.step(0.01f);
+        return sim.particles().at(0);
+    };
+    mkfx::Simulation a, b, c, d;
+    CHECK(std::fabs(one("  speed 0\n  gravity 0\n  drag 5\n  wind 3 0 0\n", 3.0f, a).velocity.x - 3.0f) < 1e-2f); // drag brings it to the wind's speed
+    const mkfx::Vec3 v = one("  speed 0\n  gravity 0\n  drag 1\n  attract 5\n  attractTo 0 0 2\n", 0.3f, b).velocity;
+    CHECK(v.z > 1.0f && std::fabs(v.x) < 1e-4f);
+    // A vortex turns what is beside its axis
+    const uint32_t ring = c.add(effectOf("emitter a\n  shape ring\n  radius 1\n  speed 0\n  gravity 0\n  drag 0\n  vortex 4\n"));
+    c.spawn(ring, {});
+    c.step(0.1f);
+    for (const mkfx::Particle& p : c.particles()) CHECK(std::fabs(p.velocity.x * p.position.x + p.velocity.z * p.position.z) < 0.05f && p.velocity.x * p.position.z - p.velocity.z * p.position.x > 0.3f);
+    // Turbulence spreads them out, without a push of its own in one direction
+    d.spawn(d.add(effectOf("emitter a\n  count 2000\n  radius 8\n  lifetime 5\n  speed 0\n  gravity 0\n  drag 0\n  noise 5\n")), {});
+    d.step(0.1f);
+    mkfx::Vec3 mean;
+    float fastest = 0.0f;
+    for (const mkfx::Particle& p : d.particles()) {
+        mean = {mean.x + p.velocity.x / 2000, mean.y + p.velocity.y / 2000, mean.z + p.velocity.z / 2000};
+        fastest = std::max(fastest, std::fabs(p.velocity.x));
+    }
+    CHECK(fastest > 0.2f && std::fabs(mean.x) < 0.06f && std::fabs(mean.y) < 0.06f && std::fabs(mean.z) < 0.06f);
+}
+
+void collisions() {
+    const std::string ball = "emitter a\n  count 1\n  lifetime 9\n  lifetimeRandom 0\n  spread 0\n  speedRandom 0\n  radius 0\n  speed 0\n  drag 0\n  gravity 10\n  bounce 0.5\n  friction 0\n";
+    mkfx::Simulation sim;
+    sim.spawn(sim.add(effectOf(ball + "  collide floor\n  floor -1\n")), {0, 5, 0});
+    float lowest = 9.0f, second = 0.0f;
+    for (int i = 0; i < 600; ++i) {
+        sim.step(1.0f / 120.0f);
+        const float y = sim.particles().at(0).position.y;
+        lowest = std::min(lowest, y);
+        if (i > 60 && i < 110) second = std::max(second, y);
+    }
+    CHECK(lowest >= 4.0f && std::fabs(second - 4.25f) < 0.04f); // half the speed: a quarter of the height
+    CHECK(std::fabs(sim.particles()[0].position.y - 4.0f) < 0.02f); // and then it lies there
+    // The world, as the game gives it: a wall at x = 1
+    mkfx::Simulation wall;
+    int asked = 0;
+    wall.collider = [&](mkfx::Vec3 from, mkfx::Vec3 to, mkfx::Hit& hit) {
+        ++asked;
+        if (from.x > 1.0f || to.x < 1.0f) return false;
+        hit = {{1.0f, from.y, from.z}, {-1, 0, 0}};
+        return true;
+    };
+    wall.spawn(wall.add(effectOf("emitter a\n  count 1\n  lifetime 9\n  direction 1 0 0\n  spread 0\n  radius 0\n  gravity 0\n  drag 0\n  collide world\n  hitLoss 1\n")), {});
+    for (int i = 0; i < 100 && !wall.idle(); ++i) wall.step(0.02f);
+    CHECK(asked > 5 && wall.idle()); // hitLoss 1: gone at the wall
+}
+
+void played() {
+    const std::string shot = "emitter shot\n  count 1\n  lifetime 0.5\n  lifetimeRandom 0\n  spread 0\n  speedRandom 0\n  radius 0\n  gravity 0\n  drag 0\n  speed 4\n";
+    const std::string still = "  lifetime 5\n  lifetimeRandom 0\n  speed 0\n  gravity 0\n  drag 0\n  radius 0\n";
+    for (const float dt : {0.05f, 0.01f}) {
+        mkfx::Simulation sim;
+        sim.spawn(sim.add(effectOf(shot + "emitter trail\n  from shot\n  when birth\n  count 0\n  rate 20\n" + still + "emitter boom\n  from shot\n  delay 0.2\n  count 7\n" + still)), {});
+        const auto run = [&](float seconds) { for (int i = 0; i < static_cast<int>(std::lround(seconds / dt)); ++i) sim.step(dt); };
+        run(0.4f);
+        CHECK(sim.particles().size() == 1 + 8); // the shot and what follows it
+        run(0.2f);
+        CHECK(sim.particles().size() >= 9 && sim.particles().size() <= 10);
+        run(0.2f);
+        CHECK(sim.particles().size() >= 16 && sim.particles().size() <= 17 && std::fabs(sim.particles().back().position.y - 2.0f) < 0.25f); // where the shot ended
+        CHECK(std::fabs(sim.particles()[3].position.y - sim.particles()[2].position.y - 0.2f) < 2e-3f); // evenly along the way
+        run(6.0f);
+        CHECK(sim.idle());
+    }
+    // A shot born between two steps already has the part of its trail that is due
+    mkfx::Simulation between;
+    between.spawn(between.add(effectOf(shot + "  delay 0.05\nemitter trail\n  from shot\n  when birth\n  count 0\n  rate 100\n" + still)), {});
+    between.step(0.1f);
+    CHECK(between.particles().size() == 1 + 5);
+    mkfx::Simulation hit;
+    hit.spawn(hit.add(effectOf("emitter drop\n  count 10\n  speed 0\n  radius 0.1\n  lifetime 2\n  lifetimeRandom 0\n  collide floor\n  floor -0.5\n  hitLoss 1\nemitter splash\n  from drop\n  when collision\n  count 3\n" + still)), {});
+    for (int i = 0; i < 100; ++i) hit.step(0.02f);
+    CHECK(hit.particles().size() == 30);
+
+    // from: missing, itself or a circle is never played and is said; a rename goes along
+    mkfx::Effect fx;
+    std::vector<mkfx::Problem> p;
+    CHECK(mkfx::parse("@format effect 2\nemitter a\nemitter b\n  from c\nemitter c\n  from b\nemitter d\n  from nobody\nemitter e\n  from a\n", fx, &p) && p.size() == 3);
+    CHECK(mkfx::sourceOf(fx, 0) == -1 && !mkfx::sourceMissing(fx, 0) && mkfx::sourceMissing(fx, 1) && mkfx::sourceMissing(fx, 3) && mkfx::sourceOf(fx, 4) == 0);
+    mkfx::Simulation lost;
+    lost.spawn(lost.add(fx), {});
+    CHECK(lost.particles().size() == 24);
+    mkfx::renameEmitter(fx, 0, "first");
+    CHECK(fx.emitters[4].from == "first" && mkfx::sourceOf(fx, 4) == 0);
+    CHECK(std::fabs(mkfx::playLength(fx) - 1.2f) < 1e-5f); // a and then e
+}
+
+void handles() {
+    const std::string stay = "  lifetime 1\n  lifetimeRandom 0\n  speed 0\n  gravity 0\n  drag 0\n  radius 0\n";
+    mkfx::Simulation sim;
+    const uint32_t fire = sim.add(effectOf("param power 1\nparam tint #FFFFFF\nemitter a\n  count 0\n  rate 10 * power\n  color #FFFFFF * tint\n  loop yes\n" + stay));
+    const mkfx::Handle a = sim.play(fire, {}), b = sim.play(fire, {});
+    CHECK(sim.alive(a) && sim.alive(b) && !(a == b) && !sim.alive({}));
+    CHECK(sim.setParam(a, "power", 3.0f) && !sim.setParam(a, "nothing", 1.0f) && !sim.setParam(a, "tint", 1.0f) && sim.setParam(a, "tint", mkfx::Color::rgb(255, 0, 0)));
+    for (int i = 0; i < 50; ++i) sim.step(0.02f);
+    std::vector<mkfx::Drawn> drawn;
+    sim.draw(drawn);
+    CHECK(std::count_if(drawn.begin(), drawn.end(), [](const mkfx::Drawn& d) { return d.color == mkfx::Color::rgb(255, 0, 0); }) >= 28 && drawn.size() >= 38 && drawn.size() <= 40); // only a's
+    sim.stop(a);
+    sim.remove(b);
+    CHECK(sim.alive(a) && !sim.alive(b));
+    for (int i = 0; i < 55; ++i) sim.step(0.02f);
+    CHECK(!sim.alive(a) && sim.idle());
+    const mkfx::Handle c = sim.play(fire, {}); // in the place of an old one
+    CHECK(sim.alive(c) && !sim.alive(a) && !sim.alive(b));
+    sim.stop(b);
+    CHECK(sim.alive(c));
+
+    // Local particles go along and turn; the world's stay
+    const float h = std::sqrt(0.5f);
+    const mkfx::Quat quarter{0, 0, h, h}; // x to y
+    for (const bool local : {false, true}) {
+        mkfx::Simulation s;
+        const mkfx::Handle at = s.play(s.add(effectOf(std::string("emitter a\n  count 1\n  shape edge\n  shapeSize 0 0 0\n  direction 1 0 0\n  spread 0\n  speedRandom 0\n  lifetime 5\n  gravity 0\n  drag 0\n  speed 1\n  space ") +
+                                                      (local ? "local\n" : "world\n"))), {}, quarter);
+        for (int i = 0; i < 10; ++i) s.step(0.1f);
+        s.move(at, {10, 0, 0}, {});
+        s.step(0.1f);
+        drawn.clear();
+        s.draw(drawn);
+        const mkfx::Vec3 expected = local ? mkfx::Vec3{11.1f, 0, 0} : mkfx::Vec3{0, 1.1f, 0};
+        CHECK(drawn.size() == 1 && std::fabs(drawn[0].position.x - expected.x) < 1e-3f && std::fabs(drawn[0].position.y - expected.y) < 1e-3f);
+    }
+    // The velocity of the effect
+    mkfx::Simulation s;
+    const mkfx::Handle moving = s.play(s.add(effectOf("emitter a\n  count 0\n  rate 100\n  inherit 0.5\n" + stay)), {});
+    s.move(moving, {1, 0, 0});
+    s.step(0.1f);
+    CHECK(s.particles().size() == 10 && std::fabs(s.particles()[0].velocity.x - 5.0f) < 1e-3f);
+}
+
+void limits() {
+    const auto of = [](int priority, int count) { return effectOf("priority " + std::to_string(priority) + "\nemitter a\n  lifetime 9\n  count " + std::to_string(count) + "\n"); };
+    mkfx::Simulation sim;
+    const uint32_t low = sim.add(of(0, 16000)), high = sim.add(of(5, 1000)), lowest = sim.add(of(-1, 100));
+    sim.spawn(low, {});
+    CHECK(sim.dropped() == mkfx::Dropped{});
+    sim.spawn(high, {});
+    CHECK(sim.particles().size() == mkfx::kMaxParticles && sim.dropped().full == 616);
+    CHECK(std::count_if(sim.particles().begin(), sim.particles().end(), [](const mkfx::Particle& p) { return p.instance == 1; }) == 1000); // all of them
+    sim.spawn(lowest, {});
+    CHECK(sim.dropped().full == 716 && sim.particles().size() == mkfx::kMaxParticles);
+    for (int i = 0; i < 100; ++i) sim.step(0.1f);
+    CHECK(sim.idle());
+
+    mkfx::Simulation capped;
+    const uint32_t fx = capped.add(effectOf("cap 30\nemitter a\n  count 20\n"));
+    capped.spawn(fx, {});
+    capped.spawn(fx, {});
+    CHECK(capped.particles().size() == 30 && capped.dropped().capped == 10 && capped.dropped().full == 0);
+
+    mkfx::Simulation far;
+    const uint32_t reach = far.add(effectOf("reach 10 30\nemitter a\n  count 100\n"));
+    far.spawn(reach, {500, 0, 0});
+    CHECK(far.particles().size() == 100); // nobody looks
+    far.setViewer({});
+    for (const auto& [x, count] : {std::pair{5.0f, 100u}, {20.0f, 50u}, {40.0f, 0u}}) {
+        far.clear();
+        far.spawn(reach, {x, 0, 0});
+        CHECK(far.particles().size() == count);
+    }
+    far.clear();
+    far.setQuality(0.5f);
+    far.spawn(reach, {});
+    far.spawn(reach, {9, 0, 0});
+    CHECK(far.particles().size() == 100);
+    std::vector<mkfx::Drawn> drawn;
+    CHECK(far.draw(drawn, [](mkfx::Vec3 c, float r) { return c.x + r < 5.0f; }) == 50 && drawn.size() == 50); // the other play is out of the picture
+
+    mkfx::Effect lines;
+    std::vector<mkfx::Problem> p;
+    const std::string text = std::string("# ") + mkfx::kHeader + "\n@format effect 2\npriority -2\ncap 500\nreach 20 60.5\n\nemitter a\n  from b\n  when collision\n  bursts 0.1 5, 0.4 10\n  loop yes\n  shape mesh\n"
+                             "  shapeMesh models/my rock.glb\n  space local\n  wind 1 0 -2\n  collide world\n\nemitter b\n  collide floor\n";
+    CHECK(mkfx::parse(text, lines, &p) && p.empty() && mkfx::write(lines) == text && lines.priority == -2 && lines.cap == 500 && lines.reachNone == 60.5f);
+    for (const char* bad : {"priority x", "cap -1", "reach 5", "reach 9 3", "emitter a\n  bursts 1 2, 1 3", "emitter a\n  bursts 1", "emitter a\n  loop maybe", "emitter a\n  bursts 0.1 5 * p"}) {
+        p.clear();
+        CHECK(mkfx::parse(std::string("@format effect 2\n") + bad + (bad[0] == 'e' ? "\n" : "\nemitter a\n"), lines, &p) && p.size() == 1);
+    }
+    // The cost of one that loops is that of its steady state
+    const mkfx::Cost cost = mkfx::measureCost(effectOf("emitter a\n  count 0\n  rate 100\n  lifetime 0.5\n  lifetimeRandom 0\n  loop yes\n"));
+    CHECK(cost.endless && cost.particles >= 49 && cost.particles <= 51 && std::fabs(cost.seconds - 1.5f) < 1e-4f);
+}
+
+// An effect that starts from another one
+void bases() {
+    const std::string head = std::string("# ") + mkfx::kHeader + "\n@format effect 2\n";
+    std::vector<std::pair<std::string, std::string>> files = {
+        {"fire", head + "param heat 1 0 2\npriority 3\n\nemitter smoke\n  blend alpha\n\nemitter flames\n  count 50 * heat\n  speed 7\n\nemitter sparks\n  count 5\n"},
+        {"a", head + "base b\n"}, {"b", head + "base a\n"},
+        {"fire/blue", head + "base fire\n\nemitter flames\n  color #4080FF\n"},
+    };
+    const mkfx::FindBase find = [&](const std::string& name, std::string& text) {
+        for (const auto& [n, t] : files)
+            if (n == name) return text = t, true;
+        return false;
+    };
+    std::vector<mkfx::Problem> p;
+    mkfx::Effect fire, fx, back;
+    CHECK(mkfx::parse(files[0].second, fire, &p));
+    const std::string text = head + "tags hot big\nbase fire\nparam heat 2 0 2\ncap 40\ndrop smoke\norder sparks flames ring\n\n# taller\nemitter flames\n  speed 9\n\nemitter ring\n  shape ring\n";
+    CHECK(mkfx::parse(text, fx, &p, nullptr, find) && p.empty());
+    CHECK(fx.emitters.size() == 3 && fx.emitters[0].name == "sparks" && fx.emitters[1].name == "flames" && fx.emitters[2].name == "ring");
+    CHECK(fx.emitters[1].count == 50 && fx.emitters[1].speed == 9.0f && fx.priority == 3 && fx.cap == 40 && fx.params.size() == 1 && fx.params[0].value == 2.0f && fx.tags.size() == 2);
+    CHECK(mkfx::write(fx, &fire) == text); // only what differs from the base
+    CHECK(mkfx::baseOf(text) == "fire" && mkfx::baseOf(files[0].second).empty());
+    // Back to a default that the base doesn't have is written too
+    fx.emitters[1].speed = 4.0f, fx.priority = 0;
+    CHECK(mkfx::parse(mkfx::write(fx, &fire), back, &p, nullptr, find) && p.empty() && back == fx);
+    // A base with a base; and what can't be found, or never ends
+    CHECK(mkfx::parse(head + "base fire/blue\n", fx, &p, nullptr, find) && p.empty() && fx.emitters.size() == 3 && fx.emitters[1].color == mkfx::Gradient(mkfx::Color::rgb(0x40, 0x80, 0xFF)));
+    for (const char* bad : {"base a\nemitter x\n", "base gone\nemitter x\n", "emitter x\nbase fire\n", "base ../x\nemitter x\n", "base fire\ndrop nobody\n", "base fire\norder sparks nobody\n", "base fire\nspeed 3\n"}) {
+        p.clear();
+        CHECK(mkfx::parse(head + bad, fx, &p, nullptr, find) && p.size() == 1);
+    }
+    // `drop` after a block: the lines below it still belong to that block's emitter
+    p.clear();
+    CHECK(mkfx::parse(head + "base fire\n\nemitter sparks\n  count 7\ndrop smoke\n  speed 6\n", fx, &p, nullptr, find) && p.empty());
+    CHECK(fx.emitters.size() == fire.emitters.size() - 1 && fx.emitters.back().name == "sparks" && fx.emitters.back().count == 7 && fx.emitters.back().speed == 6.0f && fx.emitters[0].speed == fire.emitters[1].speed);
+    p.clear();
+    CHECK(mkfx::parse(head + "base gone\n\nemitter flames\n  speed 9\n", fx, &p, nullptr, find) && mkfx::write(fx) == head + "base gone\n\nemitter flames\n  speed 9\n"); // nothing lost
+    CHECK(mkfx::validEffectName("fire/torch-2") && !mkfx::validEffectName("/x") && !mkfx::validEffectName("x/") && !mkfx::validEffectName("a/../b"));
+
+    // The clipboard
+    mkfx::Effect to = effectOf("param heat 5\nemitter flames\nemitter last\n");
+    const std::string clip = mkfx::copyEmitters(fire, {1, 2});
+    CHECK(mkfx::pasteEmitters(to, clip, 1) == 1 && to.emitters.size() == 4 && to.emitters[1].name == "flames2" && to.emitters[1].count == 50 && to.emitters[2].name == "sparks");
+    CHECK(to.params.size() == 1 && to.params[0].value == 5.0f && mkfx::pasteEmitters(to, "hello", 0) == -1);
+    const mkfx::Effect pair = effectOf("emitter a\nemitter b\n  from a\n");
+    to = pair;
+    CHECK(mkfx::pasteEmitters(to, mkfx::copyEmitters(pair, {0, 1}), 2) == 2 && to.emitters[3].name == "b2" && to.emitters[3].from == "a2");
+}
+
 void cost() {
     mkfx::Effect fx;
     mkfx::Emitter& e = fx.emitters[0];
@@ -415,7 +717,7 @@ void outOfRange() {
                             "@format effect 2\nemitter a\nsize 0 1, 1 -1", "@format effect 2\nemitter a\nsize 1 | -1", "@format effect 2\nemitter a\ndelay -1"})
         CHECK(check(bad).size() == 1);
     const std::vector<mkfx::Problem> p = check("@format effect 1\ncount 20000\nlifetime 0\n");
-    CHECK(p.size() == 2 && p[0].line == 2 && p[0].message == "count 20000 is out of range (1 to 16384)" && p[1].message == "lifetime 0 is out of range (0.01 or more)");
+    CHECK(p.size() == 2 && p[0].line == 2 && p[0].message == "count 20000 is out of range (0 to 16384)" && p[1].message == "lifetime 0 is out of range (0.01 or more)");
     CHECK(check(mkfx::write({})).empty());
     for (const mkfx::Preset& preset : mkfx::presets()) CHECK(check(mkfx::write(preset.fx)).empty());
 }
@@ -452,6 +754,15 @@ void renames() {
     CHECK(!done.ok && !done.taken && !done.file.empty());
     CHECK(mkcontract::pathExists(path("effects/flash.fx")) && !mkcontract::pathExists(path("effects/spark.fx")) && read("game.feedback") == "reaction Hit\n  effect flash\n");
     fs::permissions(mkcontract::pathOf(path("more/z.feedback")), fs::perms::owner_write, fs::perm_options::add, ec);
+    // Into a folder, and the effects that start from it
+    CHECK(mkcontract::writeFile(path("effects/hot.fx"), "@format effect 2\n# mine\nbase flash\nemitter more\n"));
+    CHECK((mkfx::tool::projectEffectsFrom(project, "flash") == std::vector<std::string>{"hot"}));
+    done = renameEffect(project, "flash", "fire/flash");
+    CHECK(done.ok && done.effects == 1 && read("effects/fire/flash.fx") == "count 3\n" && read("game.feedback") == "reaction Hit\n  effect fire/flash\n");
+    CHECK(read("effects/hot.fx") == "@format effect 2\n# mine\nbase fire/flash\nemitter more\n");
+    CHECK((mkfx::tool::effectNames(project) == std::vector<std::string>{"dust", "fire/flash", "hot"}));
+    mkfx::Effect hot;
+    CHECK(mkfx::parse(read("effects/hot.fx"), hot, nullptr, nullptr, mkfx::tool::baseFiles(project)) && hot.emitters.size() == 2 && hot.emitters[0].count == 3);
     done = renameEffect(project, "new_one", "newer"); // not saved yet: no file, only lines (none here)
     CHECK(done.ok && done.lines == 0 && !mkcontract::pathExists(path("effects/newer.fx")));
     fs::remove_all(mkcontract::pathOf(project), ec);
@@ -481,6 +792,275 @@ void undoAfterSave() {
     CHECK(back[0].time == 100);
 }
 
+// An open effect shows the edits of the one it starts from, and keeps its own; a chain and a circle end
+void openBases() {
+    using namespace mkfx::tool;
+    const auto doc = [](const char* name, const char* base) {
+        Doc d;
+        d.name = name;
+        d.onDisk = true;
+        d.fx.base = base;
+        if (*base) d.fx.emitters.clear();
+        d.saved = d.fx;
+        return d;
+    };
+    std::vector<Doc> docs{doc("a", "b"), doc("b", "c"), doc("c", "")};
+    CHECK(followBases(docs) && docs[0].fx.emitters.size() == 1 && docs[1].fx.emitters.size() == 1 && !docs[0].dirty() && !docs[1].dirty());
+    CHECK(!followBases(docs));
+    docs[0].fx.emitters[0].speed = 9.0f; // its own
+    docs[2].fx.emitters[0].count = 99;
+    docs[2].fx.emitters[0].speed = 1.0f;
+    CHECK(followBases(docs) && docs[0].fx.emitters[0].count == 99 && docs[0].fx.emitters[0].speed == 9.0f && docs[1].fx.emitters[0].speed == 1.0f);
+    CHECK(docs[0].dirty() && !docs[1].dirty() && docs[2].dirty());
+    CHECK(textOf(docs[0]).find("count") == std::string::npos && textOf(docs[0]).find("speed 9") != std::string::npos);
+    CHECK(startsFrom(docs, "a", "c") && !startsFrom(docs, "c", "a"));
+    // The base passes an own value on its way, and rests on it: the value stays the effect's own, unsaved or not
+    docs[0].saved = docs[0].fx, docs[0].savedBase = docs[0].base;
+    for (const float speed : {5.0f, 9.0f, 12.0f}) {
+        docs[2].fx.emitters[0].speed = speed;
+        followBases(docs);
+    }
+    CHECK(docs[1].fx.emitters[0].speed == 12.0f && docs[0].fx.emitters[0].speed == 9.0f && docs[0].saved.emitters[0].speed == 9.0f && !docs[0].dirty());
+    docs[0].fx.emitters[0].speed = 3.0f; // edited since: the new value is its own
+    docs[2].fx.emitters[0].speed = 13.0f;
+    followBases(docs);
+    CHECK(docs[0].fx.emitters[0].speed == 3.0f);
+    // Its base is gone: the values stay
+    docs.erase(docs.begin() + 2);
+    followBases(docs);
+    CHECK(docs[1].fx.emitters.size() == 1 && docs[1].fx.emitters[0].count == 99);
+    std::vector<Doc> circle{doc("a", "b"), doc("b", "a")};
+    CHECK(!followBases(circle));
+}
+
+// However bursts are dragged and added, the file reads them again
+void burstEdits() {
+    using namespace mkfx::tool;
+    const auto kept = [](const mkfx::Emitter& e) {
+        mkfx::Effect fx, back;
+        fx.emitters = {e};
+        std::vector<mkfx::Problem> problems;
+        return mkfx::parse(mkfx::write(fx), back, &problems) && problems.empty() && back.emitters[0].bursts == e.bursts;
+    };
+    mkfx::Emitter e;
+    e.duration = 0.3f;
+    for (int i = 0; i < 40; ++i) { // more than fit into the duration
+        addBurst(e, 10);
+        CHECK(e.bursts.size() == static_cast<size_t>(i) + 1 && kept(e));
+    }
+    e.bursts = {{0.1f, 1}, {0.2f, 2}, {0.3f, 3}};
+    CHECK(moveBurst(e, 1, 0.3f) && e.bursts[1].at < 0.3f && kept(e));
+    CHECK(moveBurst(e, 1, 0.0f) && e.bursts[1].at > 0.1f && kept(e));
+    CHECK(moveBurst(e, 2, 0.0f) && kept(e) && moveBurst(e, 0, 9.0f) == false && kept(e));
+    CHECK(moveBurst(e, 2, 9.0f) && e.bursts[2].at == 0.3f && kept(e));
+}
+
+// Looks beyond the round spot: what the renderer gets of each kind
+bool near(float a, float b, float off) { return std::fabs(a - b) <= off; }
+
+void looks() {
+    mkfx::Effect e;
+    std::vector<mkfx::Problem> problems, range;
+    const std::string text = "@format effect 2\n\nemitter flame\n  count 4\n  lifetime 1\n  lifetimeRandom 0\n  draw stretched\n  stretch 0.2\n  texture fx/flame.png\n  columns 4\n  rows 2\n"
+                             "  fps 8\n  frameBlend yes\n  lit yes\n  shader heat\n  blend multiply\n  sort distance\n  light 2\n  lightRange 5\n";
+    CHECK(mkfx::parse(text, e, &problems, &range) && problems.empty() && range.empty());
+    mkfx::Effect again;
+    CHECK(mkfx::parse(mkfx::write(e), again) && again == e);
+    CHECK(mkfx::hasLook(e.emitters[0]) && !mkfx::hasLook(mkfx::Emitter{}));
+    const std::vector<mkfx::UsedFile> files = mkfx::usedFiles(e);
+    CHECK(files.size() == 2 && files[0].file == "fx/flame.png" && files[1].file == "shaders/heat.particle.hlsl");
+
+    mkfx::Simulation sim;
+    e.emitters[0].drag = {0.0f}, e.emitters[0].gravity = {0.0f}, e.emitters[0].speedRandom = 0.0f, e.emitters[0].speed = 2.0f;
+    sim.setViewer({0.0f, 0.0f, -10.0f});
+    sim.spawn(sim.add(e), {});
+    sim.step(0.3125f); // cell 2.5
+    std::vector<mkfx::Drawn> drawn;
+    sim.draw(drawn);
+    CHECK(drawn.size() == 4);
+    for (const mkfx::Drawn& d : drawn) {
+        const float half = std::sqrt(d.axis.x * d.axis.x + d.axis.y * d.axis.y + d.axis.z * d.axis.z);
+        CHECK(d.look && near(half, d.size * 0.5f + 0.2f, 1e-3f) && !d.segment);
+        CHECK(near(d.cell[0], 0.5f, 1e-5f) && near(d.cell[1], 0.0f, 1e-5f) && near(d.cell[3], 0.5f, 1e-5f) && near(d.next[0], 0.75f, 1e-5f) && near(d.cellMix, 0.5f, 1e-3f));
+        CHECK(near(d.life, 0.3125f, 1e-3f));
+    }
+    for (size_t i = 1; i < drawn.size(); ++i) CHECK(drawn[i - 1].position.z >= drawn[i].position.z - 0.3f); // the nearest last, about
+    std::vector<mkfx::Light> lights;
+    sim.lights(lights, 3);
+    CHECK(lights.size() == 3 && lights[0].range == 5.0f && lights[0].strength > 0.0f && lights[0].strength <= 2.0f);
+
+    // A ribbon: the pieces follow each other and take on size and color
+    CHECK(mkfx::parse("@format effect 2\nemitter band\n  count 0\n  rate 10\n  draw ribbon\n  speed 0\n  radius 0\n  gravity 0\n  lifetime 1\n  lifetimeRandom 0\n  size 0 0.4, 1 0\n  loop yes\n", e, &problems) && problems.empty());
+    mkfx::Simulation ribbon;
+    const mkfx::Handle hold = ribbon.play(ribbon.add(e), {});
+    for (int i = 1; i <= 40; ++i) ribbon.move(hold, {static_cast<float>(i) * 0.1f, 0.0f, 0.0f}), ribbon.step(0.05f);
+    drawn.clear();
+    ribbon.draw(drawn);
+    CHECK(drawn.size() + 1 == ribbon.particles().size() && drawn.size() >= 8);
+    for (size_t i = 0; i < drawn.size(); ++i) {
+        CHECK(drawn[i].segment && near(drawn[i].startWay.x, 1.0f, 1e-3f) && drawn[i].size < drawn[i].sizeEnd); // the older end is thinner
+        if (i) CHECK(near(drawn[i - 1].position.x + drawn[i - 1].axis.x, drawn[i].position.x - drawn[i].axis.x, 1e-4f) && near(drawn[i - 1].cell[1] - std::floor(drawn[i - 1].cell[1]), drawn[i].cell[3] - std::floor(drawn[i].cell[3]), 1e-3f));
+    }
+
+    // Trails: each spark has a band of its own
+    CHECK(mkfx::parse("@format effect 2\nemitter spark\n  count 3\n  lifetime 1\n  lifetimeRandom 0\n\nemitter trail\n  from spark\n  when birth\n  count 0\n  rate 40\n  draw ribbon\n  speed 0\n  radius 0\n  lifetime 0.5\n  lifetimeRandom 0\n", e, &problems) &&
+          problems.empty());
+    mkfx::Simulation trails;
+    trails.spawn(trails.add(e), {});
+    for (int i = 0; i < 12; ++i) trails.step(1.0f / 60.0f);
+    size_t points = 0;
+    for (const mkfx::Particle& p : trails.particles()) points += p.emitter == 1;
+    drawn.clear();
+    trails.draw(drawn);
+    size_t pieces = 0;
+    for (const mkfx::Drawn& d : drawn) pieces += d.segment;
+    CHECK(points >= 15 && pieces + 3 == points);
+
+    // A beam ends where the effect says, or where the game aims it, and strays in between
+    CHECK(mkfx::parse("@format effect 2\nemitter beam\n  count 1\n  draw beam\n  beamTo 0 5 0\n  beamParts 6\n  beamNoise 0.2\n  speed 0\n  radius 0\n  gravity 0\n  lifetime 1\n", e, &problems) && problems.empty());
+    mkfx::Simulation beams;
+    const mkfx::Handle beam = beams.play(beams.add(e), {1.0f, 0.0f, 0.0f});
+    beams.step(0.1f);
+    drawn.clear();
+    beams.draw(drawn);
+    CHECK(drawn.size() == 6 && near(drawn[5].position.y + drawn[5].axis.y, 5.0f, 1e-4f) && near(drawn[5].position.x + drawn[5].axis.x, 1.0f, 1e-4f));
+    CHECK(std::fabs(drawn[2].position.x - 1.0f) + std::fabs(drawn[2].position.z) > 1e-3f);
+    beams.aim(beam, {4.0f, 0.0f, 0.0f});
+    drawn.clear();
+    beams.draw(drawn);
+    CHECK(drawn.size() == 6 && near(drawn[5].position.x + drawn[5].axis.x, 4.0f, 1e-4f));
+
+    // Mistakes that a check tells
+    range.clear();
+    CHECK(mkfx::parse("@format effect 2\nemitter a\n  draw mesh\nemitter b\n  gpu yes\n  count 100000\nemitter c\n  gpu yes\n  draw ribbon\nemitter d\n  count 100000\nemitter e\n  shader ../x\n", e, &problems, &range));
+    CHECK(range.size() == 4 && range[1].message.find("no model") != std::string::npos);
+}
+
+// Emitters for the graphics card are counted, not simulated; without one they are like any other
+void graphicsCard() {
+    mkfx::Effect e;
+    std::vector<mkfx::Problem> problems;
+    CHECK(mkfx::parse("@format effect 2\nemitter many\n  gpu yes\n  count 20000\n  rate 1000\n  duration 0.5\n  lifetime 1\n  lifetimeRandom 0\n\nemitter few\n  count 5\n", e, &problems) && problems.empty());
+    mkfx::Simulation sim;
+    sim.gpu = true;
+    const uint32_t index = sim.add(e);
+    sim.spawn(index, {1.0f, 2.0f, 3.0f});
+    std::vector<mkfx::GpuEmitter> gpu;
+    sim.takeGpu(gpu);
+    CHECK(sim.particles().size() == 5 && gpu.size() == 1 && gpu[0].births == 20000 && gpu[0].firstBirth == 0 && gpu[0].dt == 0.0f && gpu[0].position.y == 2.0f);
+    CHECK(gpu[0].capacity >= 20500 && gpu[0].capacity <= 65536);
+    const uint64_t key = gpu[0].key;
+    uint32_t births = 20000;
+    float seconds = 0.0f;
+    for (int i = 0; i < 200 && !sim.idle(); ++i) {
+        sim.step(1.0f / 60.0f), sim.step(1.0f / 60.0f); // two steps a frame count together
+        gpu.clear();
+        sim.takeGpu(gpu);
+        if (gpu.empty()) continue;
+        CHECK(gpu[0].key == key && gpu[0].firstBirth == births && near(gpu[0].dt, 1.0f / 30.0f, 1e-5f));
+        births += gpu[0].births, seconds += gpu[0].dt;
+    }
+    CHECK(sim.idle() && births >= 20499 && births <= 20501 && seconds > 1.4f && seconds < 1.6f);
+    mkfx::Simulation plain;
+    plain.spawn(plain.add(e), {});
+    CHECK(plain.particles().size() == mkfx::kMaxParticles);
+    const mkfx::Cost cost = mkfx::measureCost(e);
+    CHECK(cost.particles > 18000 && cost.particles < 22000);
+}
+
+// The tool's side: pictures, models and reactions
+void pictures() {
+    using namespace mkfx::tool;
+    const auto frame = [](uint32_t w, uint32_t h, uint8_t value) {
+        Image i{w, h, {}};
+        i.rgba.assign(static_cast<size_t>(w) * h * 4, value);
+        return i;
+    };
+    const auto pixel = [](const Image& i, uint32_t x, uint32_t y) { return i.rgba[(static_cast<size_t>(y) * i.width + x) * 4]; };
+    Packed p;
+    std::string error;
+    CHECK(packFlipbook({frame(8, 8, 10), frame(8, 8, 20), frame(8, 8, 30), frame(8, 8, 40), frame(8, 8, 50)}, {}, p, error));
+    CHECK(p.columns == 3 && p.rows == 2 && p.cells == 5 && p.image.width == 24 && p.image.height == 16);
+    CHECK(pixel(p.image, 4, 4) == 10 && pixel(p.image, 20, 4) == 30 && pixel(p.image, 12, 12) == 50 && pixel(p.image, 20, 12) == 0); // row by row, the last one empty
+    PackOptions options;
+    options.columns = 5;
+    CHECK(packFlipbook({frame(8, 8, 10), frame(8, 8, 20)}, options, p, error) && p.columns == 2 && p.rows == 1); // not more than there are
+    CHECK(!packFlipbook({}, {}, p, error) && !error.empty());
+
+    // From files, in the order people expect
+    const std::string folder = std::string(MKFX_TEST_SCRATCH) + "/pictures";
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const auto file = [&](int i) { return folder + "/smoke_" + std::to_string(i) + ".png"; };
+    std::vector<std::string> files;
+    for (const int i : {10, 2, 1}) {
+        CHECK(saveImage(file(i), frame(4, 4, static_cast<uint8_t>(i))));
+        files.push_back(file(i));
+    }
+    options.columns = 3;
+    CHECK(packFiles(files, options, p, error) && pixel(p.image, 1, 1) == 1 && pixel(p.image, 5, 1) == 2 && pixel(p.image, 9, 1) == 10);
+    CHECK(pictureName(files) == "smoke" && pictureName({"/x/My Fire 3.png"}) == "My_Fire_3" && pictureName({"1.png", "2.png"}) == "picture");
+    options.blackIsClear = true;
+    CHECK(packFiles({file(10)}, options, p, error) && p.cells == 1 && p.image.rgba[3] < 255);
+    CHECK(!packFiles({folder + "/none.png"}, {}, p, error) && error.find("none.png") != std::string::npos);
+    Image back;
+    CHECK(loadImage(file(2), back, error) && back == frame(4, 4, 2));
+
+    uint8_t heat[3];
+    heatColor(0, heat);
+    CHECK(heat[0] == 0 && heat[2] == 0);
+    heatColor(8, heat);
+    CHECK(heat[1] == 180);
+    heatColor(1000, heat);
+    CHECK(heat[0] == 255 && heat[2] == 255);
+}
+
+void projectParts() {
+    using namespace mkfx::tool;
+    const std::string golden = MKFX_GOLDEN;
+    CHECK(shaderNames(golden) == std::vector<std::string>{"rings"});
+    CHECK(shaderNames(golden + "/none").empty());
+    Model model;
+    std::string error;
+    CHECK(loadModel(golden + "/assets/models/shard.glb", model, error) && !model.indices.empty() && model.indices.size() % 3 == 0);
+    for (const uint32_t i : model.indices) CHECK(i < model.vertices.size());
+    CHECK(!loadModel(golden + "/assets/textures/flame.png", model, error) && !error.empty());
+    ShapeMeshes shapes;
+    shapes.setProject(golden);
+    const mkfx::Mesh* mesh = shapes.get("models/shard.glb");
+    CHECK(mesh && !mesh->positions.empty() && shapes.get("models/shard.glb") == mesh && !shapes.get("models/none.glb"));
+
+    // What a .feedback file plays with an effect, as the engine reads it
+    const std::vector<Reaction> list = readReactions("@format feedback 1\nreaction hit\n  event game.Hit\n  effect sparks\n  sound hit\n  positionFrom\n  shake 0.5\n"
+                                                     "  light 4\n  lightColor #FF0000\n  shake much\n  hitStop 0.1\n\n# no\nreaction fall\n  effect dust\n");
+    CHECK(list.size() == 2 && list[0].name == "hit" && list[0].effect == "sparks" && list[0].sound == "hit" && list[0].shake == 0.5f && list[0].positionFrom.empty());
+    if (list.size() != 2) return;
+    CHECK(list[1].positionFrom == "position" && list[1].shake == 0.0f);
+    ReactionPlayer player;
+    player.play(list[0], {1, 0, 0}, 1.0f);
+    CHECK(player.stopped() && !player.idle());
+    ReactionFrame f = player.frame({});
+    CHECK(f.lights.size() == 1 && f.lights[0].color.x == 4.0f && f.lights[0].color.y == 0.0f && f.lights[0].position.x == 1.0f);
+    player.step(0.11f);
+    CHECK(!player.stopped() && player.frame({}).lights.size() == 1 && player.frame({}).lights[0].color.x < 4.0f); // it fades
+    player.step(1.0f);
+    CHECK(player.idle() && player.frame({}).lights.empty() && player.frame({}).shake == mkfx::Vec3{});
+}
+
+void upright() {
+    mkfx::Effect fx;
+    fx.emitters.resize(1);
+    mkfx::Simulation turned, straight;
+    turned.play(turned.add(fx), {});
+    fx.emitters[0].upright = mkfx::YesNo::Yes;
+    straight.play(straight.add(fx), {});
+    turned.step(0.1f), straight.step(0.1f);
+    std::vector<mkfx::Drawn> a, b;
+    turned.draw(a), straight.draw(b);
+    CHECK(!a.empty() && a.size() == b.size());
+    for (size_t i = 0; i < a.size(); ++i) CHECK(b[i].rotation == 0.0f && a[i].rotation != 0.0f && a[i].position == b[i].position); // all else is the same
+}
+
 } // namespace
 
 int main() {
@@ -492,9 +1072,24 @@ int main() {
     pcg();
     particles();
     emitters();
+    emission();
+    shapes();
+    forces();
+    collisions();
+    played();
+    handles();
+    limits();
+    bases();
     cost();
     presets();
+    pictures();
+    projectParts();
+    upright();
     undoAfterSave();
+    openBases();
+    burstEdits();
+    looks();
+    graphicsCard();
     engineParticles();
     outOfRange();
     renames();

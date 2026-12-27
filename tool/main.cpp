@@ -1,12 +1,20 @@
 // MkFx executable: SDL3 window + SDL_Renderer + Dear ImGui (docking), through MkKit. The screen is App.
 //   MkFx [--project <MealKit project folder>] [--file <effect name or .fx path>] [--emitter <name>] [--lang ko|en] [--command <name>]
 //        [--palette <text>] [--frames N --capture <png>]
+//        [--import <picture>]...   opens with the import of these pictures into the emitter
 //   MkFx --check <file.fx>...   reads each file like the engine and prints its problems and the values out of range (exit code 1 if any)
 //   MkFx --convert <file.fx>...   writes each file again in the newest format (one that is there already stays as it is)
 //   MkFx --rename <effect> <new name> --project <folder>   the .fx file and the .feedback lines that use it
 //   MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   what one burst of each effect costs, heaviest first (mkfx/Sim.h
 //        Cost); exit code 1 when one draws more than n screens (none given: only prints)
+//   MkFx --pack <out.png> [--columns <n>] [--cell <pixels>] [--black-is-clear] <picture>...   frames into one picture, row by row (a flipbook); one
+//        picture: only converted. Says the columns and rows for the effect
+//   MkFx --picture <out.png> --project <folder> --file <effect> [--at <s>] [--size <w>x<h>] [--behind floor|<scene or model of assets>] [--fog <density>]
+//        [--overdraw]   a moment of an effect as the game's renderer draws it
+//   MkFx --golden --project <folder> [--file <effect>] [--update]   compares every effect with <folder>/tests/effects/<effect>.png (--update writes
+//        them); exit code 1 when one looks different. No graphics card: says SKIP and passes
 #include "App.h"
+#include "Pictures.h"
 #include "ProjectFiles.h"
 
 #include "mkfx/Sim.h"
@@ -28,6 +36,18 @@
 
 namespace {
 
+// The effects a file's `base` line names are beside it, or above it when it is in a folder: assets/effects/<name>.fx
+mkfx::FindBase basesOf(const std::string& file) {
+    std::error_code ec;
+    std::filesystem::path folder = std::filesystem::absolute(mkcontract::pathOf(file), ec).parent_path();
+    for (std::filesystem::path up = folder; up.has_relative_path(); up = up.parent_path())
+        if (up.filename() == mkfx::kFolder && up.parent_path().filename() == "assets") {
+            folder = up;
+            break;
+        }
+    return [folder](const std::string& name, std::string& text) { return mkcontract::readFile(mkcontract::utf8Of(folder / mkcontract::pathOf(name + mkfx::kExtension)), text); };
+}
+
 int check(const std::vector<std::string>& files) {
     int bad = 0;
     for (const std::string& file : files) {
@@ -39,7 +59,7 @@ int check(const std::vector<std::string>& files) {
         }
         mkfx::Effect fx;
         std::vector<mkfx::Problem> problems, outOfRange;
-        const bool ok = mkfx::parse(text, fx, &problems, &outOfRange);
+        const bool ok = mkfx::parse(text, fx, &problems, &outOfRange, basesOf(file));
         problems.insert(problems.end(), outOfRange.begin(), outOfRange.end());
         std::stable_sort(problems.begin(), problems.end(), [](const mkfx::Problem& a, const mkfx::Problem& b) { return a.line < b.line; });
         for (const mkfx::Problem& p : problems) std::printf("%s(%d): %s\n", file.c_str(), p.line, p.message.c_str());
@@ -75,14 +95,29 @@ int rename(const std::string& project, const std::string& from, const std::strin
         return 1;
     };
     if (project.empty()) return fail("--project <folder> is missing");
-    if (!mkfx::validName(from) || !mkfx::validName(to)) return fail("a name has letters, digits, _ and - only");
+    if (!mkfx::validEffectName(from) || !mkfx::validEffectName(to)) return fail("a name has letters, digits, _ and - only, and / after a folder");
     if (!mkcontract::pathExists(mkcontract::joinPath(project, std::string("assets/") + mkfx::kFolder + "/" + from + mkfx::kExtension)))
         return fail("no such effect in " + project + "/assets/effects");
     if (from == to) return fail("this is its name already");
     const mkfx::tool::Renamed done = mkfx::tool::renameEffect(project, from, to);
     if (done.taken) return fail("an effect named " + to + " is there already");
     if (!done.ok) return fail("cannot change " + done.file + (done.message.empty() ? "" : ": " + done.message));
-    std::printf("RENAME ok %s -> %s, %d feedback line(s)\n", from.c_str(), to.c_str(), done.lines);
+    std::printf("RENAME ok %s -> %s, %d feedback line(s), %d effect(s) that start from it\n", from.c_str(), to.c_str(), done.lines, done.effects);
+    return 0;
+}
+
+int pack(const std::string& out, const std::vector<std::string>& files, const mkfx::tool::PackOptions& options) {
+    mkfx::tool::Packed packed;
+    std::string error;
+    if (out.empty() || files.empty()) error = "--pack <out.png> <picture>...";
+    else if (mkfx::tool::packFiles(files, options, packed, error) && !mkfx::tool::saveImage(out, packed.image)) error = "cannot write " + out;
+    if (!error.empty()) {
+        std::printf("PACK FAIL %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("PACK ok %s: %u x %u pixels, columns %u, rows %u, %u picture(s)\n", out.c_str(), packed.image.width, packed.image.height, packed.columns, packed.rows, packed.cells);
+    if (const unsigned empty = packed.columns * packed.rows - packed.cells)
+        std::printf("PACK note: the last %u cell(s) are empty, and a flipbook shows them too. --columns <n> with a number that fits avoids it\n", empty);
     return 0;
 }
 
@@ -92,15 +127,12 @@ int costs(const std::string& project, const std::string& only, float maxScreens)
         mkfx::Cost cost;
     };
     std::vector<Line> lines;
-    std::error_code ec;
     int bad = 0;
-    for (std::filesystem::directory_iterator it(mkcontract::pathOf(project) / "assets" / mkfx::kFolder, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->path().extension() != mkfx::kExtension) continue;
-        const std::string name = mkcontract::utf8Of(it->path().stem());
+    for (const std::string& name : mkfx::tool::effectNames(project)) {
         if (!only.empty() && name != only) continue;
         std::string text;
         mkfx::Effect fx;
-        if (!mkcontract::readFile(mkcontract::utf8Of(it->path()), text) || !mkfx::parse(text, fx)) {
+        if (!mkcontract::readFile(mkfx::tool::effectFile(project, name), text) || !mkfx::parse(text, fx, nullptr, nullptr, mkfx::tool::baseFiles(project))) {
             std::printf("COST FAIL %s: cannot read\n", name.c_str());
             ++bad;
             continue;
@@ -125,9 +157,12 @@ int costs(const std::string& project, const std::string& only, float maxScreens)
 
 int main(int argc, char** argv) {
     std::string project, file, emitter, renameFrom, renameTo;
-    std::vector<std::string> checks;
+    std::vector<std::string> checks, imports;
     bool checking = false, converting = false, costing = false, renaming = false;
     float maxScreens = 0.0f;
+    bool packing = false, golden = false, update = false;
+    mkfx::tool::PackOptions packOptions;
+    mkfx::tool::PictureJob picture;
     mkkit::CommonArgs common; // --frames, --capture, --lang, --select, --command, --palette (mkkit/AppFrame.h)
     for (int i = 1; i < argc; ++i) {
         if (checking || converting) {
@@ -150,6 +185,21 @@ int main(int argc, char** argv) {
             renaming = true;
         } else if (std::strcmp(argv[i], "--cost") == 0) costing = true;
         else if (std::strcmp(argv[i], "--max-screens") == 0 && i + 1 < argc) maxScreens = static_cast<float>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--pack") == 0 && i + 1 < argc) packing = true, picture.out = argv[++i];
+        else if (std::strcmp(argv[i], "--columns") == 0 && i + 1 < argc) packOptions.columns = static_cast<uint32_t>(std::max(std::atoi(argv[++i]), 0));
+        else if (std::strcmp(argv[i], "--cell") == 0 && i + 1 < argc) packOptions.cell = static_cast<uint32_t>(std::max(std::atoi(argv[++i]), 0));
+        else if (std::strcmp(argv[i], "--black-is-clear") == 0) packOptions.blackIsClear = true;
+        else if (std::strcmp(argv[i], "--import") == 0 && i + 1 < argc) imports.push_back(argv[++i]);
+        else if (std::strcmp(argv[i], "--picture") == 0 && i + 1 < argc) picture.out = argv[++i];
+        else if (std::strcmp(argv[i], "--golden") == 0) golden = true;
+        else if (std::strcmp(argv[i], "--update") == 0) update = true;
+        else if (std::strcmp(argv[i], "--at") == 0 && i + 1 < argc) picture.at = static_cast<float>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--fog") == 0 && i + 1 < argc) picture.view.fog = static_cast<float>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--overdraw") == 0) picture.view.overdraw = true;
+        else if (std::strcmp(argv[i], "--behind") == 0 && i + 1 < argc) {
+            picture.view.file = argv[++i];
+            picture.view.behind = picture.view.file == "floor" ? mkfx::tool::ViewSettings::Behind::Floor : mkfx::tool::ViewSettings::Behind::File;
+        } else if (packing && argv[i][0] != '-') checks.push_back(argv[i]);
         else if (std::strcmp(argv[i], "--version") == 0) {
             SDL_Log("MkFx %s", MKFX_VERSION);
             return 0;
@@ -158,13 +208,25 @@ int main(int argc, char** argv) {
     if (checking) return check(checks);
     if (converting) return convert(checks);
     if (renaming) return rename(project, renameFrom, renameTo);
+    if (packing) return pack(picture.out, checks, packOptions);
+    if (golden || !picture.out.empty()) {
+        picture.project = project, picture.effect = file;
+        if (common.width >= 16 && common.height >= 16) picture.width = static_cast<uint32_t>(std::min(common.width, 4096)), picture.height = static_cast<uint32_t>(std::min(common.height, 4096));
+        return golden ? mkfx::tool::checkPictures(picture, update) : mkfx::tool::takePicture(picture);
+    }
     if (costing) return costs(project, file, maxScreens);
     // --file with a path and no --project: the project is the folder above assets/effects
     if (project.empty() && !file.empty()) {
         const std::filesystem::path p = mkcontract::pathOf(file);
-        if (p.has_parent_path() && p.parent_path().filename() == "effects" && p.parent_path().parent_path().filename() == "assets")
-            project = mkcontract::utf8Of(p.parent_path().parent_path().parent_path());
+        for (std::filesystem::path up = p.parent_path(); up.has_relative_path(); up = up.parent_path()) // it may be in a folder of effects/
+            if (up.filename() == "effects" && up.parent_path().filename() == "assets") {
+                project = mkcontract::utf8Of(up.parent_path().parent_path());
+                break;
+            }
     }
+#ifdef __linux__
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland"); // the game's renderer draws to X11 windows (XWayland)
+#endif
     mkfx::tool::App app;
     mkkit::SdlAppHooks hooks;
     hooks.start = [&](const mkkit::SdlAppHost& host) {
@@ -177,6 +239,7 @@ int main(int argc, char** argv) {
         if (!file.empty()) app.select(file);
         else if (!common.select.empty()) app.select(common.select);
         if (!emitter.empty()) app.selectEmitter(emitter);
+        if (!imports.empty()) app.importPictures(imports);
     };
     hooks.requestQuit = [&] { app.requestQuit(); };
     hooks.done = [&] { return app.canQuit(); };
