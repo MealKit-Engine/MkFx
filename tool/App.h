@@ -73,7 +73,6 @@ private:
     void askName(NameFor what);
     void applyName(const std::string& name);
     void deleteEffect();
-    int uses(const std::string& name) const; // lines of the project's .feedback files that name the effect
     void selectName(const std::string& name);
     void undo(bool redo);
     void play();

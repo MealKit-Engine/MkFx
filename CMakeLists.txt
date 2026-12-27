@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.4.3 LANGUAGES C CXX)
+project(mkfx VERSION 0.4.4 LANGUAGES C CXX)
 
 # Tool contract (MealKit-Contract, copied into third_party/mkcontract with that repo's tools/vendor.ps1)
 set(MKCONTRACT_BUILD_TESTS OFF)
@@ -38,7 +38,7 @@ add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Presets.h include/mkf
 target_include_directories(mkfx PUBLIC include)
 target_compile_features(mkfx PUBLIC cxx_std_20)
 
-add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/App.h tool/App.cpp tool/Curves.h tool/Curves.cpp tool/Strings.h tool/Strings.cpp)
+add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Curves.h tool/Curves.cpp tool/Strings.h tool/Strings.cpp)
 target_link_libraries(MkFx PRIVATE mkfx mkfx_imgui mkkit_sdl_app mkcontract SDL3::SDL3-static)
 target_compile_definitions(MkFx PRIVATE MKFX_VERSION="${PROJECT_VERSION}")
 # App icon on the window outside Windows, and beside the exe for the Linux .desktop entry (engine docs/TOOL_DESIGN.md section 5)
@@ -85,11 +85,12 @@ target_include_directories(mkfx_strings_test PRIVATE tool)
 target_link_libraries(mkfx_strings_test PRIVATE mkkit_strings)
 target_compile_definitions(mkfx_strings_test PRIVATE TOOL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tool")
 add_test(NAME mkfx_strings_test COMMAND mkfx_strings_test)
-# .fx read/write against the engine's files, and the particle update
-add_executable(mkfx_tests tests/EffectTests.cpp)
-target_link_libraries(mkfx_tests PRIVATE mkfx)
+# .fx read/write against the engine's files, the particle update against the particles the engine recorded (tests/data/particles.golden), renaming
+add_executable(mkfx_tests tests/EffectTests.cpp tool/ProjectFiles.cpp)
+target_link_libraries(mkfx_tests PRIVATE mkfx mkcontract)
 target_include_directories(mkfx_tests PRIVATE tool) # Doc.h
-target_compile_definitions(mkfx_tests PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+target_compile_definitions(mkfx_tests PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
+    MKFX_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/test_project")
 add_test(NAME mkfx_tests COMMAND mkfx_tests)
 
 foreach(target mkfx MkFx mkfx_strings_test mkfx_tests)

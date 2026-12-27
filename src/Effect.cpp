@@ -1,11 +1,14 @@
 #include "mkfx/Effect.h"
 
-#include <algorithm>
+#include "mkfx/Sim.h"
 
+#include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <system_error>
 
 namespace mkfx {
@@ -69,6 +72,57 @@ std::string_view nextWord(std::string_view& rest) {
     const std::string_view word = rest.substr(0, end);
     rest = trim(rest.substr(end));
     return word;
+}
+
+// What the game can use as written (Feedback.cpp spawn, Particle.hlsl, render::particleSoftFlags). Speed, gravity, drag and spin may be
+// anything: below 0 they turn around
+struct Range {
+    std::string_view key;
+    float lo, hi;
+};
+constexpr float kNoLimit = std::numeric_limits<float>::infinity();
+constexpr Range kRanges[] = {
+    {"count", 1.0f, static_cast<float>(kMaxParticles)}, {"lifetime", 0.01f, kNoLimit}, {"lifetimeRandom", 0.0f, 1.0f}, {"radius", 0.0f, kNoLimit},
+    {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"sizeStart", 0.0f, kNoLimit}, {"sizeEnd", 0.0f, kNoLimit}, {"sizeKeys", 0.0f, kNoLimit},
+    {"softness", 0.0f, 1.0f}, {"softDepth", 0.0f, 65.5f},
+};
+
+// Why the game can't use this value as written, empty when it can. text: a value parseValue took
+std::string rangeProblem(const Effect& effect, const Field& field, std::string_view text) {
+    std::vector<float> values;
+    switch (field.kind) {
+    case Kind::UInt: { // from the text: the field holds only the low 32 bits of a bigger number
+        unsigned long long x = 0;
+        std::from_chars(text.data(), text.data() + text.size(), x);
+        values.push_back(static_cast<float>(x));
+        break;
+    }
+    case Kind::Float: values.push_back(*static_cast<const float*>(at(effect, field))); break;
+    case Kind::Vec3: {
+        const Vec3 v = *static_cast<const Vec3*>(at(effect, field));
+        values = {v.x, v.y, v.z};
+        break;
+    }
+    case Kind::SizeKeys:
+        for (const SizeKey& key : *static_cast<const std::vector<SizeKey>*>(at(effect, field))) values.push_back(key.size);
+        break;
+    case Kind::Color:
+    case Kind::Bool:
+    case Kind::ColorKeys: return {};
+    }
+    const std::string shown = std::string(field.key) + " " + std::string(text);
+    if (std::any_of(values.begin(), values.end(), [](float v) { return !std::isfinite(v); })) return shown + " is not a finite number";
+    for (const Range& r : kRanges) {
+        if (r.key != field.key || std::all_of(values.begin(), values.end(), [&](float v) { return v >= r.lo && v <= r.hi; })) continue;
+        std::string range;
+        writeFloats(range, &r.lo, 1);
+        if (r.hi == kNoLimit) return shown + " is out of range (" + range + " or more)";
+        range += " to ";
+        if (field.kind == Kind::UInt) range += std::to_string(static_cast<uint32_t>(r.hi));
+        else writeFloats(range, &r.hi, 1);
+        return shown + " is out of range (" + range + ")";
+    }
+    return {};
 }
 
 } // namespace
@@ -189,7 +243,7 @@ bool parseValue(Effect& effect, const Field& field, std::string_view text) {
     return false;
 }
 
-bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems) {
+bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems, std::vector<Problem>* outOfRange) {
     const auto report = [&](int line, std::string message) {
         if (problems) problems->push_back({line, std::move(message)});
     };
@@ -228,6 +282,8 @@ bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems
             continue;
         }
         if (!parseValue(effect, *field, value)) report(lineNo, "bad value '" + std::string(value) + "' for " + field->key + " (line ignored)");
+        else if (outOfRange)
+            if (std::string why = rangeProblem(effect, *field, value); !why.empty()) outOfRange->push_back({lineNo, std::move(why)});
     }
     return true;
 }
@@ -245,23 +301,37 @@ bool validName(std::string_view name) {
     return true;
 }
 
-int countUses(std::string_view feedback, std::string_view name) {
-    constexpr std::string_view kSpace = " \t\r";
-    int uses = 0;
-    while (!feedback.empty()) {
-        const size_t end = feedback.find('\n');
-        std::string_view line = feedback.substr(0, end);
-        feedback = end == std::string_view::npos ? std::string_view{} : feedback.substr(end + 1);
-        const size_t first = line.find_first_not_of(kSpace);
-        if (first == std::string_view::npos) continue;
-        line = line.substr(first, line.find_last_not_of(kSpace) - first + 1);
-        constexpr std::string_view kKey = "effect";
-        if (line.substr(0, kKey.size()) != kKey || line.size() <= kKey.size() || kSpace.find(line[kKey.size()]) == std::string_view::npos) continue;
-        line.remove_prefix(kKey.size());
-        line.remove_prefix(std::min(line.find_first_not_of(kSpace), line.size()));
-        if (line == name) ++uses;
+namespace {
+
+// Calls use(offset of the name) for each `effect <name>` line
+template <class F>
+void eachUse(std::string_view feedback, std::string_view name, F&& use) {
+    constexpr std::string_view kSpace = " \t\r", kKey = "effect";
+    for (size_t start = 0; start < feedback.size();) {
+        const size_t end = std::min(feedback.find('\n', start), feedback.size());
+        const std::string_view line = feedback.substr(start, end - start);
+        const size_t key = std::min(line.find_first_not_of(kSpace), line.size()), after = key + kKey.size();
+        if (line.substr(key, kKey.size()) == kKey && after < line.size() && kSpace.find(line[after]) != std::string_view::npos) {
+            const size_t value = line.find_first_not_of(kSpace, after);
+            if (value != std::string_view::npos && line.substr(value, line.find_last_not_of(kSpace) - value + 1) == name) use(start + value);
+        }
+        start = end + 1;
     }
+}
+
+} // namespace
+
+int countUses(std::string_view feedback, std::string_view name) {
+    int uses = 0;
+    eachUse(feedback, name, [&](size_t) { ++uses; });
     return uses;
+}
+
+int renameUses(std::string& feedback, std::string_view from, std::string_view to) {
+    std::vector<size_t> places;
+    eachUse(feedback, from, [&](size_t at) { places.push_back(at); });
+    for (auto it = places.rbegin(); it != places.rend(); ++it) feedback.replace(*it, from.size(), to); // from the end: the places before stay right
+    return static_cast<int>(places.size());
 }
 
 } // namespace mkfx

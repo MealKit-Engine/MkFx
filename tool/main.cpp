@@ -1,10 +1,12 @@
 // MkFx executable: SDL3 window + SDL_Renderer + Dear ImGui (docking), through MkKit. The screen is App.
 //   MkFx [--project <MealKit project folder>] [--file <effect name or .fx path>] [--lang ko|en] [--command <name>]
 //        [--palette <text>] [--frames N --capture <png>]
-//   MkFx --check <file.fx>...   reads each file like the engine and prints its problems (exit code 1 if any)
+//   MkFx --check <file.fx>...   reads each file like the engine and prints its problems and the values out of range (exit code 1 if any)
+//   MkFx --rename <effect> <new name> --project <folder>   the .fx file and the .feedback lines that use it
 //   MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   what one burst of each effect costs, heaviest first (mkfx/Sim.h
 //        Cost); exit code 1 when one draws more than n screens (none given: only prints)
 #include "App.h"
+#include "ProjectFiles.h"
 
 #include "mkfx/Sim.h"
 
@@ -35,13 +37,32 @@ int check(const std::vector<std::string>& files) {
             continue;
         }
         mkfx::Effect fx;
-        std::vector<mkfx::Problem> problems;
-        const bool ok = mkfx::parse(text, fx, &problems);
+        std::vector<mkfx::Problem> problems, outOfRange;
+        const bool ok = mkfx::parse(text, fx, &problems, &outOfRange);
+        problems.insert(problems.end(), outOfRange.begin(), outOfRange.end());
+        std::stable_sort(problems.begin(), problems.end(), [](const mkfx::Problem& a, const mkfx::Problem& b) { return a.line < b.line; });
         for (const mkfx::Problem& p : problems) std::printf("%s(%d): %s\n", file.c_str(), p.line, p.message.c_str());
         if (!ok || !problems.empty()) ++bad;
         std::printf("FX %s %s\n", ok && problems.empty() ? "ok" : "FAIL", file.c_str());
     }
     return bad ? 1 : 0;
+}
+
+int rename(const std::string& project, const std::string& from, const std::string& to) {
+    const auto fail = [&](const std::string& why) {
+        std::printf("RENAME FAIL %s: %s\n", from.c_str(), why.c_str());
+        return 1;
+    };
+    if (project.empty()) return fail("--project <folder> is missing");
+    if (!mkfx::validName(from) || !mkfx::validName(to)) return fail("a name has letters, digits, _ and - only");
+    if (!mkcontract::pathExists(mkcontract::joinPath(project, std::string("assets/") + mkfx::kFolder + "/" + from + mkfx::kExtension)))
+        return fail("no such effect in " + project + "/assets/effects");
+    if (from == to) return fail("this is its name already");
+    const mkfx::tool::Renamed done = mkfx::tool::renameEffect(project, from, to);
+    if (done.taken) return fail("an effect named " + to + " is there already");
+    if (!done.ok) return fail("cannot change " + done.file + (done.message.empty() ? "" : ": " + done.message));
+    std::printf("RENAME ok %s -> %s, %d feedback line(s)\n", from.c_str(), to.c_str(), done.lines);
+    return 0;
 }
 
 int costs(const std::string& project, const std::string& only, float maxScreens) {
@@ -82,9 +103,9 @@ int costs(const std::string& project, const std::string& only, float maxScreens)
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string project, file;
+    std::string project, file, renameFrom, renameTo;
     std::vector<std::string> checks;
-    bool checking = false, costing = false;
+    bool checking = false, costing = false, renaming = false;
     float maxScreens = 0.0f;
     mkkit::CommonArgs common; // --frames, --capture, --lang, --select, --command, --palette (mkkit/AppFrame.h)
     for (int i = 1; i < argc; ++i) {
@@ -96,7 +117,15 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--project") == 0 && i + 1 < argc) project = argv[++i];
         else if (std::strcmp(argv[i], "--file") == 0 && i + 1 < argc) file = argv[++i];
         else if (std::strcmp(argv[i], "--check") == 0) checking = true;
-        else if (std::strcmp(argv[i], "--cost") == 0) costing = true;
+        else if (std::strcmp(argv[i], "--rename") == 0) {
+            if (i + 2 >= argc) {
+                std::printf("RENAME FAIL: --rename <effect> <new name> --project <folder>\n");
+                return 1;
+            }
+            renameFrom = argv[++i];
+            renameTo = argv[++i];
+            renaming = true;
+        } else if (std::strcmp(argv[i], "--cost") == 0) costing = true;
         else if (std::strcmp(argv[i], "--max-screens") == 0 && i + 1 < argc) maxScreens = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--version") == 0) {
             SDL_Log("MkFx %s", MKFX_VERSION);
@@ -104,6 +133,7 @@ int main(int argc, char** argv) {
         }
     }
     if (checking) return check(checks);
+    if (renaming) return rename(project, renameFrom, renameTo);
     if (costing) return costs(project, file, maxScreens);
     // --file with a path and no --project: the project is the folder above assets/effects
     if (project.empty() && !file.empty()) {

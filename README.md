@@ -8,7 +8,7 @@ build reread it on their own, so a save shows in the game at once.
 - **Start screen** without a project: the suite's recent projects and [Open folder...]. The project menu at the right of the menu bar
   switches projects (unsaved effects are asked about first) and opens this one in the editor or another tool. Unsaved work is kept in the user's folder every 10 seconds; after a crash the next start offers to recover it.
 - **Effects** list: every `.fx` of the project with a small picture of its burst, search (Ctrl+F), new (Ctrl+N), duplicate (Ctrl+D), rename (F2),
-  delete (Delete); a new one starts from a preset (`src/Presets.cpp`: sparks, explosion, smoke, ...); a dot marks unsaved edits. Rename and delete say how many `.feedback` lines use the effect; they don't change those lines.
+  delete (Delete); a new one starts from a preset (`src/Presets.cpp`: sparks, explosion, smoke, ...); a dot marks unsaved edits. Rename also changes the `.feedback` lines that use the effect; delete says how many there are and leaves them. Names in game code (`playEffect`) stay as they are.
   Files changed on disk are reread (edits you haven't saved are kept, with a notice).
 - **Preview**: play a burst (F5 / Space), repeat (L), pause (P); how often, strength, speed and background are behind the `...` button,
   clear (Esc); drag to turn the camera, wheel to zoom, Home resets it. Guides show the start sphere and the main direction.
@@ -21,14 +21,16 @@ build reread it on their own, so a save shows in the game at once.
 
 ```sh
 MkFx [--project <project folder>] [--file <name or path/to/assets/effects/x.fx>] [--lang ko|en]
-MkFx --check <file.fx>...      # read like the engine, print problems, exit 1 if any (no window)
+MkFx --check <file.fx>...      # read like the engine, print problems and values out of range (what the game would clamp or can't draw), exit 1 if any (no window)
+MkFx --rename <effect> <new name> --project <folder>   # the .fx file and the .feedback lines that use it, all or nothing
 MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   # what a burst of each effect costs, heaviest first; exit 1 over n screens
 ```
 
 `mkfx` (`include/mkfx/`) is the library under it: `Effect.h` reads and writes `.fx` exactly like the engine's
 `reflect::saveTextFile`/`loadTextFile` (field order, shortest floats, `#RRGGBB[AA]`), `Sim.h` is `feedback::Player`'s
 spawn/step/draw and look over life with the same PCG32 and seed. **When the engine's `Effect` gains a field or its update changes, change
-`src/Effect.cpp` (kFields) and `src/Sim.cpp` the same way**; `tests/EffectTests.cpp` reads files the engine wrote.
+`src/Effect.cpp` (kFields) and `src/Sim.cpp` the same way**; `tests/EffectTests.cpp` reads files the engine wrote and compares the particles with
+`tests/data/particles.golden`, which the engine records (module-feedback `tests/FeedbackTests.cpp` `particles_golden`; how is at the top of the file). Both repositories hold the same file.
 
 Preview limits: blending is done in sRGB in the window (the game blends in linear HDR, then tone maps), and there is no
 scene, depth or fog, so colors and soft-particle fades can look a little different in the game.

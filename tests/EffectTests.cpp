@@ -1,11 +1,17 @@
 // mkfx: .fx text read and written like the engine (tests/data holds files the engine wrote), and the particle update.
 #include "Doc.h"
+#include "ProjectFiles.h"
 #include "mkfx/Effect.h"
 #include "mkfx/Presets.h"
 #include "mkfx/Sim.h"
 
+#include <mkcontract/Files.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -165,6 +171,164 @@ void presets() {
     }
 }
 
+// particles.golden: numbers within 1e-4 (of their size above 1), color channels within 1, every other word the same. Returns the first line that differs
+bool sameWord(const std::string& a, const std::string& b) {
+    if (a == b) return true;
+    if (a.empty() || b.empty()) return false;
+    if (a[0] == '#' && b[0] == '#' && a.size() == b.size()) {
+        const unsigned long x = std::strtoul(a.c_str() + 1, nullptr, 16), y = std::strtoul(b.c_str() + 1, nullptr, 16);
+        for (int shift = 0; shift < 32; shift += 8)
+            if (std::abs(static_cast<int>((x >> shift) & 0xFF) - static_cast<int>((y >> shift) & 0xFF)) > 1) return false;
+        return true;
+    }
+    char* endA = nullptr;
+    char* endB = nullptr;
+    const float x = std::strtof(a.c_str(), &endA), y = std::strtof(b.c_str(), &endB);
+    return !*endA && !*endB && std::fabs(x - y) <= 1e-4f * std::max(1.0f, std::fabs(y));
+}
+
+std::string firstDifference(const std::string& got, const std::string& expected) {
+    std::istringstream a(got), b(expected);
+    std::string lineA, lineB;
+    for (int number = 1;; ++number) {
+        const bool moreA = static_cast<bool>(std::getline(a, lineA)), moreB = static_cast<bool>(std::getline(b, lineB));
+        if (!moreA && !moreB) return {};
+        std::istringstream wordsA(moreA ? lineA : ""), wordsB(moreB ? lineB : "");
+        std::string wordA, wordB;
+        for (;;) {
+            const bool oneA = static_cast<bool>(wordsA >> wordA), oneB = static_cast<bool>(wordsB >> wordB);
+            if (!oneA && !oneB) break;
+            if (oneA != oneB || !sameWord(wordA, wordB)) return "line " + std::to_string(number) + ": got '" + lineA + "', expected '" + lineB + "'";
+        }
+    }
+}
+
+// Plays the file's cases and writes it again with what this copy of the update gives
+std::string playGolden(const std::string& text) {
+    std::istringstream in(text);
+    std::string out, line;
+    using mkfx::Vec3;
+    mkfx::Effect effect;
+    mkfx::Emitter emitter;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::istringstream words(line);
+        std::string word;
+        words >> word;
+        if (word == "default" || word == "particles" || word == "p") continue; // recorded lines are made again
+        out += line + "\n";
+        if (word == "defaults") {
+            for (const mkfx::Field& f : mkfx::fields()) {
+                const std::string value = mkfx::formatValue(mkfx::Effect{}, f);
+                out += std::string("default ") + f.key + (value.empty() ? "" : " " + value) + "\n";
+            }
+        } else if (word == "case") {
+            effect = {};
+            emitter = mkfx::Emitter();
+        } else if (word == "fx") {
+            std::vector<mkfx::Problem> p;
+            CHECK(mkfx::parse(line.substr(3), effect, &p) && p.empty());
+        } else if (word == "spawn") {
+            Vec3 at;
+            float strength = 0.0f;
+            words >> at.x >> at.y >> at.z >> strength;
+            emitter.spawn(effect, at, strength);
+        } else if (word == "step") {
+            float seconds = 0.0f;
+            int times = 0;
+            words >> seconds >> times;
+            for (int i = 0; i < times; ++i) emitter.step(effect, seconds);
+            std::vector<mkfx::Drawn> drawn;
+            emitter.draw(effect, drawn);
+            out += "particles " + std::to_string(drawn.size()) + "\n";
+            for (size_t i = 0; i < drawn.size() && i < 12; ++i) {
+                const mkfx::Drawn& d = drawn[i];
+                char p[200];
+                std::snprintf(p, sizeof(p), "p %.7g %.7g %.7g %.7g %.7g #%02X%02X%02X%02X %.7g %d\n", d.position.x, d.position.y, d.position.z, d.size, d.rotation, d.color.r(),
+                              d.color.g(), d.color.b(), d.color.a(), d.softness, d.additive ? 1 : 0);
+                out += p;
+            }
+        }
+    }
+    return out;
+}
+
+// The engine recorded the file (module-feedback FeedbackTests.cpp particles_golden): the preview gives the same particles, and an effect has
+// the same fields, in the same order, with the same defaults
+void engineParticles() {
+    const std::string expected = readData("particles.golden");
+    CHECK(expected.find("\nparticles ") != std::string::npos);
+    const std::string different = firstDifference(playGolden(expected), expected);
+    if (!different.empty()) std::printf("  particles.golden %s\n", different.c_str());
+    CHECK(different.empty());
+    // In a workspace with module-feedback beside this repository, its file is the one recorded last
+    for (const char* checkout : {"/../../../../modules/module-feedback", "/../../../module-feedback"}) {
+        std::string newest;
+        if (!mkcontract::readFile(std::string(MKFX_TEST_DATA) + checkout + "/tests/data/particles.golden", newest)) continue;
+        std::erase(newest, '\r');
+        std::string mine = expected;
+        std::erase(mine, '\r');
+        if (mine != newest) std::printf("  tests/data/particles.golden is not module-feedback's: copy it here and change src/Sim.cpp the same way\n");
+        CHECK(mine == newest);
+    }
+}
+
+void outOfRange() {
+    const auto check = [](const std::string& text) {
+        mkfx::Effect fx;
+        std::vector<mkfx::Problem> p, range;
+        CHECK(mkfx::parse(text, fx, &p, &range) && p.empty()); // the line is read all the same
+        return range;
+    };
+    for (const char* good : {"count 1", "count 16384", "lifetime 0.01", "lifetime 60", "spread 1", "speed -3", "gravity -9", "drag -1", "spin -2", "softDepth 65.5",
+                             "sizeKeys 0.5 0", "sizeKeys", "direction 0 0 0"})
+        CHECK(check(good).empty());
+    for (const char* bad : {"count 0", "count 16385", "count 4294967297", "lifetime 0", "lifetimeRandom 1.5", "radius -1", "spread -0.1", "speedRandom 2", "sizeStart -1",
+                            "sizeEnd -0.5", "sizeKeys 0.2 1 0.5 -1", "softness 1.01", "softDepth 66", "speed inf", "direction 0 nan 0"})
+        CHECK(check(bad).size() == 1);
+    const std::vector<mkfx::Problem> p = check("@format effect 1\ncount 20000\nlifetime 0\n");
+    CHECK(p.size() == 2 && p[0].line == 2 && p[0].message == "count 20000 is out of range (1 to 16384)" && p[1].message == "lifetime 0 is out of range (0.01 or more)");
+    CHECK(check(mkfx::write({})).empty());
+    for (const mkfx::Preset& preset : mkfx::presets()) CHECK(check(mkfx::write(preset.fx)).empty());
+}
+
+void renames() {
+    std::string text = "# effect spark\nreaction Hit\r\n  effect spark\r\n\teffect  spark \n  effect sparkle\n  sound spark\n  effect spark";
+    CHECK(mkfx::renameUses(text, "spark", "big_spark") == 3);
+    CHECK(text == "# effect spark\nreaction Hit\r\n  effect big_spark\r\n\teffect  big_spark \n  effect sparkle\n  sound spark\n  effect big_spark");
+
+    namespace fs = std::filesystem;
+    using mkfx::tool::renameEffect;
+    const std::string project = MKFX_TEST_SCRATCH;
+    std::error_code ec;
+    fs::remove_all(mkcontract::pathOf(project), ec);
+    const auto path = [&](const char* file) { return project + "/assets/" + file; };
+    const auto read = [&](const char* file) {
+        std::string out;
+        mkcontract::readFile(path(file), out);
+        return out;
+    };
+    const std::string first = "reaction Hit\n  effect spark\n", second = "reaction Fall\n  effect dust\n\nreaction Push\n  effect spark\n";
+    CHECK(mkcontract::writeFile(path("effects/spark.fx"), "count 3\n") && mkcontract::writeFile(path("effects/dust.fx"), "count 4\n"));
+    CHECK(mkcontract::writeFile(path("game.feedback"), first) && mkcontract::writeFile(path("more/z.feedback"), second));
+    CHECK(mkfx::tool::countProjectUses(project, "spark") == 2);
+
+    mkfx::tool::Renamed done = renameEffect(project, "spark", "dust");
+    CHECK(!done.ok && done.taken && read("effects/spark.fx") == "count 3\n" && read("effects/dust.fx") == "count 4\n" && read("game.feedback") == first);
+    done = renameEffect(project, "spark", "flash");
+    CHECK(done.ok && done.lines == 2 && read("effects/flash.fx") == "count 3\n" && !mkcontract::pathExists(path("effects/spark.fx")));
+    CHECK(read("game.feedback") == "reaction Hit\n  effect flash\n" && read("more/z.feedback").find("effect dust\n\nreaction Push\n  effect flash\n") != std::string::npos);
+    // The last file can't be written: everything is as before
+    fs::permissions(mkcontract::pathOf(path("more/z.feedback")), fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, ec);
+    done = renameEffect(project, "flash", "spark");
+    CHECK(!done.ok && !done.taken && !done.file.empty());
+    CHECK(mkcontract::pathExists(path("effects/flash.fx")) && !mkcontract::pathExists(path("effects/spark.fx")) && read("game.feedback") == "reaction Hit\n  effect flash\n");
+    fs::permissions(mkcontract::pathOf(path("more/z.feedback")), fs::perms::owner_write, fs::perm_options::add, ec);
+    done = renameEffect(project, "new_one", "newer"); // not saved yet: no file, only lines (none here)
+    CHECK(done.ok && done.lines == 0 && !mkcontract::pathExists(path("effects/newer.fx")));
+    fs::remove_all(mkcontract::pathOf(project), ec);
+}
+
 // Edit, save, undo: the undone value is an unsaved edit of the file as saved, not the file from before the save
 void undoAfterSave() {
     using mkfx::tool::Doc;
@@ -201,6 +365,9 @@ int main() {
     cost();
     presets();
     undoAfterSave();
+    engineParticles();
+    outOfRange();
+    renames();
     std::printf(g_failed ? "mkfx_tests: %d failed\n" : "mkfx_tests: ok\n", g_failed);
     return g_failed ? 1 : 0;
 }

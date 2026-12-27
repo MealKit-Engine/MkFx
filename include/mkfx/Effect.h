@@ -98,7 +98,9 @@ struct Problem {
 // Reads .fx text into effect (starting from the defaults the caller passed). Lines the engine would ignore (unknown keys,
 // bad values, a newer format version) are reported and skipped, like the engine's loadTextFile. False only when the text
 // isn't an effect at all (another @format kind)
-bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems = nullptr);
+// outOfRange: values that are read but that the game can't use as written: it clamps or caps them, or they can't be drawn.
+// Not the sliders' ranges, which are only what the inspector offers
+bool parse(std::string_view text, Effect& effect, std::vector<Problem>* problems = nullptr, std::vector<Problem>* outOfRange = nullptr);
 // The file text: header comment, format line, then every field in order (the engine's saveTextFile)
 std::string write(const Effect& effect);
 
@@ -112,5 +114,7 @@ bool validName(std::string_view name);
 
 // How many `effect <name>` lines a .feedback file has for this effect (assets/*.feedback): what a rename or a delete leaves behind
 int countUses(std::string_view feedback, std::string_view name);
+// The same lines with the effect's new name; every other byte of the file stays. Returns how many lines changed
+int renameUses(std::string& feedback, std::string_view from, std::string_view to);
 
 } // namespace mkfx

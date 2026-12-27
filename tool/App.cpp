@@ -1,5 +1,6 @@
 #include "App.h"
 #include "Curves.h"
+#include "ProjectFiles.h"
 #include "mkfx/Presets.h"
 #include "Strings.h"
 
@@ -145,7 +146,7 @@ void App::buildCommands() {
          .keysApply = [this] { return m_listFocused; }},
         {.name = trn("Delete effect"), .chord = kDelete, .enabled = has,
          .run = [this] {
-             m_uses = uses(current()->name);
+             m_uses = countProjectUses(m_project, current()->name);
              m_deleteOpen = true;
          },
          .keysApply = [this] { return m_listFocused; }},
@@ -348,17 +349,6 @@ void App::selectName(const std::string& name) {
         if (m_docs[static_cast<size_t>(i)].name == name) m_selected = i;
 }
 
-int App::uses(const std::string& name) const {
-    int count = 0;
-    std::error_code ec;
-    for (fs::recursive_directory_iterator it(mkcontract::pathOf(m_project) / "assets", ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->path().extension() != ".feedback") continue;
-        std::string text;
-        if (mkcontract::readFile(mkcontract::utf8Of(it->path()), text)) count += countUses(text, name);
-    }
-    return count;
-}
-
 // base, or base2, base3 ... when an effect has it
 std::string App::freeName(const std::string& base) const {
     std::string name = base;
@@ -371,7 +361,7 @@ void App::askName(NameFor what) {
     m_nameOpen = true;
     m_nameFocus = true;
     m_nameFor = what;
-    m_uses = what == NameFor::Rename ? uses(current()->name) : 0;
+    m_uses = what == NameFor::Rename ? countProjectUses(m_project, current()->name) : 0;
     m_preset = 0;
     std::string name = what == NameFor::New ? presets()[0].id : current()->name;
     if (what != NameFor::Rename) name = freeName(name);
@@ -385,26 +375,20 @@ void App::applyName(const std::string& name) {
         Doc* d = current();
         if (!d || d->name == name) return;
         const std::string from = d->name;
-        if (d->onDisk) {
-            std::error_code ec;
-            const fs::path target = mkcontract::pathOf(effectPath(name));
-            // fs::rename replaces a file that is there; the same file under another case is fine (Windows, macOS)
-            if (fs::exists(target, ec) && !fs::equivalent(mkcontract::pathOf(effectPath(from)), target, ec)) {
-                m_notices.add(tr("An effect has this name."), true);
-                return;
-            }
-            fs::rename(mkcontract::pathOf(effectPath(from)), target, ec);
-            if (ec) {
-                m_notices.add(trf("Cannot rename %s: %s", from.c_str(), ec.message().c_str()), true);
-                return;
-            }
+        const Renamed done = renameEffect(m_project, from, name);
+        if (!done.ok) {
+            m_notices.add(done.taken ? std::string(tr("An effect has this name."))
+                                     : trf("Cannot rename %s: %s", from.c_str(), (done.file + (done.message.empty() ? "" : ": " + done.message)).c_str()),
+                          true);
+            return;
         }
         d->name = name;
         m_history.clear(); // the steps before know the file by its old name
         sortDocs();
         selectName(name);
         m_previewOf = m_selected; // the same effect: its particles go on
-        m_notices.add(trf("Renamed %s to %s", from.c_str(), name.c_str()));
+        m_notices.add(done.lines ? trf("Renamed %s to %s, also in %d feedback line(s)", from.c_str(), name.c_str(), done.lines)
+                                 : trf("Renamed %s to %s", from.c_str(), name.c_str()));
         return;
     }
     beforeEdit();
@@ -1078,11 +1062,7 @@ void App::drawNameDialog() {
         const bool ok = validName(name) && !taken;
         if (taken) ImGui::TextDisabled("%s", tr("An effect has this name."));
         else if (!validName(name)) ImGui::TextDisabled("%s", tr("Use letters, digits, _ and - only."));
-        if (m_uses > 0) {
-            ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
-            ImGui::TextUnformatted(trf("%d feedback line(s) use the old name. Change them in the editor too.", m_uses).c_str());
-            ImGui::PopStyleColor();
-        }
+        if (m_uses > 0) ImGui::TextDisabled("%s", trf("%d feedback line(s) use it and get the new name.", m_uses).c_str());
         ImGui::BeginDisabled(!ok);
         const bool create = mkkit::actionButton(renaming ? kIconRename : kIconAdd, renaming ? tr("Rename") : tr("Create"), {.primary = true, .iconFont = iconFont}) || (ok && mkkit::confirmPressed());
         ImGui::EndDisabled();
