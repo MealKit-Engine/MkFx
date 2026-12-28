@@ -25,19 +25,19 @@ std::vector<std::string> assetFiles(const std::string& project, const std::vecto
 // The project's particle shaders (assets/shaders/<name>.particle.hlsl), as Emitter::shader names them
 std::vector<std::string> shaderNames(const std::string& project);
 
-// Lines of the project's .feedback files (assets/, subfolders too) that name the effect
-int countProjectUses(const std::string& project, const std::string& name);
+std::string effectAsset(const std::string& name); // "effects/<name>.fx"
+
+// Places in the project that name the effect (mkcontract/References.h), except the effects that start from it.
+// maybe: also how many have the same word without saying that it is an effect, such as a text in game code. A rename leaves those
+int countProjectUses(const std::string& project, const std::string& name, int* maybe = nullptr);
 
 struct Renamed {
     bool ok = false;
     bool taken = false;  // another effect has the new name
-    std::string file;    // the file that could not be read, moved or written
-    std::string message; // the system's reason, when it gave one
-    int lines = 0;       // feedback lines changed
-    int effects = 0;     // effects that start from it, changed too
+    std::string message; // why not, otherwise
+    int places = 0;      // changed in other files
 };
-// Moves assets/effects/<from>.fx (skipped when it isn't there: an effect not saved yet) and changes the lines. All or nothing: a file that
-// can't be written puts back what was changed before it
+// Moves assets/effects/<from>.fx and changes every place that names it, all or nothing. An effect not saved yet has no file: nothing to do
 Renamed renameEffect(const std::string& project, const std::string& from, const std::string& to);
 
 // What is wrong with the text of an effect before --write puts it at assets/<file> (mkcontract/Write.h), also in the effects that start from it

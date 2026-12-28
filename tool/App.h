@@ -15,6 +15,7 @@
 #include "mkfx/Presets.h"
 #include "mkfx/Sim.h"
 
+#include <mkkit/AssetRename.h>
 #include <mkkit/ProjectIcons.h>
 #include <mkkit/Projects.h>
 #include <mkkit/Recovery.h>
@@ -75,6 +76,9 @@ private:
     void drawUnsavedDialog();
     void keepUnsaved(double dt); // for a crash, and the question about what one left (mkkit/Recovery.h)
     void drawNameDialog();
+    void drawAssetRename();
+    void assetsRenamed(const mkcontract::AssetRename& done); // reads the effects again
+    void undoAssetRename();
     void drawDeleteDialog();
     void drawPreviewOptions();
     void drawImportDialog(); // Import.cpp
@@ -154,6 +158,7 @@ private:
     double m_time = 0.0;
     mkcontract::ProjectInfo m_info; // of m_project
     mkkit::ProjectPicker m_picker;
+    mkkit::AssetRename m_assetRename;
     mkkit::ProjectIcons m_icons;
     std::vector<Doc> m_docs;
     int m_selected = -1;
@@ -170,6 +175,7 @@ private:
     // New, duplicate, rename: the name dialog
     bool m_nameOpen = false, m_nameFocus = false;
     NameFor m_nameFor = NameFor::New;
+    int m_maybeUses = 0; // the same word in game code and elsewhere (countProjectUses)
     int m_uses = 0; // of the effect the name or delete dialog is about
     int m_derived = 0; // effects that start from it
     bool m_deleteOpen = false;

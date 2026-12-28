@@ -8,7 +8,7 @@ build reread it on their own, so a save shows in the game at once.
 - **Start screen** without a project: the suite's recent projects and [Open folder...]. The project menu at the right of the menu bar
   switches projects (unsaved effects are asked about first) and opens this one in the editor or another tool. Unsaved work is kept in the user's folder every 10 seconds; after a crash the next start offers to recover it.
 - **Effects** list: every `.fx` of the project with a small picture, search (Ctrl+F), new (Ctrl+N), duplicate (Ctrl+D), rename (F2),
-  delete (Delete); a new one starts from a preset (`src/Presets.cpp`: sparks, explosion, smoke, trail, lightning, ...); a dot marks unsaved edits. Rename also changes the `.feedback` lines that use the effect; delete says how many there are and leaves them. Names in game code (`playEffect`) stay as they are.
+  delete (Delete); a new one starts from a preset (`src/Presets.cpp`: sparks, explosion, smoke, trail, lightning, ...); a dot marks unsaved edits. Rename also changes every place in the project that names the effect: feedback, scenes, tables, effects that start from it and whole paths in game code. A bare name in game code (`playEffect("spark")`) could be any word: it is listed and stays; delete says how many there are and leaves them. A right-click has **Where it is used** and the same for any path, and **Edit > Undo asset rename** takes the newest one back.
   A name with a slash (`fire/torch`) is a folder; tags are words the search finds too. **Save as preset** (Edit) keeps an effect as a preset of your own for every project.
   Files changed on disk are reread (edits you haven't saved are kept, with a notice).
 - **Preview**: the effect drawn by the game's renderer (`mkrender`, through the same `mkfx/Render.h` as the engine): fog, tone mapping, soft fade, light,
@@ -42,9 +42,12 @@ build reread it on their own, so a save shows in the game at once.
 MkFx [--project <project folder>] [--file <name or path/to/assets/effects/x.fx>] [--emitter <name>] [--lang <code>]
 MkFx --check <file.fx>...      # read like the engine, print problems and values out of range (what the game would clamp or can't draw), exit 1 if any (no window)
 MkFx --convert <file.fx>...    # writes format 1 files again as format 2 (no window)
-MkFx --rename <effect> <new name> --project <folder>   # the .fx file and the .feedback lines that use it, all or nothing
+MkFx --rename <effect> <new name> --project <folder>   # the .fx file and every place in the project that uses it, all or nothing
 MkFx --write <effects/x.fx> --from <text file> --project <folder> [--base <text file>] [--dry-run]   # no window: the whole new text of that file under assets, checked first; prints the difference, exit 1 when it brings in a mistake (MealKit-Contract docs/CONTRACT.md "Writing asset files")
 MkFx --undo-write <effects/x.fx> --project <folder> [--dry-run]   # takes back the newest --write of that file, unless it was changed since
+MkFx --uses <asset> --project <folder>   # no window: every place in the project that names the asset (a path under assets, or a folder of them)
+MkFx --rename-asset <asset> --to <path> --project <folder> [--dry-run] [--anyway]   # renames or moves it and changes all these places, all or nothing
+MkFx --undo-rename --project <folder> [--dry-run]   # takes the newest rename back, unless one of its files was changed since
 MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   # what one play of each effect costs, heaviest first; exit 1 over n screens
 MkFx --pack <out.png> [--columns <n>] [--cell <pixels>] [--black-is-clear] <picture>...   # frames into one flipbook (no window); says its columns and rows
 MkFx --import <picture>... --project <folder> --file <name>   # opens the window with that import (repeat --import for each frame)

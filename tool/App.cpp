@@ -100,6 +100,7 @@ void App::buildCommands() {
         {.name = trn("Duplicate effect"), .chord = kDuplicate, .enabled = has, .run = [this] { askName(NameFor::Duplicate); }},
         {.name = trn("Rename effect"), .chord = kRename, .enabled = has, .run = [this] { askName(NameFor::Rename); },
          .keysApply = [this] { return m_listFocused; }},
+        {.name = trn("Undo asset rename"), .enabled = [this] { return !m_project.empty() && !anyDirty(); }, .run = [this] { undoAssetRename(); }},
         {.name = trn("Delete effect"), .chord = kDelete, .enabled = has,
          .run = [this] {
              m_uses = countProjectUses(m_project, current()->name);
@@ -360,7 +361,8 @@ void App::askName(NameFor what) {
     m_nameOpen = true;
     m_nameFocus = true;
     m_nameFor = what;
-    m_uses = what == NameFor::Rename ? countProjectUses(m_project, current()->name) : 0;
+    m_maybeUses = 0;
+    m_uses = what == NameFor::Rename && current()->onDisk ? countProjectUses(m_project, current()->name, &m_maybeUses) : 0;
     if (what == NameFor::New) loadPresets();
     m_preset = 0;
     std::string name = what == NameFor::New ? presets()[0].id : current()->name;
@@ -383,7 +385,7 @@ void App::applyName(const std::string& name) {
         const Renamed done = renameEffect(m_project, from, name);
         if (!done.ok) {
             m_notices.add(done.taken ? std::string(tr("An effect has this name."))
-                                     : trf("Cannot rename %s: %s", from.c_str(), (done.file + (done.message.empty() ? "" : ": " + done.message)).c_str()),
+                                     : trf("Cannot rename %s: %s", from.c_str(), done.message.c_str()),
                           true);
             return;
         }
@@ -397,9 +399,8 @@ void App::applyName(const std::string& name) {
         sortDocs();
         selectName(name);
         m_previewOf = m_selected; // the same effect: its particles go on
-        if (done.effects) m_notices.add(trf("Renamed %s to %s, also in %d effect(s) that start from it", from.c_str(), name.c_str(), done.effects));
-        else m_notices.add(done.lines ? trf("Renamed %s to %s, also in %d feedback line(s)", from.c_str(), name.c_str(), done.lines)
-                                 : trf("Renamed %s to %s", from.c_str(), name.c_str()));
+        m_notices.add(done.places ? trf("Renamed %s to %s, also in %d place(s) of the project", from.c_str(), name.c_str(), done.places)
+                                  : trf("Renamed %s to %s", from.c_str(), name.c_str()));
         return;
     }
     if (m_nameFor == NameFor::Preset) {
@@ -588,6 +589,7 @@ void App::frame(double dt) {
     followBases(m_docs); // an effect shows the edits of the one it starts from
     updateLive();
     drawNameDialog();
+    drawAssetRename();
     drawDeleteDialog();
     drawImportDialog();
     keepUnsaved(dt);
@@ -635,7 +637,7 @@ void App::drawMenu() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Edit"))) {
-        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Rename effect", "Delete effect", "Copy emitter", "Paste emitters", "Save as preset", "Search"}) c.menuItem(name);
+        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Rename effect", "Undo asset rename", "Delete effect", "Copy emitter", "Paste emitters", "Save as preset", "Search"}) c.menuItem(name);
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Preview"))) {
@@ -828,6 +830,10 @@ void App::drawEffectRow(int i) {
         c.menuItem("Duplicate effect", false, kIconCopy);
         c.menuItem("Rename effect", false, kIconRename);
         c.menuItem("Delete effect", false, kIconDelete);
+        if (d.onDisk) {
+            ImGui::Separator();
+            m_assetRename.menuItems(m_project, effectAsset(d.name), iconFont);
+        }
         ImGui::Separator();
         c.menuItem("Save");
         c.menuItem("Reload from disk");
@@ -894,7 +900,8 @@ void App::drawNameDialog() {
         const bool valid = preset ? validName(name) : validEffectName(name), ok = valid && !taken;
         if (taken) ImGui::TextDisabled("%s", tr("An effect has this name."));
         else if (!valid) ImGui::TextDisabled("%s", tr("Use letters, digits, _ and - only."));
-        if (m_uses > 0) ImGui::TextDisabled("%s", trf("%d feedback line(s) use it and get the new name.", m_uses).c_str());
+        if (m_uses > 0) ImGui::TextDisabled("%s", trf("%d place(s) in the project use it and get the new name.", m_uses).c_str());
+        if (m_maybeUses > 0) ImGui::TextDisabled("%s", trf("%d place(s) have the same word, such as game code, and keep it: look at Where it is used.", m_maybeUses).c_str());
         ImGui::BeginDisabled(!ok);
         const bool create = mkkit::actionButton(renaming ? kIconRename : preset ? kIconSave : kIconAdd, renaming ? tr("Rename") : preset ? tr("Save") : tr("Create"), {.primary = true, .iconFont = iconFont}) || (ok && mkkit::confirmPressed());
         ImGui::EndDisabled();
@@ -911,6 +918,39 @@ void App::drawNameDialog() {
     }
 }
 
+void App::drawAssetRename() {
+    using Kind = mkkit::AssetRename::Result::Kind;
+    const auto result = m_assetRename.draw(anyDirty(), iconFont);
+    if (result.kind == Kind::Renamed) {
+        m_notices.add(mkkit::AssetRename::sentence(result.done));
+        assetsRenamed(result.done);
+    } else if (result.kind == Kind::Open) {
+        const auto doc = std::find_if(m_docs.begin(), m_docs.end(), [&](const Doc& d) { return result.use.file == "assets/" + effectAsset(d.name); });
+        std::string error;
+        if (doc != m_docs.end()) selectName(std::string(doc->name));
+        else if (!mkkit::openFile(m_project, result.use.file, error)) m_notices.add(trf("Cannot open %s: %s", result.use.file.c_str(), error.c_str()), true);
+    }
+}
+
+void App::undoAssetRename() {
+    mkcontract::AssetRename done;
+    std::string notice;
+    const bool ok = mkkit::AssetRename::undo(m_project, done, notice);
+    m_notices.add(notice, !ok);
+    if (ok) assetsRenamed(done);
+}
+
+// Nothing is unsaved here: a rename and its undo ask for that
+void App::assetsRenamed(const mkcontract::AssetRename& done) {
+    std::string selected = current() ? current()->name : std::string();
+    for (const std::string& name : effectNames(m_project))
+        for (const auto& m : done.moves)
+            if (current() && m.from == "assets/" + effectAsset(current()->name) && m.to == "assets/" + effectAsset(name)) selected = name;
+    m_history.clear(); // the steps before know the files by their old names
+    scan();
+    selectName(selected);
+}
+
 void App::drawDeleteDialog() {
     if (!m_deleteOpen) return;
     const Doc* d = current();
@@ -923,7 +963,7 @@ void App::drawDeleteDialog() {
     ImGui::TextUnformatted(trf("Delete %s?", (std::string("assets/effects/") + d->name + kExtension).c_str()).c_str());
     if (m_uses > 0) {
         ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());
-        ImGui::TextUnformatted(trf("%d feedback line(s) use it and will show nothing.", m_uses).c_str());
+        ImGui::TextUnformatted(trf("%d place(s) in the project use it and will show nothing.", m_uses).c_str());
         ImGui::PopStyleColor();
     }
     if (m_derived > 0) {
