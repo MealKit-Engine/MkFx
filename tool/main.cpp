@@ -22,6 +22,7 @@
 #include "mkfx/Sim.h"
 
 #include <mkcontract/Files.h>
+#include <mkcontract/References.h>
 #include <mkkit/SdlApp.h>
 
 #include <SDL3/SDL.h>
@@ -103,8 +104,8 @@ int rename(const std::string& project, const std::string& from, const std::strin
     if (from == to) return fail("this is its name already");
     const mkfx::tool::Renamed done = mkfx::tool::renameEffect(project, from, to);
     if (done.taken) return fail("an effect named " + to + " is there already");
-    if (!done.ok) return fail("cannot change " + done.file + (done.message.empty() ? "" : ": " + done.message));
-    std::printf("RENAME ok %s -> %s, %d feedback line(s), %d effect(s) that start from it\n", from.c_str(), to.c_str(), done.lines, done.effects);
+    if (!done.ok) return fail(done.message);
+    std::printf("RENAME ok %s -> %s, %d place(s) in other files\n", from.c_str(), to.c_str(), done.places);
     return 0;
 }
 
@@ -158,6 +159,7 @@ int costs(const std::string& project, const std::string& only, float maxScreens)
 } // namespace
 
 int main(int argc, char** argv) {
+    if (const int code = mkcontract::runReferences(argc, argv); code >= 0) return code; // --uses, --rename-asset, --undo-rename: no window
     std::string project, file, emitter, renameFrom, renameTo;
     std::vector<std::string> checks, imports;
     bool checking = false, converting = false, costing = false, renaming = false;

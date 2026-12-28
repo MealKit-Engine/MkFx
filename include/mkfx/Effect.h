@@ -315,11 +315,4 @@ void renameEmitter(Effect& effect, size_t emitter, const std::string& name);
 // base, or base2, base3 ... when an emitter has it
 std::string freeEmitterName(const Effect& effect, std::string_view base);
 
-// How many `effect <name>` lines a .feedback file has for this effect (assets/*.feedback): what a rename or a delete leaves behind
-int countUses(std::string_view feedback, std::string_view name);
-// The same lines with the effect's new name; every other byte of the file stays. Returns how many lines changed
-int renameUses(std::string& feedback, std::string_view from, std::string_view to);
-// The `base` line of an .fx file with the base's new name. False: it starts from another effect or none, and nothing changed
-bool renameBase(std::string& text, std::string_view from, std::string_view to);
-
 } // namespace mkfx

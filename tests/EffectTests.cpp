@@ -139,13 +139,6 @@ void curves() {
     CHECK(mkfx::sample(g, 0.5f, 0) == mkfx::Color::rgb(100, 50, 0, 128));
 }
 
-void uses() {
-    const char* text = "@format feedback 1\n\nreaction Hit\n  sound spark\n  effect spark\r\n  effect  spark \n  effect sparkle\n# effect spark\n  effectspark\n effect spark";
-    CHECK(mkfx::countUses(text, "spark") == 3);
-    CHECK(mkfx::countUses(text, "sparkle") == 1);
-    CHECK(mkfx::countUses(text, "dust") == 0 && mkfx::countUses("", "spark") == 0);
-}
-
 void pcg() {
     // The reference PCG32 (pcg32_srandom_r(42, 54)): the engine's Pcg32 is the same generator
     mkfx::Pcg32 rng(42u, 54u);
@@ -742,10 +735,6 @@ void writes() {
 }
 
 void renames() {
-    std::string text = "# effect spark\nreaction Hit\r\n  effect spark\r\n\teffect  spark \n  effect sparkle\n  sound spark\n  effect spark";
-    CHECK(mkfx::renameUses(text, "spark", "big_spark") == 3);
-    CHECK(text == "# effect spark\nreaction Hit\r\n  effect big_spark\r\n\teffect  big_spark \n  effect sparkle\n  sound spark\n  effect big_spark");
-
     namespace fs = std::filesystem;
     using mkfx::tool::renameEffect;
     const std::string project = MKFX_TEST_SCRATCH;
@@ -758,32 +747,35 @@ void renames() {
         return out;
     };
     const std::string first = "reaction Hit\n  effect spark\n", second = "reaction Fall\n  effect dust\n\nreaction Push\n  effect spark\n";
+    CHECK(mkcontract::writeFile(project + "/mealkit.project", "name fx\n"));
     CHECK(mkcontract::writeFile(path("effects/spark.fx"), "count 3\n") && mkcontract::writeFile(path("effects/dust.fx"), "count 4\n"));
     CHECK(mkcontract::writeFile(path("game.feedback"), first) && mkcontract::writeFile(path("more/z.feedback"), second));
-    CHECK(mkfx::tool::countProjectUses(project, "spark") == 2);
+    CHECK(mkcontract::writeFile(project + "/app/Game.cpp", "playEffect(\"spark\");\n"));
+    int maybe = 0;
+    CHECK(mkfx::tool::countProjectUses(project, "spark", &maybe) == 2 && maybe == 1);
 
     mkfx::tool::Renamed done = renameEffect(project, "spark", "dust");
     CHECK(!done.ok && done.taken && read("effects/spark.fx") == "count 3\n" && read("effects/dust.fx") == "count 4\n" && read("game.feedback") == first);
     done = renameEffect(project, "spark", "flash");
-    CHECK(done.ok && done.lines == 2 && read("effects/flash.fx") == "count 3\n" && !mkcontract::pathExists(path("effects/spark.fx")));
+    CHECK(done.ok && done.places == 2 && read("effects/flash.fx") == "count 3\n" && !mkcontract::pathExists(path("effects/spark.fx")));
     CHECK(read("game.feedback") == "reaction Hit\n  effect flash\n" && read("more/z.feedback").find("effect dust\n\nreaction Push\n  effect flash\n") != std::string::npos);
     // The last file can't be written: everything is as before
     fs::permissions(mkcontract::pathOf(path("more/z.feedback")), fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, ec);
     done = renameEffect(project, "flash", "spark");
-    CHECK(!done.ok && !done.taken && !done.file.empty());
+    CHECK(!done.ok && !done.taken && !done.message.empty());
     CHECK(mkcontract::pathExists(path("effects/flash.fx")) && !mkcontract::pathExists(path("effects/spark.fx")) && read("game.feedback") == "reaction Hit\n  effect flash\n");
     fs::permissions(mkcontract::pathOf(path("more/z.feedback")), fs::perms::owner_write, fs::perm_options::add, ec);
     // Into a folder, and the effects that start from it
     CHECK(mkcontract::writeFile(path("effects/hot.fx"), "@format effect 2\n# mine\nbase flash\nemitter more\n"));
     CHECK((mkfx::tool::projectEffectsFrom(project, "flash") == std::vector<std::string>{"hot"}));
     done = renameEffect(project, "flash", "fire/flash");
-    CHECK(done.ok && done.effects == 1 && read("effects/fire/flash.fx") == "count 3\n" && read("game.feedback") == "reaction Hit\n  effect fire/flash\n");
+    CHECK(done.ok && done.places == 3 && read("effects/fire/flash.fx") == "count 3\n" && read("game.feedback") == "reaction Hit\n  effect fire/flash\n");
     CHECK(read("effects/hot.fx") == "@format effect 2\n# mine\nbase fire/flash\nemitter more\n");
     CHECK((mkfx::tool::effectNames(project) == std::vector<std::string>{"dust", "fire/flash", "hot"}));
     mkfx::Effect hot;
     CHECK(mkfx::parse(read("effects/hot.fx"), hot, nullptr, nullptr, mkfx::tool::baseFiles(project)) && hot.emitters.size() == 2 && hot.emitters[0].count == 3);
-    done = renameEffect(project, "new_one", "newer"); // not saved yet: no file, only lines (none here)
-    CHECK(done.ok && done.lines == 0 && !mkcontract::pathExists(path("effects/newer.fx")));
+    done = renameEffect(project, "new_one", "newer"); // not saved yet: no file
+    CHECK(done.ok && done.places == 0 && !mkcontract::pathExists(path("effects/newer.fx")));
     fs::remove_all(mkcontract::pathOf(project), ec);
 }
 
@@ -1115,7 +1107,6 @@ int main() {
     comments();
     format2();
     curves();
-    uses();
     pcg();
     particles();
     emitters();
