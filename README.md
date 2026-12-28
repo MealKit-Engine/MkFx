@@ -39,7 +39,7 @@ build reread it on their own, so a save shows in the game at once.
   (1 = every pixel once), in the warning color above 2. It is an estimate from the sizes, not a GPU timing.
 
 ```sh
-MkFx [--project <project folder>] [--file <name or path/to/assets/effects/x.fx>] [--emitter <name>] [--lang ko|en]
+MkFx [--project <project folder>] [--file <name or path/to/assets/effects/x.fx>] [--emitter <name>] [--lang <code>]
 MkFx --check <file.fx>...      # read like the engine, print problems and values out of range (what the game would clamp or can't draw), exit 1 if any (no window)
 MkFx --convert <file.fx>...    # writes format 1 files again as format 2 (no window)
 MkFx --rename <effect> <new name> --project <folder>   # the .fx file and the .feedback lines that use it, all or nothing

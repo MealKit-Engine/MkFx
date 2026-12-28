@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.8.0 LANGUAGES C CXX)
+project(mkfx VERSION 0.9.0 LANGUAGES C CXX)
 
 # The library: the .fx format and the particle update, without the engine and without a window. The engine vendors it (MealKit
 # third_party/mkfx, tools/update_tool.ps1 mkfx) and gets only this; standalone the tool and the tests are built too.
@@ -79,7 +79,7 @@ set(MKAUDIO_BUILD_TESTS OFF)
 set(MKAUDIO_BUILD_TOOL OFF)
 add_subdirectory(third_party/mkaudio EXCLUDE_FROM_ALL)
 
-add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Guides.cpp tool/Timeline.cpp tool/View.h tool/LivePreview.h tool/LivePreview.cpp tool/Values.h tool/Values.cpp tool/Inspector.cpp tool/Preview.cpp tool/Import.cpp tool/Strings.h tool/Strings.cpp
+add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Guides.cpp tool/Timeline.cpp tool/View.h tool/LivePreview.h tool/LivePreview.cpp tool/Values.h tool/Values.cpp tool/Inspector.cpp tool/Preview.cpp tool/Import.cpp tool/Strings.h
     tool/Images.h tool/Images.cpp tool/Model.h tool/Model.cpp tool/Reaction.h tool/Reaction.cpp tool/Sound.h tool/Sound.cpp tool/GameView.h tool/GameView.cpp
     tool/Pictures.h tool/Pictures.cpp)
 target_link_libraries(MkFx PRIVATE mkfx mkfx_imgui mkkit_sdl_app mkcontract mkcontract_client mkaudio SDL3::SDL3-static)
@@ -129,13 +129,15 @@ install(FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pretendard/Pretendard-Regular.ttf
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pretendard/Pretendard-SemiBold.ttf DESTINATION .)
 install(FILES ${CMAKE_BINARY_DIR}/bin/mealkit-tool.txt DESTINATION .)
+# Language files, read from beside the executable
+mkkit_app_strings(MkFx strings)
 
-# Every tr() text of the app has its Korean line (engine docs/TOOL_DESIGN.md section 4)
+# Every tr() text of the app has its line in every strings/<code>.txt (engine docs/TOOL_DESIGN.md section 4)
 enable_testing()
-add_executable(mkfx_strings_test tests/StringsTest.cpp tool/Strings.cpp)
+add_executable(mkfx_strings_test tests/StringsTest.cpp)
 target_include_directories(mkfx_strings_test PRIVATE tool)
 target_link_libraries(mkfx_strings_test PRIVATE mkkit_strings mkfx)
-target_compile_definitions(mkfx_strings_test PRIVATE TOOL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tool")
+target_compile_definitions(mkfx_strings_test PRIVATE TOOL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tool" STRINGS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/strings")
 add_test(NAME mkfx_strings_test COMMAND mkfx_strings_test)
 # .fx read/write against the engine's files, the particle update against the particles the engine recorded (tests/data/particles.golden), renaming
 add_executable(mkfx_tests tests/EffectTests.cpp tool/ProjectFiles.cpp tool/Images.cpp tool/Model.cpp tool/Reaction.cpp)

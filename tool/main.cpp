@@ -1,5 +1,5 @@
 // MkFx executable: SDL3 window + SDL_Renderer + Dear ImGui (docking), through MkKit. The screen is App.
-//   MkFx [--project <MealKit project folder>] [--file <effect name or .fx path>] [--emitter <name>] [--lang ko|en] [--command <name>]
+//   MkFx [--project <MealKit project folder>] [--file <effect name or .fx path>] [--emitter <name>] [--lang <code>] [--command <name>]
 //        [--palette <text>] [--frames N --capture <png>]
 //        [--import <picture>]...   opens with the import of these pictures into the emitter
 //   MkFx --check <file.fx>...   reads each file like the engine and prints its problems and the values out of range (exit code 1 if any)
