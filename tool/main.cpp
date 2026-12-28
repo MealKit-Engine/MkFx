@@ -4,6 +4,8 @@
 //        [--import <picture>]...   opens with the import of these pictures into the emitter
 //   MkFx --check <file.fx>...   reads each file like the engine and prints its problems and the values out of range (exit code 1 if any)
 //   MkFx --convert <file.fx>...   writes each file again in the newest format (one that is there already stays as it is)
+//   MkFx --write effects/<name>.fx --from <text file> --project <folder> [--base <text file>] [--dry-run]   the whole new text of an effect, checked first
+//   MkFx --undo-write effects/<name>.fx --project <folder> [--dry-run]   takes the last --write back (mkcontract/Write.h)
 //   MkFx --rename <effect> <new name> --project <folder>   the .fx file and the .feedback lines that use it
 //   MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   what one burst of each effect costs, heaviest first (mkfx/Sim.h
 //        Cost); exit code 1 when one draws more than n screens (none given: only prints)
@@ -163,13 +165,14 @@ int main(int argc, char** argv) {
     bool packing = false, golden = false, update = false;
     mkfx::tool::PackOptions packOptions;
     mkfx::tool::PictureJob picture;
+    mkcontract::WriteJob write;
     mkkit::CommonArgs common; // --frames, --capture, --lang, --select, --command, --palette (mkkit/AppFrame.h)
     for (int i = 1; i < argc; ++i) {
         if (checking || converting) {
             checks.push_back(argv[i]);
             continue;
         }
-        if (common.take(i, argc, argv)) continue;
+        if (common.take(i, argc, argv) || write.take(i, argc, argv)) continue;
         if (std::strcmp(argv[i], "--project") == 0 && i + 1 < argc) project = argv[++i];
         else if (std::strcmp(argv[i], "--file") == 0 && i + 1 < argc) file = argv[++i];
         else if (std::strcmp(argv[i], "--emitter") == 0 && i + 1 < argc) emitter = argv[++i];
@@ -204,6 +207,10 @@ int main(int argc, char** argv) {
             SDL_Log("MkFx %s", MKFX_VERSION);
             return 0;
         }
+    }
+    if (write.asked()) {
+        write.project = project;
+        return mkcontract::runWrite(write, {{mkfx::kExtension}, [&](const std::string& text) { return mkfx::tool::writeFindings(project, write.file, text); }});
     }
     if (checking) return check(checks);
     if (converting) return convert(checks);

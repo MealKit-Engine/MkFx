@@ -723,6 +723,24 @@ void outOfRange() {
     for (const mkfx::Preset& preset : mkfx::presets()) CHECK(check(mkfx::write(preset.fx)).empty());
 }
 
+// What --write says about an effect's new text
+void writes() {
+    const std::string project = MKFX_TEST_SCRATCH + std::string("_write");
+    std::error_code ec;
+    std::filesystem::remove_all(mkcontract::pathOf(project), ec);
+    const auto save = [&](const char* name, const std::string& text) { return mkcontract::writeFile(mkfx::tool::effectFile(project, name), text); };
+    const std::string spark = "@format effect 2\nemitter main\n  count 3\n", child = "@format effect 2\nbase spark\nemitter main\n  count 9\n";
+    CHECK(save("spark", spark) && save("big/spark", child));
+    const auto findings = [&](const std::string& file, const std::string& text) { return mkfx::tool::writeFindings(project, file, text); };
+    CHECK(findings("effects/spark.fx", spark).empty() && findings("effects/big/spark.fx", child).empty());
+    const std::vector<mkcontract::Finding> typo = findings("effects/spark.fx", "@format effect 2\nemitter main\n  cuont 3\n");
+    CHECK(!typo.empty() && typo[0].error && typo[0].line == 3);
+    CHECK(!findings("effects/big/spark.fx", "@format effect 2\nbase gone\n").empty());
+    CHECK(!findings("effects/spark.fx", "@format effect 2\nbase big/spark\n").empty()); // each from the other
+    CHECK(!findings("spark.fx", spark).empty() && !findings("effects/a b.fx", spark).empty());
+    std::filesystem::remove_all(mkcontract::pathOf(project), ec);
+}
+
 void renames() {
     std::string text = "# effect spark\nreaction Hit\r\n  effect spark\r\n\teffect  spark \n  effect sparkle\n  sound spark\n  effect spark";
     CHECK(mkfx::renameUses(text, "spark", "big_spark") == 3);
@@ -1122,6 +1140,7 @@ int main() {
     engineParticles();
     outOfRange();
     renames();
+    writes();
     std::printf(g_failed ? "mkfx_tests: %d failed\n" : "mkfx_tests: ok\n", g_failed);
     return g_failed ? 1 : 0;
 }

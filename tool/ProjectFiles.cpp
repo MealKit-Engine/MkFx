@@ -148,4 +148,33 @@ Renamed renameEffect(const std::string& project, const std::string& from, const 
     return result;
 }
 
+std::vector<mkcontract::Finding> writeFindings(const std::string& project, const std::string& file, const std::string& text) {
+    std::vector<mkcontract::Finding> out;
+    const std::string folder = std::string(kFolder) + "/", ending = kExtension;
+    if (!file.starts_with(folder) || !file.ends_with(ending) || !validEffectName(file.substr(folder.size(), file.size() - folder.size() - ending.size())))
+        return {{true, 0, "effects are assets/" + folder + "<name>" + ending + ", a name has letters, digits, _ and - only, and / after a folder"}};
+    const std::string name = file.substr(folder.size(), file.size() - folder.size() - ending.size());
+    const FindBase saved = baseFiles(project), now = [&](const std::string& base, std::string& read) {
+        if (base != name) return saved(base, read);
+        read = text;
+        return true;
+    };
+    const auto check = [&](const std::string& effect, const std::string& of) {
+        Effect fx;
+        std::vector<Problem> problems, outOfRange;
+        const bool ok = parse(of, fx, &problems, &outOfRange, now);
+        problems.insert(problems.end(), outOfRange.begin(), outOfRange.end());
+        if (!ok && problems.empty()) problems.push_back({0, "not an effect"});
+        std::stable_sort(problems.begin(), problems.end(), [](const Problem& a, const Problem& b) { return a.line < b.line; });
+        for (const Problem& p : problems)
+            out.push_back(effect == name ? mkcontract::Finding{true, p.line, p.message} : mkcontract::Finding{true, 0, "in " + effect + ", which starts from it: " + p.message});
+    };
+    check(name, text);
+    for (const std::string& effect : projectEffectsFrom(project, name)) {
+        std::string other;
+        if (effect != name && mkcontract::readFile(effectFile(project, effect), other)) check(effect, other);
+    }
+    return out;
+}
+
 } // namespace mkfx::tool
