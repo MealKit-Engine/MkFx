@@ -1,18 +1,14 @@
 // Every tr("...")/trf("...")/trn("...") text and panel title in tool/*.cpp, and the names the library gives its fields and presets, have
-// their Korean line in tool/Strings.cpp (engine docs/TOOL_DESIGN.md section 4: every visible string goes through tr())
-#include "Strings.h"
+// their line in every strings/<code>.txt (engine docs/TOOL_DESIGN.md section 4: every visible string goes through tr())
 #include "mkfx/Effect.h"
 #include "mkfx/Presets.h"
 
 #include <mkkit/StringsTest.h>
 
 int main() {
+    mkkit::loadStrings({STRINGS_DIR});
     int missing = 0;
-    const auto need = [&](const char* text) {
-        if (mkfx::tool::hasTranslation(text)) return;
-        std::printf("  FAIL mkfx: no Korean for \"%s\"\n", text);
-        ++missing;
-    };
+    const auto need = [&](const char* text) { missing += mkkit::checkText(text, "mkfx"); };
     for (const mkfx::Field& f : mkfx::fields()) need(f.label), need(f.tooltip), need(f.group);
     for (const mkfx::Preset& p : mkfx::presets()) need(p.name);
     // What the inspector says about an emitter the graphics card can't move
@@ -32,5 +28,5 @@ int main() {
     reason([](mkfx::Effect& fx) { fx.emitters[0].prewarm = 1.0f; });
     reason([](mkfx::Effect& fx) { fx.emitters[0].light = 1.0f; });
     reason([](mkfx::Effect& fx) { fx.emitters[0].sort = mkfx::Sort::Distance; });
-    return mkkit::checkStrings(TOOL_SOURCE_DIR, &mkfx::tool::hasTranslation, 10) || missing;
+    return mkkit::checkStrings(TOOL_SOURCE_DIR, STRINGS_DIR, 10) || missing;
 }
