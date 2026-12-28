@@ -4,6 +4,8 @@
 // tests/EffectTests.cpp use it.
 #include "mkfx/Effect.h"
 
+#include <mkcontract/Write.h>
+
 #include <string>
 #include <vector>
 
@@ -37,5 +39,8 @@ struct Renamed {
 // Moves assets/effects/<from>.fx (skipped when it isn't there: an effect not saved yet) and changes the lines. All or nothing: a file that
 // can't be written puts back what was changed before it
 Renamed renameEffect(const std::string& project, const std::string& from, const std::string& to);
+
+// What is wrong with the text of an effect before --write puts it at assets/<file> (mkcontract/Write.h), also in the effects that start from it
+std::vector<mkcontract::Finding> writeFindings(const std::string& project, const std::string& file, const std::string& text);
 
 } // namespace mkfx::tool

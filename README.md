@@ -43,6 +43,8 @@ MkFx [--project <project folder>] [--file <name or path/to/assets/effects/x.fx>]
 MkFx --check <file.fx>...      # read like the engine, print problems and values out of range (what the game would clamp or can't draw), exit 1 if any (no window)
 MkFx --convert <file.fx>...    # writes format 1 files again as format 2 (no window)
 MkFx --rename <effect> <new name> --project <folder>   # the .fx file and the .feedback lines that use it, all or nothing
+MkFx --write <effects/x.fx> --from <text file> --project <folder> [--base <text file>] [--dry-run]   # no window: the whole new text of that file under assets, checked first; prints the difference, exit 1 when it brings in a mistake (MealKit-Contract docs/CONTRACT.md "Writing asset files")
+MkFx --undo-write <effects/x.fx> --project <folder> [--dry-run]   # takes back the newest --write of that file, unless it was changed since
 MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   # what one play of each effect costs, heaviest first; exit 1 over n screens
 MkFx --pack <out.png> [--columns <n>] [--cell <pixels>] [--black-is-clear] <picture>...   # frames into one flipbook (no window); says its columns and rows
 MkFx --import <picture>... --project <folder> --file <name>   # opens the window with that import (repeat --import for each frame)
