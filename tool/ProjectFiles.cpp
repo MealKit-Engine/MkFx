@@ -103,7 +103,7 @@ Renamed renameEffect(const std::string& project, const std::string& from, const 
     return result;
 }
 
-std::vector<mkcontract::Finding> writeFindings(const std::string& project, const std::string& file, const std::string& text) {
+std::vector<mkcontract::Finding> writeFindings(const std::string& project, const std::string& file, const std::string& text, bool alone) {
     std::vector<mkcontract::Finding> out;
     const std::string folder = std::string(kFolder) + "/", ending = kExtension;
     if (!file.starts_with(folder) || !file.ends_with(ending) || !validEffectName(file.substr(folder.size(), file.size() - folder.size() - ending.size())))
@@ -125,6 +125,7 @@ std::vector<mkcontract::Finding> writeFindings(const std::string& project, const
             out.push_back(effect == name ? mkcontract::Finding{true, p.line, p.message} : mkcontract::Finding{true, 0, "in " + effect + ", which starts from it: " + p.message});
     };
     check(name, text);
+    if (alone) return out;
     for (const std::string& effect : projectEffectsFrom(project, name)) {
         std::string other;
         if (effect != name && mkcontract::readFile(effectFile(project, effect), other)) check(effect, other);

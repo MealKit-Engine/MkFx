@@ -137,7 +137,7 @@ void App::buildCommands() {
          }},
         {.name = trn("Show edits in the game"), .run = [this] { m_live = !m_live; }},
         {.name = trn("Play in the game"), .chord = ImGuiMod_Ctrl | ImGuiKey_F5, .enabled = [this] { return current() && m_livePreview.report().games > 0; },
-         .run = [this] { m_livePreview.play(current()->name); }},
+         .run = [this] { m_livePreview.post("effects/play?name=" + current()->name); }},
         {.name = trn("Repeat bursts"), .chord = ImGuiKey_L, .run = [this] { m_loop = !m_loop; }},
         {.name = trn("Guides"), .run = [this] { m_guides = !m_guides; }},
         {.name = trn("Grid"), .chord = ImGuiKey_G, .run = [this] { m_grid = !m_grid; }},
@@ -514,15 +514,11 @@ void App::loadPresets() {
 // Unsaved effects go to the running games of the project, whole, so that they don't need a base that isn't saved either
 void App::updateLive() {
     if (m_userDir.empty()) return; // a --frames run stays out of running games
-    if (m_time >= m_liveCheck) {
-        m_liveCheck = m_time + 1.0;
-        m_games = m_project.empty() ? std::vector<mkcontract::live::Instance>{} : mkcontract::live::findInstances(m_project);
-    }
-    LivePreview::Texts texts;
+    mkcontract::live::Preview::Texts texts;
     if (m_live)
         for (const Doc& d : m_docs)
-            if (d.dirty()) texts.emplace(d.name, write(standalone(d.fx)));
-    m_livePreview.want(m_games, std::move(texts));
+            if (d.dirty()) texts.emplace(std::string(kFolder) + "/" + d.name + kExtension, write(standalone(d.fx)));
+    m_livePreview.want(m_project, std::move(texts));
 }
 
 std::string App::title() const {
@@ -719,10 +715,10 @@ void App::drawStatusBar() {
                            static_cast<double>(kCostDistance), static_cast<double>(kHeavyScreens));
     }
     mkkit::StatusItem live;
-    if (const LivePreview::Report r = m_livePreview.report(); r.games + r.old > 0) {
+    if (const mkcontract::live::Preview::Report r = m_livePreview.report(); r.games + r.old > 0) {
         live.text = r.games ? trf("%d game(s) connected", r.games) : std::string(tr("The game is too old for a preview"));
-        live.tooltip = !r.error.empty() ? r.error : m_live ? tr("Unsaved edits show in the running game and editor of this project.") : tr("Unsaved edits aren't shown in the game (Preview menu).");
-        if (!r.error.empty() || !r.games) live.color = mkkit::warning();
+        live.tooltip = !r.error.empty() ? r.error : r.taken ? tr("Another program shows its own unsaved version of this effect in the game.") : m_live ? tr("Unsaved edits show in the running game and editor of this project.") : tr("Unsaved edits aren't shown in the game (Preview menu).");
+        if (!r.error.empty() || r.taken || !r.games) live.color = mkkit::warning();
     }
     mkkit::statusBar({mkkit::unsavedStatus(dirty, [this] { saveAll(); }), std::move(bad),
                       {.text = d ? std::string("assets/effects/") + d->name + kExtension : std::string()}},

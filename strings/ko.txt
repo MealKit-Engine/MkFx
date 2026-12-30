@@ -258,6 +258,7 @@ There is no emitter in the clipboard. = 클립보드에 이미터가 없어요.
 %d game(s) connected = 연결된 게임 %d개
 The game is too old for a preview = 게임이 오래되어 미리보기를 못 해요
 Unsaved edits show in the running game and editor of this project. = 저장 안 한 편집이 실행 중인 게임과 에디터에 바로 보여요.
+Another program shows its own unsaved version of this effect in the game. = 다른 프로그램이 저장 안 한 자기 버전을 게임에 보여 주고 있어요.
 Unsaved edits aren't shown in the game (Preview menu). = 저장 안 한 편집은 게임에 보이지 않아요 (미리보기 메뉴).
 %d effect(s) = 이펙트 %d개
 Starts from %s = 바탕: %s
