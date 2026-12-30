@@ -154,7 +154,7 @@ if(TARGET mkrender)
 endif()
 
 # The window as approved in tests/window (MkKit cmake/Golden.cmake; approve a change with MKKIT_GOLDEN_UPDATE=1)
-if(COMMAND mkkit_golden_test)
+if(COMMAND mkkit_golden_test AND NOT CMAKE_CROSSCOMPILING) # RunGolden starts the program itself, past Wine
     mkkit_golden_test(mkfx_window_dark MkFx tests/window/dark.png ARGS --project ../golden --file torch --frames 40 --size 1200x760)
     mkkit_golden_test(mkfx_window_light MkFx tests/window/light.png ARGS --project ../golden --file sparks --frames 40 --size 1200x760 --theme light --command Assets)
     mkkit_golden_test(mkfx_window_settings MkFx tests/window/settings.png ARGS --project ../golden --file torch --frames 40 --size 1200x760 --theme contrast --text-size 125 --command Settings)
