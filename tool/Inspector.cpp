@@ -280,8 +280,20 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
         case Kind::Text: {
             std::string& v = *static_cast<std::string*>(at(e, f));
             const bool emitter = std::string_view(f.key) == "from", picture = std::string_view(f.key) == "texture", shader = std::string_view(f.key) == "shader";
+            const bool model = std::string_view(f.key) == "model" || std::string_view(f.key) == "shapeMesh";
             const float width = form::label(tr(f.label), tr(f.tooltip));
-            if (picture) ImGui::SetNextItemWidth(std::max(width - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x, 1.0f));
+            if (picture || model) {
+                const float button = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x;
+                ImGui::SetNextItemWidth(std::max(width - (picture ? button : 0.0f), 1.0f));
+                mkkit::AssetPicker& picker = picture ? m_textures : m_models;
+                picker.project = m_project;
+                changed |= mkkit::assetField("##v", v, picker);
+                if (picture) {
+                    ImGui::SameLine();
+                    if (mkkit::iconButton(kIconImport, tr("Import pictures"), {.iconFont = iconFont})) browsePictures();
+                }
+                break;
+            }
             if (ImGui::BeginCombo("##v", !v.empty() ? v.c_str() : emitter ? tr("the effect") : tr("nothing"))) {
                 if (ImGui::Selectable(emitter ? tr("the effect") : tr("nothing"), v.empty())) v.clear(), changed = true;
                 if (emitter) {
@@ -289,16 +301,12 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
                         if (other.name != e.name && ImGui::Selectable(other.name.c_str(), v == other.name)) v = other.name, changed = true;
                 } else {
                     if (ImGui::IsWindowAppearing()) {
-                        m_assetNames = shader ? shaderNames(m_project) : picture ? assetFiles(m_project, {".png"}) : assetFiles(m_project, {".glb", ".gltf"});
+                        if (shader) m_assetNames = shaderNames(m_project);
                     }
                     for (const std::string& file : m_assetNames)
                         if (ImGui::Selectable(file.c_str(), v == file)) v = file, changed = true;
                 }
                 ImGui::EndCombo();
-            }
-            if (picture) {
-                ImGui::SameLine();
-                if (mkkit::iconButton(kIconImport, tr("Import pictures"), {.iconFont = iconFont})) browsePictures();
             }
             if (emitter && sourceMissing(fx, static_cast<size_t>(m_emitter))) {
                 ImGui::PushStyleColor(ImGuiCol_Text, mkkit::warning());

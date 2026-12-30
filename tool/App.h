@@ -17,6 +17,8 @@
 
 #include <mkkit/AssetRename.h>
 #include <mkkit/ProjectIcons.h>
+#include <mkkit/AssetPicker.h>
+#include <mkkit/FileDialog.h>
 #include <mkkit/Projects.h>
 #include <mkkit/Recovery.h>
 #include <mkkit/Shell.h>
@@ -26,10 +28,8 @@
 #include <SDL3/SDL.h>
 #include <imgui.h>
 
-#include <atomic>
 #include <functional>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -48,6 +48,7 @@ public:
     // project: a MealKit project folder (has assets/); empty: the last one, else the empty state. userDir: shortcuts, last project
     void init(const std::string& project, const std::string& userDir);
     mkkit::Shell& shell() { return m_shell; }
+    void onEvent(const SDL_Event& event); // dropped files
     void select(const std::string& name); // --file: a name, "<name>.fx" or a path to one
     void selectEmitter(const std::string& name); // --emitter: of the selected effect
     void importPictures(std::vector<std::string> files); // --import: opens the dialog for the selected emitter
@@ -85,7 +86,8 @@ private:
 
     void browse();                                // the folder dialog
     void browsePictures();                        // the one for pictures, then the import dialog. For the selected emitter
-    void takePictures();
+    void takeDropped(std::vector<std::string> files);
+    void drawAssets();
     void packImport();
     void takePick(mkkit::ProjectPick pick);       // from the start screen or the project menu
     void requestProject(const std::string& folder); // asks about unsaved work first
@@ -184,10 +186,12 @@ private:
     std::vector<std::pair<std::string, Effect>> m_ownPresets; // <userDir>/presets/<name>.fx
     std::string m_offered; // the name the dialog filled in; a preset changes it only while it is untouched
 
-    // Open project folder dialog (SDL calls back on any thread)
-    std::mutex m_dialogMutex;
-    std::string m_dialogResult;
-    std::atomic<bool> m_dialogDone{false};
+    mkkit::FileDialog m_folderDialog, m_pictureDialog; // open a project; pictures to import
+
+    // Assets of the project: the panel, and the ones behind the picture and the model of an emitter
+    mkkit::Thumbnails m_thumbnails;
+    mkkit::AssetPicker m_assets, m_textures, m_models;
+    std::vector<std::string> m_dropping; // files of the drop that is coming in
 
     // Preview
     Simulation m_sim;
@@ -273,8 +277,6 @@ private:
     std::map<int, SDL_Texture*> m_discs; // by softness step * 2 + additive
     std::map<std::pair<std::string, bool>, SDL_Texture*> m_files; // pictures of assets, for the simple preview; null: can't be read
     // Pictures to import (Import.cpp)
-    std::vector<std::string> m_dialogPictures; // under m_dialogMutex
-    std::atomic<bool> m_picturesDone{false};
     bool m_importOpen = false, m_importBlack = false;
     std::vector<std::string> m_import;
     int m_importColumns = 0, m_importCell = 0;

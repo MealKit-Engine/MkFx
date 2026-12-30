@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.10.0 LANGUAGES C CXX)
+project(mkfx VERSION 0.11.0 LANGUAGES C CXX)
 
 # The library: the .fx format and the particle update, without the engine and without a window. The engine vendors it (MealKit
 # third_party/mkfx, tools/update_tool.ps1 mkfx) and gets only this; standalone the tool and the tests are built too.
@@ -151,6 +151,13 @@ add_test(NAME mkfx_tests COMMAND mkfx_tests)
 # Effects through the game's renderer against tests/golden/tests/effects/*.png. Without a graphics card (or a screen) it says SKIP and passes
 if(TARGET mkrender)
     add_test(NAME mkfx_golden COMMAND MkFx --golden --project ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden)
+endif()
+
+# The window as approved in tests/window (MkKit cmake/Golden.cmake; approve a change with MKKIT_GOLDEN_UPDATE=1)
+if(COMMAND mkkit_golden_test)
+    mkkit_golden_test(mkfx_window_dark MkFx tests/window/dark.png ARGS --project ../golden --file torch --frames 40 --size 1200x760)
+    mkkit_golden_test(mkfx_window_light MkFx tests/window/light.png ARGS --project ../golden --file sparks --frames 40 --size 1200x760 --theme light --command Assets)
+    mkkit_golden_test(mkfx_window_settings MkFx tests/window/settings.png ARGS --project ../golden --file torch --frames 40 --size 1200x760 --theme contrast --text-size 125 --command Settings)
 endif()
 
 foreach(target MkFx mkfx_strings_test mkfx_tests)

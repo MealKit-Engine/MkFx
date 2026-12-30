@@ -209,11 +209,21 @@ const wgpu::PassTimestampWrites* Device::Impl::nextPassTimestamps() {
     return &passTimestamps;
 }
 
+wgpu::Buffer Device::Impl::makeTimerReadback() const {
+    wgpu::BufferDescriptor bd;
+    bd.size = kQueriesPerFrame * 8; // whole frame section (copies are 256-byte aligned: 1 KB)
+    bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+    return device.CreateBuffer(&bd);
+}
+
 // A frame's timestamps once its readback is mapped (nanoseconds) into gpuTimes
 void Device::Impl::readTimers(TimerFrame& frame) {
     if (!frame.pending) return;
     frame.pending = false;
-    if (!wait(frame.mapped, "GPU timer readback")) return;
+    if (!wait(frame.mapped, "GPU timer readback")) { // still being mapped: a submit that uses it would be refused, with everything else in that frame
+        frame.readback = makeTimerReadback();
+        return;
+    }
     const u64* t = static_cast<const u64*>(frame.readback.GetConstMappedRange(0, kQueriesPerFrame * 8));
     auto ms = [&](u32 begin, u32 end) {
         if (frame.marks[begin] == kNoQuery || frame.marks[end] == kNoQuery) return 0.0f;
@@ -485,7 +495,7 @@ bool Device::init(const DeviceDesc& desc) {
     m->surface = m->instance.CreateSurface(&surfaceDesc);
 #elif defined(__linux__)
     const auto* xlib = static_cast<const XlibWindow*>(desc.window);
-    if (!xlib || !xlib->display) return fail("WebGPU needs an X11 window (XlibWindow)");
+    if (!xlib || !xlib->display) return fail("WebGPU needs an X11 window (XlibWindow without Wayland)");
     wgpu::SurfaceSourceXlibWindow source;
     source.display = xlib->display;
     source.window = xlib->window;
@@ -735,9 +745,7 @@ bool Device::init(const DeviceDesc& desc) {
         bd.size = static_cast<u64>(qd.count) * 8;
         bd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
         m->queryResolve = m->device.CreateBuffer(&bd);
-        bd.size = Impl::kQueriesPerFrame * 8;
-        bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst; // whole frame section (copies are 256-byte aligned: 1 KB)
-        for (Impl::TimerFrame& f : m->timerFrames) f.readback = m->device.CreateBuffer(&bd);
+        for (Impl::TimerFrame& f : m->timerFrames) f.readback = m->makeTimerReadback();
     }
     return true;
 }
@@ -767,6 +775,11 @@ void Device::resize(u32 width, u32 height) {
     m->configureSurface();
 }
 
+// No HDR output in browsers yet (a canvas can be asked for "extended" tone mapping, but not told the display's brightness)
+DisplayInfo Device::displayInfo() const { return {}; }
+bool Device::setDisplayMode(DisplayMode mode, bool) { return mode == DisplayMode::Sdr; }
+DisplayMode Device::displayMode() const { return DisplayMode::Sdr; }
+Texture Device::canvasTexture() const { return {}; }
 u32 Device::width() const { return m ? m->width : 0; }
 u32 Device::height() const { return m ? m->height : 0; }
 
@@ -1095,14 +1108,15 @@ RenderTarget Device::createRenderTarget(u32 width, u32 height, TargetKind kind) 
     wgpu::TextureDescriptor td;
     td.dimension = wgpu::TextureDimension::e2D;
     td.size = {width, height, 1};
-    td.format = kind == TargetKind::Ldr ? m->swapFormat : kHdrFormat;
+    td.format = kind == TargetKind::Ldr || kind == TargetKind::Canvas ? m->swapFormat : kHdrFormat;
     td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc;
+    if (kind == TargetKind::Ldr || kind == TargetKind::Canvas) td.usage |= wgpu::TextureUsage::CopyDst; // copyOverlay
     color.texture = m->device.CreateTexture(&td);
     color.view = color.texture.CreateView();
     Impl::TargetEntry target;
     target.width = width;
     target.height = height;
-    target.ldr = kind == TargetKind::Ldr;
+    target.ldr = kind == TargetKind::Ldr || kind == TargetKind::Canvas;
     if (kind == TargetKind::Scene) {
         td.format = kDepthFormat;
         td.usage = wgpu::TextureUsage::RenderAttachment;
@@ -1248,7 +1262,7 @@ wgpu::RenderPipeline buildPipeline(Device::Impl& m, const PipelineDesc& desc) {
         blend.alpha = blend.color;
     }
     wgpu::ColorTargetState color;
-    color.format = desc.target == Target::Overlay ? m.swapFormat : kHdrFormat;
+    color.format = desc.target == Target::Overlay || desc.target == Target::Present ? m.swapFormat : kHdrFormat;
     color.blend = desc.additiveBlend || desc.invertBlend || desc.multiplyBlend || desc.screenBlend || desc.premultipliedBlend ? &blend : nullptr;
     wgpu::FragmentState fragment;
     fragment.module = ps;
@@ -1498,6 +1512,8 @@ void CommandList::beginOverlay(const f32 clearColor[4]) {
     m->backDrawn = true;
 }
 
+void CommandList::beginPresent() {}
+
 void CommandList::beginTarget(RenderTarget target, const f32 clearColor[4], f32 clearDepth, bool /*keepDepth*/) {
     Device::Impl* m = m_device->impl();
     const Device::Impl::TargetEntry& t = m->targets[target.id - 1];
@@ -1532,6 +1548,21 @@ void CommandList::beginDepthRead(RenderTarget) {}
 void CommandList::endDepthRead(RenderTarget) {}
 void CommandList::resumeDepthRead(RenderTarget) {}
 void CommandList::copySceneColor(RenderTarget, RenderTarget) {} // no depth reads here, so water doesn't refract
+
+bool CommandList::copyOverlay(RenderTarget copy, u32 x, u32 y, u32 width, u32 height) {
+    Device::Impl* m = m_device->impl();
+#ifndef __EMSCRIPTEN__ // there the frame is a texture of our own, which can always be copied from
+    if (!m->swapCopySrc) return false;
+#endif
+    m->endPass();
+    wgpu::TexelCopyTextureInfo from, to;
+    from.texture = m->backTexture;
+    to.texture = m->textures[m->targets[copy.id - 1].texture - 1].texture;
+    from.origin = to.origin = {x, y, 0};
+    const wgpu::Extent3D size{width, height, 1};
+    m->encoder.CopyTextureToTexture(&from, &to, &size);
+    return true;
+}
 
 void CommandList::endTarget(RenderTarget) { m_device->impl()->endPass(); } // WebGPU tracks texture usage itself
 

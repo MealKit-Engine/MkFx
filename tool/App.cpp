@@ -58,6 +58,24 @@ void App::init(const std::string& project, const std::string& userDir) {
     m_picker.icon = [this](const mkcontract::ProjectInfo& p) { return m_icons.get(p); };
     m_picker.iconFont = iconFont;
     m_picker.self = "MkFx";
+    m_thumbnails.decode = [](const std::string& file, mkkit::Pixels& out) {
+        Image image;
+        std::string error;
+        if (!loadImage(file, image, error)) return false;
+        out.width = static_cast<int>(image.width), out.height = static_cast<int>(image.height);
+        out.rgba = std::move(image.rgba);
+        return true;
+    };
+    for (mkkit::AssetPicker* picker : {&m_assets, &m_textures, &m_models}) {
+        picker->iconFont = iconFont;
+        picker->thumbnail = [this](const std::string& file, ImVec2& size) {
+            return mkkit::hasExtension(file, {std::begin(kImageKinds), std::end(kImageKinds)}) ? m_thumbnails.get(file, &size) : ImTextureRef();
+        };
+    }
+    m_assets.extensions = {".png", ".glb", ".gltf", ".fx"};
+    m_textures.extensions = {".png"};
+    m_models.extensions = {".glb", ".gltf"};
+    m_assets.menu = [this](const mkkit::AssetFile& f) { m_assetRename.menuItems(m_project, f.path, iconFont); };
     m_picker.launch = [this](const std::string& name, const std::vector<std::string>& args) {
         std::string error;
         if (!mkkit::launch(args, error)) m_notices.add(trf("Cannot start %s: %s", name.c_str(), error.c_str()), true);
@@ -75,6 +93,7 @@ void App::buildCommands() {
     const auto has = [this] { return current() != nullptr; };
     const auto open = [this] { return !m_project.empty(); };
     using namespace mkkit::keys;
+    m_shell.help = {.page = "manual/sound.html", .section = "mkfx", .panels = {}, .about = "MkFx " MKFX_VERSION};
     m_shell.setup(&tr, m_userDir, iconFont, {
         {.name = trn("Open project folder"), .chord = kOpen,
          .run = [this] { browse(); },
@@ -152,6 +171,7 @@ void App::buildCommands() {
              m_distance = 6.0f;
          }},
         {.name = trn("Effects"), .run = [this] { m_shell.dock.show("Effects"); }, .section = trn("View")},
+        {.name = trn("Assets"), .run = [this] { m_shell.dock.show("Assets"); }},
         {.name = trn("Preview"), .run = [this] { m_shell.dock.show("Preview"); }},
         {.name = trn("Effect"), .run = [this] { m_shell.dock.show("Effect"); }},
         {.name = trn("Timeline"), .run = [this] { m_shell.dock.show("Timeline"); }},
@@ -166,17 +186,7 @@ void App::buildCommands() {
 
 std::string App::effectPath(const std::string& name) const { return mkcontract::joinPath(m_folder, name + kExtension); }
 
-void App::browse() {
-    m_dialogDone = false;
-    SDL_ShowOpenFolderDialog(
-        [](void* user, const char* const* list, int) {
-            App* app = static_cast<App*>(user);
-            std::lock_guard<std::mutex> lock(app->m_dialogMutex);
-            app->m_dialogResult = list && list[0] ? list[0] : "";
-            app->m_dialogDone = true;
-        },
-        this, window, m_project.empty() ? nullptr : m_project.c_str(), false);
-}
+void App::browse() { m_folderDialog.openFolder(window, m_project); }
 
 void App::takePick(mkkit::ProjectPick pick) {
     if (pick == mkkit::ProjectPick::Browse) browse();
@@ -550,15 +560,11 @@ void App::shutdown() {
 
 void App::frame(double dt) {
     if (languageOverride.empty()) mkkit::followLanguage();
-    if (m_dialogDone.exchange(false)) {
-        std::string folder;
-        {
-            std::lock_guard<std::mutex> lock(m_dialogMutex);
-            folder = m_dialogResult;
-        }
-        if (!folder.empty()) requestProject(folder);
-    }
-    takePictures();
+    if (std::string folder; m_folderDialog.take(folder)) requestProject(folder);
+    if (std::vector<std::string> files; m_pictureDialog.take(files)) importPictures(std::move(files));
+    for (mkkit::FileDialog* dialog : {&m_folderDialog, &m_pictureDialog})
+        if (const std::string why = dialog->takeProblem(); !why.empty()) m_notices.add(trf("Cannot open the file dialog: %s", why.c_str()), true);
+    m_assets.project = m_project;
     pollFiles(dt);
     m_shell.frame(
         [this](const char* query, const mkkit::Palette::Add& add) {
@@ -586,6 +592,7 @@ void App::frame(double dt) {
     drawTimeline();
     drawInspector();
     drawHistory();
+    drawAssets();
     followBases(m_docs); // an effect shows the edits of the one it starts from
     updateLive();
     drawNameDialog();
@@ -617,6 +624,7 @@ void App::layoutDocks(unsigned dockspace) {
     const ImGuiID left = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.18f, nullptr, &rest);
     const ImGuiID right = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.34f, nullptr, &rest);
     ImGui::DockBuilderDockWindow("###Effects", left);
+    ImGui::DockBuilderDockWindow("###Assets", left);
     ImGui::DockBuilderDockWindow("###History", left);
     const ImGuiID below = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Down, 0.24f, nullptr, &rest);
     ImGui::DockBuilderDockWindow("###Preview", rest);
@@ -666,12 +674,14 @@ void App::drawMenu() {
         c.menuItem("Command Palette");
         c.menuItem("Keyboard Shortcuts");
         ImGui::Separator();
-        m_shell.panelItems({"Effects", "Preview", "Timeline", "Effect", "History"});
+        m_shell.panelItems({"Effects", "Assets", "Preview", "Timeline", "Effect", "History"});
         ImGui::Separator();
         c.menuItem("Maximize Panel", m_shell.dock.maximized());
         c.menuItem("Reset layout");
+        m_shell.viewItems();
         ImGui::EndMenu();
     }
+    m_shell.helpMenu();
     if (!m_project.empty()) takePick(m_picker.menu(m_info, ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x));
     const mkkit::LanguagePick pick = mkkit::languageButton(iconFont, tr("Language"));
     if (pick != mkkit::LanguagePick::None) languageOverride.clear();
