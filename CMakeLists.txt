@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.10.0 LANGUAGES C CXX)
+project(mkfx VERSION 0.11.0 LANGUAGES C CXX)
 
 # The library: the .fx format and the particle update, without the engine and without a window. The engine vendors it (MealKit
 # third_party/mkfx, tools/update_tool.ps1 mkfx) and gets only this; standalone the tool and the tests are built too.
@@ -79,7 +79,7 @@ set(MKAUDIO_BUILD_TESTS OFF)
 set(MKAUDIO_BUILD_TOOL OFF)
 add_subdirectory(third_party/mkaudio EXCLUDE_FROM_ALL)
 
-add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Guides.cpp tool/Timeline.cpp tool/View.h tool/LivePreview.h tool/LivePreview.cpp tool/Values.h tool/Values.cpp tool/Inspector.cpp tool/Preview.cpp tool/Import.cpp tool/Strings.h
+add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Guides.cpp tool/Timeline.cpp tool/View.h tool/Values.h tool/Values.cpp tool/Inspector.cpp tool/Preview.cpp tool/Import.cpp tool/Strings.h
     tool/Images.h tool/Images.cpp tool/Model.h tool/Model.cpp tool/Reaction.h tool/Reaction.cpp tool/Sound.h tool/Sound.cpp tool/GameView.h tool/GameView.cpp
     tool/Pictures.h tool/Pictures.cpp)
 target_link_libraries(MkFx PRIVATE mkfx mkfx_imgui mkkit_sdl_app mkcontract mkcontract_client mkaudio SDL3::SDL3-static)
@@ -148,12 +148,20 @@ target_compile_definitions(mkfx_tests PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SO
     MKFX_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden" MKFX_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/test_project")
 add_test(NAME mkfx_tests COMMAND mkfx_tests)
 
+# Broken files (mkcontract/Fuzz.h, MealKit-Contract docs/CONTRACT.md "Fuzzing")
+add_executable(mkfx_fuzz tests/FuzzTests.cpp tool/Images.cpp tool/Model.cpp tool/Reaction.cpp tool/ProjectFiles.cpp)
+target_include_directories(mkfx_fuzz SYSTEM PRIVATE third_party/stb third_party/cgltf)
+target_link_libraries(mkfx_fuzz PRIVATE mkfx mkcontract mkkit_strings)
+target_include_directories(mkfx_fuzz PRIVATE tool)
+target_compile_definitions(mkfx_fuzz PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+add_test(NAME mkfx_fuzz COMMAND mkfx_fuzz WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
 # Effects through the game's renderer against tests/golden/tests/effects/*.png. Without a graphics card (or a screen) it says SKIP and passes
 if(TARGET mkrender)
     add_test(NAME mkfx_golden COMMAND MkFx --golden --project ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden)
 endif()
 
-foreach(target MkFx mkfx_strings_test mkfx_tests)
+foreach(target MkFx mkfx_strings_test mkfx_tests mkfx_fuzz)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
         target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)

@@ -56,7 +56,7 @@ float lattice(int32_t x, int32_t y, int32_t z, uint32_t what) {
 Vec3 curlNoise(Vec3 p) {
     const Vec3 f{std::floor(p.x), std::floor(p.y), std::floor(p.z)};
     const Vec3 t = p - f;
-    const auto cell = [](float v) { return static_cast<int32_t>(std::clamp(v, -1.0e9f, 1.0e9f)); };
+    const auto cell = [](float v) { return static_cast<int32_t>(v > -1.0e9f ? std::min(v, 1.0e9f) : -1.0e9f); };
     const int32_t ix = cell(f.x), iy = cell(f.y), iz = cell(f.z);
     const auto fade = [](float a) { return a * a * (3.0f - 2.0f * a); };
     const auto slope = [](float a) { return 6.0f * a * (1.0f - a); };
@@ -75,6 +75,12 @@ Vec3 curlNoise(Vec3 p) {
 }
 
 bool hasRandomTracks(const Emitter& e) { return e.gravity.random() || e.drag.random() || e.size.random() || e.color.random() || e.spin.random(); }
+
+// A file can hold any number, and one that is out of range has no conversion
+uint32_t times(uint32_t count, float by) {
+    const float n = static_cast<float>(count) * by + 0.5f;
+    return n > 0.0f ? static_cast<uint32_t>(std::min(n, static_cast<float>(kMaxGpuCount))) : 0; // 0 for nan too
+}
 
 } // namespace
 
@@ -313,7 +319,7 @@ float Simulation::share(const Instance& instance) const {
 }
 
 uint32_t Simulation::scaled(uint32_t count, const Instance& instance) const {
-    return static_cast<uint32_t>(static_cast<float>(count) * share(instance) + 0.5f);
+    return times(count, share(instance));
 }
 
 Simulation::Origin Simulation::originOf(const Instance& instance, float along) const {
@@ -352,11 +358,11 @@ void Simulation::emission(uint32_t index, float dt, bool first) {
         const auto batch = [&](double at, uint32_t count) {
             if (count && due(at)) emit(index, i, count, static_cast<float>(to - at), originOf(m_instances[index], along(at)));
         };
-        const uint32_t startCount = static_cast<uint32_t>(static_cast<float>(e.count) * amount + 0.5f);
+        const uint32_t startCount = times(e.count, amount);
         for (double begin = loop ? std::floor(std::max(from, 0.0) / round) * round : 0.0; begin <= to; begin += round) {
             batch(begin, startCount);
             for (const Burst& burst : e.bursts)
-                if (burst.at <= e.duration) batch(begin + static_cast<double>(burst.at), static_cast<uint32_t>(static_cast<float>(burst.count) * amount + 0.5f));
+                if (burst.at <= e.duration) batch(begin + static_cast<double>(burst.at), times(burst.count, amount));
             if (!loop) break;
         }
         const double t0 = std::max(from, 0.0), t1 = std::min(to, end);

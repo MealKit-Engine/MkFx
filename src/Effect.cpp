@@ -107,7 +107,7 @@ bool parseUInt(std::string_view text, uint32_t& out) {
     unsigned long long x = 0;
     const std::from_chars_result r = std::from_chars(text.data(), text.data() + text.size(), x);
     if (r.ec != std::errc{} || r.ptr != text.data() + text.size()) return false;
-    out = static_cast<uint32_t>(x);
+    out = static_cast<uint32_t>(std::min<unsigned long long>(x, UINT32_MAX));
     return true;
 }
 

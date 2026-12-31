@@ -40,7 +40,8 @@ struct Renamed {
 // Moves assets/effects/<from>.fx and changes every place that names it, all or nothing. An effect not saved yet has no file: nothing to do
 Renamed renameEffect(const std::string& project, const std::string& from, const std::string& to);
 
-// What is wrong with the text of an effect before --write puts it at assets/<file> (mkcontract/Write.h), also in the effects that start from it
-std::vector<mkcontract::Finding> writeFindings(const std::string& project, const std::string& file, const std::string& text);
+// What is wrong with the text of an effect before --write puts it at assets/<file> (mkcontract/Write.h), also in the effects that start from it.
+// alone (--check-files): not in those, they are checked too
+std::vector<mkcontract::Finding> writeFindings(const std::string& project, const std::string& file, const std::string& text, bool alone = false);
 
 } // namespace mkfx::tool
