@@ -1188,6 +1188,56 @@ void transforms() {
     CHECK(same == fx); // nothing to do with such a factor
 }
 
+// Offset, arc, shell, speed over life, orbit and radial speed
+void shapedMotion() {
+    mkfx::Effect fx;
+    mkfx::Emitter& e = fx.emitters[0];
+    e.count = 200, e.lifetime = 2.0f, e.lifetimeRandom = 0.0f, e.radius = 1.0f, e.speed = 0.0f, e.gravity = 0.0f, e.drag = 0.0f;
+    e.offset = {0.0f, 3.0f, 0.0f};
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(std::hypot(d.position.x, d.position.y - 3.0f, d.position.z) <= 1.001f);
+    e.shell = 1.0f;
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(std::fabs(std::hypot(d.position.x, d.position.y - 3.0f, d.position.z) - 1.0f) < 1e-3f);
+    // An arc: all on one side. The main direction is up, so the arc goes around it
+    e.shell = 0.0f, e.arc = 90.0f;
+    for (const mkfx::Shape shape : {mkfx::Shape::Sphere, mkfx::Shape::Ring, mkfx::Shape::Cone}) {
+        e.shape = shape;
+        mkfx::Vec3 direction, u, v;
+        mkfx::shapeAxes(e, direction, u, v);
+        const std::vector<mkfx::Drawn> part = played(fx, 0.1f, 1);
+        CHECK(part.size() == 200);
+        for (const mkfx::Drawn& d : part) {
+            const float a = d.position.x * u.x + d.position.z * u.z, b = d.position.x * v.x + d.position.z * v.z;
+            CHECK(a >= -1e-3f && b >= -1e-3f);
+        }
+    }
+    // Orbit: a quarter of a turn about the main direction keeps height and distance
+    e.shape = mkfx::Shape::Ring, e.arc = 360.0f, e.count = 1, e.orbit = mkfx::Curve(0.25f);
+    const std::vector<mkfx::Drawn> start = played(fx, 1e-4f, 1), turned = played(fx, 1.0f, 60);
+    CHECK(start.size() == 1 && turned.size() == 1);
+    CHECK(std::fabs(turned[0].position.y - 3.0f) < 1e-3f && std::fabs(std::hypot(turned[0].position.x, turned[0].position.z) - 1.0f) < 1e-3f);
+    CHECK(std::fabs(turned[0].position.x * start[0].position.x + turned[0].position.z * start[0].position.z) < 0.01f); // at a right angle to where it was
+    // Radial speed: out at 0.5 m/s; inward it stops at the middle
+    e.orbit = mkfx::Curve(0.0f), e.radial = mkfx::Curve(0.5f);
+    const std::vector<mkfx::Drawn> out = played(fx, 1.0f, 60);
+    CHECK(std::fabs(std::hypot(out[0].position.x, out[0].position.z) - 1.5f) < 0.01f);
+    e.radial = mkfx::Curve(-9.0f);
+    const std::vector<mkfx::Drawn> in = played(fx, 1.0f, 60);
+    CHECK(std::hypot(in[0].position.x, in[0].position.z) < 1e-3f);
+    // Speed over life: none of the velocity moves it
+    e.radial = mkfx::Curve(0.0f), e.shape = mkfx::Shape::Sphere, e.radius = 0.0f, e.speed = 4.0f, e.speedRandom = 0.0f, e.spread = 0.0f;
+    e.speedScale = mkfx::Curve(0.0f);
+    CHECK(std::fabs(played(fx, 1.0f, 60)[0].position.y - 3.0f) < 1e-3f);
+    e.speedScale = mkfx::Curve(0.5f);
+    CHECK(std::fabs(played(fx, 1.0f, 60)[0].position.y - 5.0f) < 0.01f);
+    // The file keeps them, and the graphics card leaves them to the processor
+    e.arc = 120.0f, e.shell = 0.5f, e.orbit = mkfx::Curve{{0.0f, 1.0f}, {1.0f, 0.0f}}, e.radial = mkfx::Curve(2.0f);
+    mkfx::Effect back;
+    std::vector<mkfx::Problem> problems, range;
+    CHECK(mkfx::parse(mkfx::write(fx), back, &problems, &range) && problems.empty() && range.empty() && back == fx);
+    e.gpu = mkfx::YesNo::Yes;
+    CHECK(mkfx::gpuProblem(fx, 0));
+}
+
 int main() {
     editNames();
     oldFiles();
@@ -1221,6 +1271,7 @@ int main() {
     writes();
     library();
     transforms();
+    shapedMotion();
     std::printf(g_failed ? "mkfx_tests: %d failed\n" : "mkfx_tests: ok\n", g_failed);
     return g_failed ? 1 : 0;
 }

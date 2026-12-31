@@ -69,6 +69,7 @@ emitter ring
   radius 0
   speed 0
   gravity 0
+  offset 0 0.6 0
   texture textures/mkfx/ring.png
   size 0 0.2, 1 1.6 out
   color 0 #FFFFFFC0, 1 #FFFFFF00
@@ -312,6 +313,7 @@ emitter drops
   lifetimeRandom 0.1
   shape box
   shapeSize 10 0.2 10
+  offset 0 6 0
   direction 0 -1 0
   spread 0
   speed 11
@@ -337,6 +339,7 @@ emitter flakes
   lifetimeRandom 0.2
   shape box
   shapeSize 10 0.2 10
+  offset 0 4 0
   direction 0 -1 0
   spread 0.2
   speed 0.7
@@ -477,6 +480,7 @@ emitter core
   loop yes
   prewarm 1
   lifetime 1
+  offset 0 1.1 0
   radius 0.05
   speed 0
   gravity 0
@@ -497,15 +501,14 @@ emitter swirl
   radius 1
   direction 0 0 1
   spread 0
+  offset 0 1.1 0
   speed 0.1
   gravity 0
-  drag 1.2
-  vortex 9
-  attract 3
-  draw stretched
-  stretch 0.08
-  texture textures/mkfx/spark.png
-  size 0 0.02, 0.3 0.09, 1 0.02
+  drag 0
+  orbit 0.7
+  radial -0.55
+  texture textures/mkfx/glow.png
+  size 0 0.06, 0.3 0.22, 1 0.05
   color 0 #60D0FF00, 0.2 #80C0FF, 1 #A040FF00
 )"},
         {"teleport", trn("Teleport"), R"(@format effect 2
@@ -556,7 +559,7 @@ emitter wisps
   speed 0.9
   speedRandom 0.4
   gravity -0.3
-  vortex 2
+  orbit 0.4
   noise 1
   texture textures/mkfx/soft.png
   size 0 0.05, 0.3 0.22, 1 0

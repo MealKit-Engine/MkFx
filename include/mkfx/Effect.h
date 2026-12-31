@@ -143,9 +143,15 @@ struct Emitter {
     std::string shapeMesh;            // Mesh: a model's file (Simulation::setMeshes)
     Vec3 direction{0.0f, 1.0f, 0.0f};
     float spread = 0.6f;
+    Vec3 offset;          // of this emitter's place from the effect's (m), turning with it
+    float arc = 360.0f;   // degrees around `direction` that particles start in (sphere, cone, ring)
+    float shell = 0.0f;   // 0: anywhere inside the sphere or the cone's disc, 1: only on its surface or rim
     // Motion
     float speed = 4.0f;
     float speedRandom = 0.5f;
+    Curve speedScale{1.0f}; // over the particle's life: the share of its velocity that moves it
+    Curve orbit{0.0f};      // turns per second around the emitter's axis (`direction`)
+    Curve radial{0.0f};     // m/s away from the emitter's place (below 0: toward it)
     Curve gravity{6.0f};
     Curve drag{2.0f};
     Space space = Space::World;
