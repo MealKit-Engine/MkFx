@@ -74,8 +74,18 @@ Vec3 curlNoise(Vec3 p) {
     return {gradient[2].y - gradient[1].z, gradient[0].z - gradient[2].x, gradient[1].x - gradient[0].y};
 }
 
+bool bySpeed(const Emitter& e) {
+    static const Emitter plain;
+    return !(e.sizeBySpeed == plain.sizeBySpeed) || !(e.colorBySpeed == plain.colorBySpeed);
+}
+
+Color times(Color a, Color b) {
+    const auto ch = [](uint8_t x, uint8_t y) { return static_cast<uint8_t>((static_cast<uint32_t>(x) * y + 127u) / 255u); };
+    return Color::rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()));
+}
+
 bool hasRandomTracks(const Emitter& e) {
-    return e.gravity.random() || e.drag.random() || e.size.random() || e.color.random() || e.spin.random() || e.speedScale.random() || e.orbit.random() || e.radial.random();
+    return e.gravity.random() || e.drag.random() || e.size.random() || e.color.random() || e.spin.random() || e.speedScale.random() || e.orbit.random() || e.radial.random() || e.sizeBySpeed.random() || e.colorBySpeed.random();
 }
 
 // An angle of the whole circle brought into the first `arc` degrees of it, evenly. a, b: a point of the circle's plane
@@ -549,7 +559,7 @@ void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float la
         }
         p.lifetime = std::max(0.01f, e.lifetime * (1.0f - std::clamp(e.lifetimeRandom, 0.0f, 1.0f) * m_rng.next01()));
         p.rotation = m_rng.range(0.0f, kTwoPi);
-        if (e.upright == YesNo::Yes) p.rotation = 0.0f; // the number is drawn either way: the others stay what they are
+        if (e.upright == YesNo::Yes) p.rotation = e.angle * (kTwoPi / 360.0f); // the number is drawn either way: the others stay what they are
         p.turn = (m_rng.next() & 1) ? 1.0f : -1.0f;
         if (seeded) p.seed = m_rng.next(); // only then: an effect without "a | b" keeps the numbers it had in format 1
         p.instance = index;
@@ -850,6 +860,11 @@ uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3
         d.position = e.space == Space::Local ? worldPosition(p) : p.position;
         d.size = valueOf(e.size, p, life, kMixSize);
         d.color = valueOf(e.color, p, life, kMixColor);
+        if (bySpeed(e)) {
+            const float fast = std::clamp(length(worldVelocity(p) * valueOf(e.speedScale, p, life, kMixSpeed)) / std::max(e.speedRange, 0.001f), 0.0f, 1.0f);
+            d.size *= valueOf(e.sizeBySpeed, p, fast, kMixSize);
+            d.color = times(d.color, valueOf(e.colorBySpeed, p, fast, kMixColor));
+        }
         d.rotation = p.rotation;
         d.softness = e.softness;
         d.softDepth = e.softDepth;
