@@ -1,4 +1,5 @@
 #include "mkrender/Renderer.h"
+#include "mkrender/Sky.h"
 
 #include "mkrender/DrawList.h"
 #include "mkrender/LightCluster.h"
@@ -58,9 +59,14 @@
 #include "g_PostVS.h"
 #include "g_SsaoAoPS.h"
 #include "g_SsaoBlurPS.h"
+#ifndef MKRHI_BACKEND_WEBGPU
+#include "g_AutoExposureCS.h"
+#endif
 #include "g_DofCocPS.h"
 #include "g_FogApplyPS.h"
 #include "g_ProbeGiCS.h"
+#include "g_ProbeDepthPS.h"
+#include "g_ProbeDepthVS.h"
 #include "g_FogCS.h"
 #include "g_FogVS.h"
 #include "g_MotionBlurPS.h"
@@ -68,6 +74,7 @@
 #include "g_DofGatherPS.h"
 #include "g_DofVS.h"
 #include "g_TaaResolvePS.h"
+#include "g_TaaUpscalePS.h"
 #include "g_TaaVS.h"
 #include "g_TaaVelocityPS.h"
 #include "g_SsaoGtaoPS.h"
@@ -102,12 +109,13 @@ struct FrameConstants {
     f32 wind[4];      // horizontal direction x, z, strength, view time
     u32 style[4];     // toon ramp texture (bindless), hatch spacing (float bits), hatch strength, hatch threshold (0 strength = off)
     f32 invViewProj[16]; // skybox: screen → world direction
-    u32 env[4];          // sky cube, reflection cube (g_cubes index), reflection mip count, present (1)
+    u32 env[4];          // sky cube, reflection cube (g_cubes index), reflection mip count, present (1 sky HDRI, 2 procedural sky)
     f32 envParams[4];    // intensity, cos(rotation), sin(rotation), 0
     f32 sh[9][4];        // ambient SH (rgb, 0)
-    u32 probes[4];       // 0, reflection probe count, 0, 0 (the CPU picks a probe per instance: drawInstances)
+    u32 probes[4];       // blend table ring offset + 1 (0 = one probe per instance, picked on the CPU: drawInstances), reflection probe count,
+                         // texture gradient scale (float bits, 0 = 1: finer mips while upscaling), blend distance (float bits)
     u32 lights[4];       // point light table ring offset, count, local shadow table ring offset, local shadow atlas texture (bindless, 0 = none) (light table: 64 bytes per light: position xyz, range, color rgb, cookie texture, direction xyz, cone, shadow slot, 3 spare; shadow table: 96 bytes per tile)
-    f32 shadowViewProj[kMaxShadowCascades][16]; // per cascade world → shadow clip (row-major)
+    f32 shadowViewProj[2][16]; // cascades 0 and 1: world → shadow clip (row-major); 2 and 3 are at the end (shadowViewProjFar)
     f32 shadowForward[4]; // camera forward direction xyz (cascade selection: forward distance), 0
     f32 shadowSplits[4];  // cascade 0 end distance, last cascade end distance, world size of cascade 0/1 texels (normal offset)
     u32 shadow[4];        // shadow map texture (bindless), cascade count (0 = no shadows), size of one cascade, tan of the sun's angular radius (float bits, 0 = plain filter)
@@ -122,10 +130,15 @@ struct FrameConstants {
     f32 shadowOrigin[4];  // the camera the sun shadow cascades were planned for (cascade selection: forward distance from here), 0. The probe faces use the main view's
     u32 water[4];         // water ripple table ring offset, count, water area table ring offset, count
     f32 waterView[4];     // the view's viewport in scene target pixels x, y, width, height (water refraction)
-    u32 water2[4];        // planar reflection texture (bindless index + 1, 0 = none), 0, 0, 0
+    u32 water2[4];        // planar reflection texture (bindless index + 1, 0 = none), physically based shading (setPhysicalShading), 0, 0
     f32 waterPlane[4];    // planar reflection: mirror height, 1 in the mirrored pass (pixels below the height are dropped), 0, 0
+    // Appended so that the offsets above stay
+    f32 shadowViewProjFar[2][16]; // cascades 2 and 3
+    f32 shadowFar[4];             // cascade 1 and 2 end distances (3 and 4 cascades), world size of a cascade 2/3 texel
+    f32 shadowFilter[4];          // cascade blend fraction, smooth filter (1), 0, 0
+    f32 sky[4];                   // procedural sky: haze, cos(sun disk radius) (2 = no disk), disk brightness, intensity
 };
-static_assert(sizeof(FrameConstants) == 880);
+static_assert(sizeof(FrameConstants) == 1056 && offsetof(FrameConstants, sky) == 1040 && offsetof(FrameConstants, shadowViewProjFar) == 880 && offsetof(FrameConstants, shadowFar) == 1008);
 static_assert(offsetof(FrameConstants, lights) == 480 && offsetof(FrameConstants, depthParams) == 672); // GpuParticles.hlsl reads them by offset
 
 // Push constants of shaders/LightCull.hlsl (CullPush)
@@ -181,7 +194,7 @@ void invert(const f32 m[16], f32 out[16]) {
     for (int i = 0; i < 16; ++i) out[i] = inv[i] / det;
 }
 
-// shaders/Forward.hlsl Material (208 bytes)
+// shaders/Forward.hlsl Material (224 bytes)
 struct MaterialGpu {
     f32 baseColor[4];
     f32 emissive[3];
@@ -200,8 +213,10 @@ struct MaterialGpu {
     f32 subsurfaceTint[3];                 // kMaterialSubsurface
     f32 subsurfaceWrap;
     f32 surfaceParams[kSurfaceParamFloats]; // setMaterialSurfaceParams
+    u32 occlusionTexture;                  // physically based shading only
+    f32 occlusionStrength, clearcoat, clearcoatRoughness;
 };
-static_assert(sizeof(MaterialGpu) == 208);
+static_assert(sizeof(MaterialGpu) == 224);
 
 // Pixel shader variants (LightingModel order, mkrender_shader LIGHTING_MODEL=n in CMakeLists.txt)
 const mkrhi::ShaderCode kLightingPS[kLightingModelCount] = {
@@ -353,6 +368,16 @@ struct ContactPush {
 };
 static_assert(sizeof(ContactPush) == 48);
 
+// shaders/AutoExposure.hlsl AutoExposurePush
+struct AutoExposurePush {
+    u32 source = 0, outBuffer = 0, offset = 0, reset = 0;
+    f32 region[4] = {};
+    f32 minEv = 0.0f, maxEv = 0.0f, blendBright = 0.0f, blendDark = 0.0f, low = 0.0f, high = 0.0f, pad = 0.0f;
+};
+static_assert(sizeof(AutoExposurePush) <= mkrhi::Device::kPushConstantBytes);
+constexpr u32 kPostAutoExposure = 32u;     // Post.hlsl
+constexpr u32 kAutoExposureBytes = 16;     // per view in autoExposureBuffer
+
 // shaders/Taa.hlsl TaaPush (push constants, 64 bytes)
 struct TaaPush {
     u32 ring = 0;
@@ -397,16 +422,19 @@ struct GpuPush {
 constexpr u32 kGpuParticleBytes = 48;
 constexpr u32 kFogAtlasWidth = 160 * 8, kFogAtlasHeight = 90 * 4;
 
-// shaders/ProbeGi.hlsl GiPush (push constants, 20 bytes). The probe volume is a fixed 8 x 4 x 8 grid of ambient cubes (6 float4 each), refreshed from 32 x 32 face renders
+// shaders/ProbeGi.hlsl GiPush (push constants, 24 bytes). The probe volume is a fixed 8 x 4 x 8 grid of ambient cubes (6 float4 each), refreshed from 32 x 32 face renders
 constexpr u32 kGiDimX = 8, kGiDimY = 4, kGiDimZ = 8, kGiFaceSize = 32;
+// Per probe: 6 float4 of irradiance (all probes first), then 6 x 8 x 8 distance tiles (mean, mean square)
+constexpr u64 kGiProbeBytes = 96 + 6 * 8 * 8 * 8;
 struct GiPush {
     u32 ring = 0;      // g_ring index
     u32 table = 0;     // byte offset in the upload ring of the table: per probe of this frame 8 words (probe index, six face textures, 0)
     u32 outBuffer = 0; // g_rwBuffers index of the probe buffer
     f32 blend = 1.0f;  // weight of the new value
     u32 size = kGiFaceSize;
+    f32 maxDistance = 1.0f; // longer rays (and the sky) are stored as this
 };
-static_assert(sizeof(GiPush) == 20);
+static_assert(sizeof(GiPush) == 24);
 // shaders/Ssr.hlsl SsrPush (push constants, 64 bytes)
 struct SsrPush {
     u32 ring = 0;
@@ -438,6 +466,19 @@ struct MbPush {
     f32 pad1[4] = {};
 };
 static_assert(sizeof(MbPush) == 64);
+
+// A unit vector as two 16-bit snorm values (octahedral), Forward.hlsl unpackLightAxis
+u32 packLightAxis(Vec3 v) {
+    const f32 sum = std::abs(v.x) + std::abs(v.y) + std::abs(v.z);
+    f32 x = v.x / sum, y = v.y / sum;
+    if (v.z < 0.0f) {
+        const f32 ox = x;
+        x = (1.0f - std::abs(y)) * (ox >= 0.0f ? 1.0f : -1.0f);
+        y = (1.0f - std::abs(ox)) * (y >= 0.0f ? 1.0f : -1.0f);
+    }
+    const auto snorm = [](f32 a) { return static_cast<u32>(static_cast<u16>(static_cast<i32>(std::lround(std::clamp(a, -1.0f, 1.0f) * 32767.0f)))); };
+    return snorm(x) | snorm(y) << 16;
+}
 
 // Halton sequence (radical inverse in the given base), the sub-pixel jitter of the TAA
 static f32 halton(u32 index, u32 base) {
@@ -473,7 +514,7 @@ u16 toHalf(f32 v) { // 0 < v < 65504, normal values only
     return static_cast<u16>(std::clamp(exponent + 14, 1, 30) << 10 | static_cast<int>((fraction * 2.0f - 1.0f) * 1024.0f));
 }
 f32 srgbEncode(f32 v) { return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f; }
-constexpr u32 kPostToneMap = 1u, kPostFxaa = 2u, kPostDither = 4u, kPostSharpen = 8u, kPostPunchy = 16u; // Post.hlsl kPost*
+constexpr u32 kPostToneMap = 1u, kPostFxaa = 2u, kPostDither = 4u, kPostSharpen = 8u, kPostPunchy = 16u, kPostEdgeUpscale = 64u; // Post.hlsl kPost*
 constexpr u32 kLutWidth = kLutSize * kLutSize; // 32³ as a horizontal strip 1024 × 32 (32 cells per blue slice)
 
 // Color blindness correction (Fidaner-style daltonize): simulates the colors that person sees from linear RGB with Machado 2009 (severity 1.0),
@@ -637,6 +678,10 @@ struct Renderer::Impl {
     f32 giStrength = 1.0f, giBlend = 0.2f;
     mkrhi::Buffer giBuffer;
     mkrhi::RenderTarget giFaces[kGiMaxPerFrame * 6]; // six faces for each probe slot of a frame (created when a slot is first used)
+    mkrhi::RenderTarget giDistances[kGiMaxPerFrame * 6]; // each face's distances from its probe (ProbeDepth.hlsl)
+    mkrhi::RenderTarget probeDistance;                   // drawToTarget of a probe face: where its distances go
+    mkrhi::Pipeline probeDepth;
+    mkrhi::PipelineDesc probeDepthDesc;
     u64 giHash = 0;      // what the probe renders see (instances, lights, sky), to stop refreshing a still scene
     u32 giStable = 0;    // frames the hash has stayed the same
     FrameConstants mainShadowFc{}; // the main view's sun shadow fields of this frame, which the probe faces read (the map is still valid in beginOverlay)
@@ -657,8 +702,10 @@ struct Renderer::Impl {
     mkrhi::PipelineDesc mbDesc;
     mkrhi::Pipeline dofCoc, dofGather; // shaders/Dof.hlsl
     mkrhi::PipelineDesc dofCocDesc, dofGatherDesc;
-    mkrhi::Pipeline taaVelocity, taaResolve; // shaders/Taa.hlsl
-    mkrhi::PipelineDesc taaVelocityDesc, taaResolveDesc;
+    mkrhi::Pipeline taaVelocity, taaResolve, taaUpscale; // shaders/Taa.hlsl
+    mkrhi::PipelineDesc taaVelocityDesc, taaResolveDesc, taaUpscaleDesc;
+    bool temporalResolved = false; // this view: the temporal upscaler wrote the display at output resolution
+    f32 probeBlend = 0.0f;         // setProbeBlend
     mkrhi::Pipeline ssaoGtao;
     mkrhi::PipelineDesc ssaoGtaoDesc;
     mkrhi::Pipeline ssaoAo, ssaoBlur, ssaoComposite; // shaders/Ssao.hlsl (the first two draw into half resolution targets, the last multiplies into the scene)
@@ -703,7 +750,7 @@ struct Renderer::Impl {
     void dispatchLightCull();
     std::vector<u8> instancePicks;         // drawInstances work buffer (kInstancePickBytes per instance)
 
-    // Sun shadows: one depth atlas with the cascades side by side (cascade i at x = i × size)
+    // Sun shadows: one depth atlas, two cascades per row (cascade i at x = (i % 2) × size, y = (i / 2) × size)
     ShadowSettings shadowSettings;
     mkrhi::RenderTarget shadowTarget;
     u32 shadowTargetSize = 0, shadowTargetCascades = 0;
@@ -796,6 +843,13 @@ struct Renderer::Impl {
         PostChain chain;
     };
     std::vector<Offscreen> offscreen; // by RenderTarget::id
+    // Automatic exposure (PostParams::autoExposure): each view's value lives in the buffer, written by a compute pass, read by the uber pass
+    mkrhi::Pipeline autoExposureCs;
+    mkrhi::Buffer autoExposureBuffer;
+    u64 exposureFrame[kMaxViews] = {}; // frameSerial the view was last metered in (another one than the previous frame: start over)
+    f32 exposureTime[kMaxViews] = {};  // FrameParams::time then
+    bool autoExposureOn = false;       // runPost: the main chain's view being sent to post has a value
+    void meterExposure(const PostParams& post, const f32 rect[4], f32 scale);
     mkrhi::Pipeline bloomDown, bloomUp, uber;
     mkrhi::PipelineDesc bloomDownDesc, bloomUpDesc, uberDesc;
     PostOptions postOptions;
@@ -847,6 +901,7 @@ struct Renderer::Impl {
     struct ViewHistory {          // what a view keeps from its last frame (split screen: every view its own)
         u32 frame = 0;
         bool valid = false;
+        f32 layout = 1.0f; // the scale the TAA history was written at: another one starts over
         Mat4 prevVP;              // unjittered
         mkrhi::RenderTarget out[2];
         u32 write = 0;            // the out index written this frame (the other holds the history)
@@ -870,6 +925,7 @@ struct Renderer::Impl {
     f32 shaftIntensity = 0.5f, shaftLength = 0.8f;
     mkrhi::RenderTarget shaftTarget; // quarter resolution of the main chain (created on first use, destroyed with the chain)
     u32 shaftSize[2] = {};
+    bool physicalShading = false; // setPhysicalShading
     bool edge = false; // setEdgeOutline: the scene pass keeps its depth for the edge pass
     f32 edgeWidth = 1.0f, edgeThreshold = 0.5f, edgeOpacity = 1.0f;
     Vec3 edgeColor{0.02f, 0.02f, 0.03f};
@@ -877,7 +933,7 @@ struct Renderer::Impl {
     f32 contactLength = 0.6f, contactStrength = 0.7f, contactThickness = 0.4f;
     u32 contactSteps = 12;
     bool waterMaterials = false; // a kMaterialWater material exists: the scene pass keeps its depth for the water's depth color and foam
-    bool keepDepth() const { return waterMaterials || softParticles || gpuParticlesAlive || decals || ssao || shafts || edge || contact || taa || dof || motionBlur || volFog || ssr; }
+    bool keepDepth() const { return waterMaterials || softParticles || gpuParticlesAlive || decals || ssao || shafts || edge || contact || taa || resolution.upscaler == Upscaler::Temporal || dof || motionBlur || volFog || ssr; }
     mkrhi::RenderTarget depthTarget{}; // the bound scene target when its depth is kept (invalid otherwise)
     f32 depthViewport[4] = {};         // its viewport in target pixels (x, y, width, height)
     f32 sceneClear[4] = {};
@@ -949,6 +1005,7 @@ struct Renderer::Impl {
     u64 gpuFrame = 0; // frames begun, so an emitter of GPU particles steps once in each
     bool uploadOverflowWarned = false;
     RenderStats stats;
+    Mat4 viewProj{};
     Frustum frustum;
     Vec3 cameraPos; // this frame's (beginFrame)
     Vec3 cameraForward{0.0f, 0.0f, 1.0f};
@@ -1020,6 +1077,7 @@ struct Renderer::Impl {
             {"Fog.hlsl", &fogApply, &fogApplyDesc, "VSMain", "PSApply", ""},
             {"MotionBlur.hlsl", &mbPipe, &mbDesc, "VSMain", "PSBlur", ""},
             {"Dof.hlsl", &dofCoc, &dofCocDesc, "VSMain", "PSCoc", ""},
+            {"ProbeDepth.hlsl", &probeDepth, &probeDepthDesc, "VSMain", "PSMain", ""},
             {"Dof.hlsl", &dofGather, &dofGatherDesc, "VSMain", "PSGather", ""},
             {"Taa.hlsl", &taaVelocity, &taaVelocityDesc, "VSMain", "PSVelocity", ""},
             {"Forward.hlsl", &velObj, &velObjDesc, "VSVelocity", "PSVelocityObj", ""},
@@ -1028,6 +1086,7 @@ struct Renderer::Impl {
             {"Ssr.hlsl", &ssrMarch, &ssrMarchDesc, "VSMain", "PSMarch", ""},
             {"Ssr.hlsl", &ssrComposite, &ssrCompositeDesc, "VSMain", "PSComposite", ""},
             {"Taa.hlsl", &taaResolve, &taaResolveDesc, "VSMain", "PSResolve", ""},
+            {"Taa.hlsl", &taaUpscale, &taaUpscaleDesc, "VSMain", "PSUpscale", ""},
             {"Ssao.hlsl", &ssaoBlur, &ssaoBlurDesc, "VSMain", "PSBlur", ""},
             {"Ssao.hlsl", &ssaoComposite, &ssaoCompositeDesc, "VSMain", "PSComposite", ""},
             {"Shafts.hlsl", &shaftMarch, &shaftMarchDesc, "VSMain", "PSMarch", ""},
@@ -1220,6 +1279,9 @@ bool Renderer::init(const RendererDesc& desc) {
     deviceDesc.pipelineCache = desc.pipelineCache;
     if (!m->device.init(deviceDesc)) return false;
     m->cullPipeline = m->device.createComputePipeline({{g_LightCullCS, sizeof(g_LightCullCS)}}); // empty where compute is not available
+#ifndef MKRHI_BACKEND_WEBGPU // its three storage buffer slots are taken (light clusters, probe volume)
+    m->autoExposureCs = m->device.createComputePipeline({{g_AutoExposureCS, sizeof(g_AutoExposureCS)}});
+#endif
 
     // Style presets: all three lighting models + the outline pipeline are built here (once during loading, so no unseen combination appears during play)
     mkrhi::PipelineDesc forward;
@@ -1410,6 +1472,11 @@ bool Renderer::init(const RendererDesc& desc) {
     ao.ps = {g_DofGatherPS, sizeof(g_DofGatherPS)};
     m->dofGatherDesc = ao;
     m->dofCoc = m->device.createPipeline(m->dofCocDesc);
+    ao = m->ssaoAoDesc; // probe GI: the faces' depth as distances, one fullscreen draw into an HDR target
+    ao.vs = {g_ProbeDepthVS, sizeof(g_ProbeDepthVS)};
+    ao.ps = {g_ProbeDepthPS, sizeof(g_ProbeDepthPS)};
+    m->probeDepthDesc = ao;
+    m->probeDepth = m->device.createPipeline(m->probeDepthDesc);
     m->dofGather = m->device.createPipeline(m->dofGatherDesc);
     ao = m->ssaoAoDesc; // TAA: two fullscreen draws into HDR targets
     ao.vs = {g_TaaVS, sizeof(g_TaaVS)};
@@ -1417,6 +1484,8 @@ bool Renderer::init(const RendererDesc& desc) {
     m->taaVelocityDesc = ao;
     ao.ps = {g_TaaResolvePS, sizeof(g_TaaResolvePS)};
     m->taaResolveDesc = ao;
+    ao.ps = {g_TaaUpscalePS, sizeof(g_TaaUpscalePS)};
+    m->taaUpscaleDesc = ao;
     m->taaVelocity = m->device.createPipeline(m->taaVelocityDesc);
     m->velObjDesc = m->ssaoAoDesc; // moving instances into the velocity target: the scene's vertex layout, no depth (PSVelocityObj tests against the scene depth itself)
     m->velObjDesc.vs = {g_VelocityVS, sizeof(g_VelocityVS)};
@@ -1444,6 +1513,7 @@ bool Renderer::init(const RendererDesc& desc) {
     m->ssrCompositeDesc = ao;
     m->ssrComposite = m->device.createPipeline(m->ssrCompositeDesc);
     m->taaResolve = m->device.createPipeline(m->taaResolveDesc);
+    m->taaUpscale = m->device.createPipeline(m->taaUpscaleDesc);
     ao = m->ssaoAoDesc; // the half resolution march draws into an HDR target like the AO
     ao.vs = {g_ContactShadowsVS, sizeof(g_ContactShadowsVS)};
     ao.ps = {g_ContactShadowsHalfPS, sizeof(g_ContactShadowsHalfPS)};
@@ -1491,6 +1561,8 @@ void Renderer::setShadows(const ShadowSettings& shadows) {
     if (!m) return;
     m->shadowSettings = shadows;
     m->shadowSettings.cascades = std::clamp<u32>(shadows.cascades, 1, kMaxShadowCascades);
+    m->shadowSettings.cascadeBlend = std::clamp(shadows.cascadeBlend, 0.0f, 0.5f);
+    m->shadowSettings.splitLambda = std::clamp(shadows.splitLambda, 0.0f, 1.0f);
     m->shadowSettings.size = std::clamp<u32>(shadows.size, 512, 4096);
     m->shadowSettings.distance = std::max(shadows.distance, 1.0f);
 }
@@ -1526,6 +1598,9 @@ void Renderer::setLightingModel(LightingModel model) {
     if (m && static_cast<u32>(model) < kLightingModelCount) m->lighting = model;
 }
 
+void Renderer::setPhysicalShading(bool enabled) {
+    if (m) m->physicalShading = enabled;
+}
 LightingModel Renderer::lightingModel() const { return m ? m->lighting : LightingModel::Pbr; }
 
 void Renderer::setToonRamp(const Image* ramp) {
@@ -1590,6 +1665,10 @@ MaterialGpu toGpu(const MaterialData& d) {
     g.glowFlicker = d.glowFlicker;
     std::memcpy(g.subsurfaceTint, d.subsurfaceTint, sizeof(g.subsurfaceTint));
     g.subsurfaceWrap = d.subsurfaceWrap;
+    g.occlusionTexture = d.occlusionTexture;
+    g.occlusionStrength = d.occlusionStrength;
+    g.clearcoat = d.clearcoat;
+    g.clearcoatRoughness = d.clearcoatRoughness;
     if (d.features & kMaterialWater) { // water reuses the style slots (Forward.hlsl waterShade); the features that read them are off
         std::memcpy(g.outlineColor, d.waterDeepColor, sizeof(g.outlineColor));
         g.outlineWidth = d.waterDepth;
@@ -1912,6 +1991,7 @@ void Renderer::beginView(const FrameParams& p) {
     m->sceneParams.lights = nullptr;
 
     m->frustum = Frustum::fromViewProj(p.viewProj);
+    m->viewProj = p.viewProj;
     m->cameraPos = p.cameraPos;
     m->cameraForward = p.cameraForward;
 }
@@ -1951,6 +2031,8 @@ void Renderer::Impl::applyQuality() {
     ssaoGtaoOn = false;
     shadowSettings.sunSoftness = 0.0f;
     if (quality == 0) {
+        shadowSettings.cascadeBlend = 0.0f;
+        shadowSettings.smoothFilter = false;
         taa = ssao = contact = shafts = false;
         shadowSettings.localSlots = 0;
         shadowSettings.size = std::max<u32>(512, shadowSettings.size / 2);
@@ -1967,7 +2049,7 @@ void Renderer::Impl::restoreQuality() {
 
 void Renderer::Impl::ensureGi() {
     if (!giCs) return;
-    if (!giBuffer) giBuffer = device.createStorageBuffer(static_cast<u64>(kGiDimX) * kGiDimY * kGiDimZ * 96);
+    if (!giBuffer) giBuffer = device.createStorageBuffer(static_cast<u64>(kGiDimX) * kGiDimY * kGiDimZ * kGiProbeBytes);
 }
 
 void Renderer::setProbeGi(bool enabled, Vec3 center, Vec3 halfExtent, u32 probesPerFrame, f32 intensity, f32 blend) {
@@ -1980,6 +2062,8 @@ void Renderer::setProbeGi(bool enabled, Vec3 center, Vec3 halfExtent, u32 probes
     m->giBlend = std::clamp(blend, 0.02f, 1.0f);
     if (m->giOn && !m->inFrame) m->ensureGi();
 }
+
+bool Renderer::autoExposureSupported() const { return m && m->autoExposureCs; }
 
 bool Renderer::probeGiSupported() const { return softParticlesSupported() && m && m->giCs; }
 
@@ -2009,6 +2093,10 @@ void Renderer::updateProbeGi() {
         if (!bucket.empty()) mix(bucket.data(), bucket.size() * sizeof(InstanceData));
     if (!m->frameLights.empty()) mix(m->frameLights.data(), m->frameLights.size() * sizeof(PointLight));
     mix(&m->sceneParams.sunDirection, sizeof(Vec3)), mix(&m->sceneParams.sunColor, sizeof(Vec3)), mix(&m->sceneParams.skyColor, sizeof(Vec3));
+    if (const ProceduralSky& s = m->sceneParams.proceduralSky; s.enabled) {
+        const f32 values[4] = {s.intensity, s.haze, m->sceneParams.groundColor.x + m->sceneParams.groundColor.y * 2.0f + m->sceneParams.groundColor.z * 4.0f, 1.0f};
+        mix(values, sizeof(values));
+    }
     mix(&m->giCenter, sizeof(Vec3)), mix(&m->giExtent, sizeof(Vec3)), mix(&m->giStrength, sizeof(f32));
     m->giStable = hash == m->giHash ? m->giStable + 1 : 0;
     m->giHash = hash;
@@ -2017,7 +2105,7 @@ void Renderer::updateProbeGi() {
     const bool wasOn = m->giOn;
     mkrhi::CommandList& cmd = m->device.cmd();
     const Vec3 spacing{m->giExtent.x * 2.0f / kGiDimX, m->giExtent.y * 2.0f / kGiDimY, m->giExtent.z * 2.0f / kGiDimZ};
-    u32 table[kGiMaxPerFrame][8] = {};
+    u32 table[kGiMaxPerFrame][16] = {};
     const u32 slots = m->giPerFrame;
     for (u32 n = 0; n < slots; ++n) {
         const u32 probe = m->giNext;
@@ -2038,6 +2126,8 @@ void Renderer::updateProbeGi() {
         for (u32 f = 0; f < 6; ++f) {
             mkrhi::RenderTarget& face = m->giFaces[n * 6 + f];
             if (!face) face = createRenderTarget(kGiFaceSize, kGiFaceSize); // the first frames (waits for the GPU)
+            mkrhi::RenderTarget& distance = m->giDistances[n * 6 + f];
+            if (!distance) distance = m->device.createRenderTarget(kGiFaceSize, kGiFaceSize, mkrhi::TargetKind::Hdr);
             FrameParams p = m->sceneParams;
             p.viewProj = lookAtLH(position, position + kGiForward[f], kGiUp[f]) * perspectiveReversedZ(1.57079633f, 1.0f, 0.05f, 200.0f);
             p.cameraPos = position;
@@ -2053,20 +2143,24 @@ void Renderer::updateProbeGi() {
             p.post.toneMapping = false;
             p.post.bloomIntensity = 0.0f;
             m->probeFace = true; // the compute pass reads the HDR scene of the face: no post, a reduced draw list (DrawList::submit)
+            m->probeDistance = distance;
             drawToTarget(face, p, *m->giList, m->lighting);
+            m->probeDistance = {};
             m->probeFace = false;
+            table[n][7 + f] = m->device.textureIndex(m->device.renderTargetTexture(distance));
             table[n][1 + f] = m->device.textureIndex(m->device.renderTargetTexture(m->offscreen[face.id].chain.scene));
         }
     }
     u64 offset = 0;
-    u8* cpu = m->device.allocUpload(slots * 32, kRingAlignment, &offset);
+    u8* cpu = m->device.allocUpload(slots * 64, kRingAlignment, &offset);
     if (cpu) {
-        std::memcpy(cpu, table, slots * 32);
+        std::memcpy(cpu, table, slots * 64);
         GiPush push;
         push.ring = m->device.uploadBufferIndex();
         push.table = static_cast<u32>(offset);
         push.outBuffer = m->device.storageBufferIndex(m->giBuffer);
         push.blend = m->giBlend;
+        push.maxDistance = 2.0f * length(spacing);
         cmd.bufferBarrier(m->giBuffer, mkrhi::BufferState::ShaderRead, mkrhi::BufferState::UnorderedAccess);
         cmd.setPipeline(m->giCs);
         cmd.pushConstants(&push, sizeof(push));
@@ -2143,7 +2237,7 @@ void Renderer::Impl::computeCascades(const FrameParams& p, FrameConstants& fc) {
     if (!s.enabled || !viewNeedsShadow || !shadowPipeline) return;
     const u32 cascades = s.cascades, size = s.size;
     if (!shadowTarget || shadowTargetSize != size || shadowTargetCascades != cascades) {
-        shadowTarget = device.createDepthTarget(size * cascades, size);
+        shadowTarget = device.createDepthTarget(size * std::min(cascades, 2u), size * ((cascades + 1) / 2));
         sunShadowKey = 0;
         shadowTargetSize = size;
         shadowTargetCascades = cascades;
@@ -2158,14 +2252,24 @@ void Renderer::Impl::computeCascades(const FrameParams& p, FrameConstants& fc) {
         const Vec3 d = normalize(transformPoint(inv, {corners[i][0], corners[i][1], 1.0f}) - eye);
         rays[i] = d * (1.0f / std::max(dot(d, ahead), 1e-3f)); // movement per unit of forward distance
     }
-    const f32 splits[kMaxShadowCascades + 1] = {0.0f, cascades == 1 ? s.distance : s.distance * 0.25f, s.distance};
+    f32 splits[kMaxShadowCascades + 1] = {0.0f, cascades == 1 ? s.distance : s.distance * 0.25f, s.distance};
+    if (cascades > 2) { // between even and logarithmic (from 1 m)
+        for (u32 i = 1; i < cascades; ++i) {
+            const f32 t = static_cast<f32>(i) / static_cast<f32>(cascades);
+            const f32 even = s.distance * t, logarithmic = std::pow(s.distance, t);
+            splits[i] = even + (logarithmic - even) * s.splitLambda;
+        }
+        splits[cascades] = s.distance;
+    }
     const Vec3 toSun = normalize(p.sunDirection);
     const Vec3 up = std::abs(toSun.y) > 0.99f ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
     const Mat4 lightView = lookAtLH({}, toSun * -1.0f, up); // looks along the light direction from the origin (position decided by the ortho box)
     for (u32 c = 0; c < cascades; ++c) {
         Vec3 points[8];
+        // With blending, a cascade is also read in the last part of the one before: its box starts there
+        const f32 start = c == 0 ? splits[0] : splits[c] - (splits[c] - splits[c - 1]) * s.cascadeBlend;
         for (u32 i = 0; i < 4; ++i) {
-            points[i] = eye + rays[i] * std::max(splits[c], 0.1f);
+            points[i] = eye + rays[i] * std::max(start, 0.1f);
             points[4 + i] = eye + rays[i] * splits[c + 1];
         }
         Vec3 center{};
@@ -2187,13 +2291,16 @@ void Renderer::Impl::computeCascades(const FrameParams& p, FrameConstants& fc) {
         ortho.m[3][2] = zFar / (zFar - zNear);
         ortho.m[3][3] = 1.0f;
         shadowViewProj[c] = lightView * ortho;
-        std::memcpy(fc.shadowViewProj[c], &shadowViewProj[c].m[0][0], sizeof(fc.shadowViewProj[c]));
-        fc.shadowSplits[2 + c] = texel;
+        std::memcpy(c < 2 ? fc.shadowViewProj[c] : fc.shadowViewProjFar[c - 2], &shadowViewProj[c].m[0][0], sizeof(fc.shadowViewProj[0]));
+        (c < 2 ? fc.shadowSplits[2 + c] : fc.shadowFar[c]) = texel;
     }
     const f32 fwd[4] = {ahead.x, ahead.y, ahead.z, 0.0f};
     std::memcpy(fc.shadowForward, fwd, sizeof(fwd));
     fc.shadowSplits[0] = splits[1];
     fc.shadowSplits[1] = s.distance;
+    if (cascades > 2) fc.shadowFar[0] = splits[2], fc.shadowFar[1] = splits[3];
+    fc.shadowFilter[0] = s.cascadeBlend;
+    fc.shadowFilter[1] = s.smoothFilter ? 1.0f : 0.0f;
     fc.shadow[0] = device.textureIndex(device.renderTargetTexture(shadowTarget));
     fc.shadow[1] = cascades;
     fc.shadow[2] = size;
@@ -2393,7 +2500,7 @@ void Renderer::drawShadows(const DrawList& list) {
         cmd.setPipeline(m->shadowPipeline);
         const f32 size = static_cast<f32>(m->shadowTargetSize);
         for (u32 c = 0; c < m->shadowCascades; ++c) {
-            cmd.setViewport(size * static_cast<f32>(c), 0.0f, size, size);
+            cmd.setViewport(size * static_cast<f32>(c % 2), size * static_cast<f32>(c / 2), size, size);
             drawCasters(Frustum::fromViewProj(m->shadowViewProj[c]), m->shadowFrameOffsets[c]);
         }
         cmd.endTarget(m->shadowTarget);
@@ -2478,11 +2585,15 @@ void Renderer::Impl::writeFrameConstants(const FrameParams& p, u64* offset, bool
     FrameConstants fc{};
     Mat4 viewProj = p.viewProj; // the main view with TAA gets a sub-pixel shift of the projection (clip x += jx * w), the shadow passes and others none
     if (mainView) {
-        taaOn = taa && !photoFrame && withShadows && sceneScale >= 0.999f && debugView == DebugView::None && device.depthTextureIndex(mainChain.scene) != 0;
+        const bool temporal = resolution.upscaler == Upscaler::Temporal && taaUpscale;
+        taaOn = (temporal || (taa && (sceneScale >= 0.999f || resolution.upscaler == Upscaler::Edge))) && !photoFrame && withShadows && debugView == DebugView::None &&
+                device.depthTextureIndex(mainChain.scene) != 0;
         taaJitter[0] = taaJitter[1] = 0.0f;
         if (taaOn || motionBlur) taaCurVP = p.viewProj; // the velocity pass (TAA and motion blur) reprojects with it
         if (taaOn) {
-            const u32 index = history().frame % 8 + 1;
+            // The smaller the picture, the more jitter positions it takes to cover every output pixel
+            const u32 phases = static_cast<u32>(std::clamp(8.0f / std::max(sceneScale * sceneScale, 0.01f), 8.0f, 32.0f));
+            const u32 index = history().frame % phases + 1;
             taaJitter[0] = (halton(index, 2) - 0.5f) * 2.0f / std::max(1.0f, sceneViewport[2] * sceneScale);
             taaJitter[1] = (halton(index, 3) - 0.5f) * 2.0f / std::max(1.0f, sceneViewport[3] * sceneScale);
             for (u32 r = 0; r < 4; ++r) {
@@ -2569,6 +2680,7 @@ void Renderer::Impl::writeFrameConstants(const FrameParams& p, u64* offset, bool
     }
     fc.waterPlane[0] = p.reflectionHeight;
     fc.waterPlane[1] = reflectionClip ? 1.0f : 0.0f;
+    fc.water2[1] = physicalShading ? 1u : 0u;
     if (mainView && reflectionPending) fc.water2[0] = device.textureIndex(device.renderTargetTexture(mainChain.reflection)) + 1;
     const f32 heightFog[4] = {std::max(p.heightFogDensity, 0.0f), p.heightFogBase, std::max(p.heightFogFalloff, 1e-3f),
                               std::clamp(p.heightFogMaxOpacity, 0.0f, 1.0f)};
@@ -2580,6 +2692,21 @@ void Renderer::Impl::writeFrameConstants(const FrameParams& p, u64* offset, bool
         const f32 params[4] = {std::max(p.environmentIntensity, 0.0f), std::cos(p.environmentRotation), std::sin(p.environmentRotation), 0.0f};
         std::memcpy(fc.envParams, params, sizeof(params));
         for (u32 i = 0; i < 9; ++i) std::memcpy(fc.sh[i], e.sh[i], sizeof(e.sh[i]));
+    } else if (p.proceduralSky.enabled) {
+        const ProceduralSky& s = p.proceduralSky;
+        const SkyLight light = proceduralSkyLight(s, p.sunDirection, p.sunColor, p.groundColor);
+        fc.env[3] = 2;
+        fc.envParams[0] = 1.0f; // the SH already has the intensity
+        fc.envParams[1] = 1.0f;
+        for (u32 i = 0; i < 9; ++i) std::memcpy(fc.sh[i], light.sh[i], sizeof(light.sh[i]));
+        fc.sky[0] = std::clamp(s.haze, 0.0f, 10.0f);
+        fc.sky[1] = s.sunDiskSize > 0.0f ? std::cos(std::min(s.sunDiskSize, 90.0f) * 0.5f * 0.017453293f) : 2.0f;
+        fc.sky[2] = std::max(s.sunDiskBrightness, 0.0f);
+        fc.sky[3] = std::max(s.intensity, 0.0f);
+        // What reads the plain sky color (volumetric fog) gets the light from above; the distance fog the horizon
+        const f32 up[4] = {light.up.x, light.up.y, light.up.z, 0.0f};
+        std::memcpy(fc.skyColor, up, sizeof(up));
+        if (s.fog) std::memcpy(fc.fogColor, &light.horizon.x, 3 * sizeof(f32));
     }
     // Reflection probes: kept on the CPU, which picks the nearest per instance (drawInstances); the shaders only see the count
     frameProbes.clear();
@@ -2588,6 +2715,26 @@ void Renderer::Impl::writeFrameConstants(const FrameParams& p, u64* offset, bool
         if (probe.id && probe.id <= probes.size()) frameProbes.push_back({probe.position, probe.halfExtents, probes[probe.id - 1]});
     }
     fc.probes[1] = static_cast<u32>(frameProbes.size());
+    if (probeBlend > 0.0f && !frameProbes.empty()) { // per pixel blending reads the boxes: 32 bytes each, position, cube + 1, half extents
+        struct ProbeGpu { f32 position[3]; u32 cube; f32 halfExtents[3]; u32 pad; };
+        u64 tableOffset = 0;
+        if (u8* dst = device.allocUpload(frameProbes.size() * sizeof(ProbeGpu), kRingAlignment, &tableOffset)) {
+            for (size_t i = 0; i < frameProbes.size(); ++i) {
+                const ProbePick& probe = frameProbes[i];
+                const ProbeGpu gpu{{probe.position.x, probe.position.y, probe.position.z}, probe.cube + 1,
+                                   {probe.halfExtents.x, probe.halfExtents.y, probe.halfExtents.z}, 0};
+                std::memcpy(dst + i * sizeof(ProbeGpu), &gpu, sizeof(gpu));
+            }
+            fc.probes[0] = static_cast<u32>(tableOffset) + 1;
+            std::memcpy(&fc.probes[3], &probeBlend, sizeof(f32));
+        } else {
+            warnOverflow(frameProbes.size() * sizeof(ProbeGpu));
+        }
+    }
+    if (mainView && withShadows && resolution.upscaler != Upscaler::Bilinear && sceneScale < 0.999f) {
+        const f32 gradScale = sceneScale * (resolution.upscaler == Upscaler::Temporal && taaOn ? 0.75f : 1.0f);
+        std::memcpy(&fc.probes[2], &gradScale, sizeof(f32));
+    }
     // Forward+ only for the main view and a perspective projection (the cluster rays assume one); others keep the 8-bit per-object picks
     if (mainView) fpActive = false;
     const u32 submitted = p.lights ? p.lightCount : 0u;
@@ -2598,6 +2745,8 @@ void Renderer::Impl::writeFrameConstants(const FrameParams& p, u64* offset, bool
     const bool wantClusters = mainView && (forwardPlus.enabled || fpAutoOn) && cullPipeline && fc.depthParams[3] == 1.0f;
     const u32 lightLimit = wantClusters ? forwardPlus.maxLights : kMaxPointLights;
     frameLights.assign(p.lights, p.lights + std::min(submitted, lightLimit));
+    for (PointLight& l : frameLights) // an area light reaches its range from its edges: culling and picking see the wider circle
+        if (l.areaWidth > 0.0f && l.areaHeight > 0.0f) l.range += 0.5f * std::sqrt(l.areaWidth * l.areaWidth + l.areaHeight * l.areaHeight);
     if (!frameLights.empty()) {
         struct LightGpu {
             f32 position[3];
@@ -2627,6 +2776,15 @@ void Renderer::Impl::writeFrameConstants(const FrameParams& p, u64* offset, bool
                 g.direction[0] = d.x, g.direction[1] = d.y, g.direction[2] = d.z;
                 g.cone = std::max(unorm(std::cos(outer)), 1u) | unorm(std::cos(inner)) << 16;
                 g.cookie = l.cookie;
+            } else if (l.areaWidth > 0.0f && l.areaHeight > 0.0f) { // rectangle: faces direction; the right axis goes where a cookie would
+                const Vec3 n = normalize(l.direction);
+                Vec3 right = l.areaRight - n * dot(l.areaRight, n);
+                if (dot(right, right) < 1.0e-6f) right = std::abs(n.y) < 0.99f ? cross(Vec3{0, 1, 0}, n) : cross(Vec3{1, 0, 0}, n);
+                right = normalize(right);
+                g.direction[0] = n.x, g.direction[1] = n.y, g.direction[2] = n.z;
+                g.cookie = packLightAxis(right);
+                const f32 size[2] = {l.areaWidth, l.areaHeight};
+                std::memcpy(g.pad, size, sizeof(size));
             }
             table.push_back(g);
         }
@@ -2724,11 +2882,14 @@ void Renderer::Impl::writeFrameConstants(const FrameParams& p, u64* offset, bool
         std::memcpy(fc.shadowSplits, mainShadowFc.shadowSplits, sizeof(fc.shadowSplits));
         std::memcpy(fc.shadow, mainShadowFc.shadow, sizeof(fc.shadow));
         std::memcpy(fc.shadowOrigin, mainShadowFc.shadowOrigin, sizeof(fc.shadowOrigin));
+        std::memcpy(fc.shadowViewProjFar, mainShadowFc.shadowViewProjFar, sizeof(fc.shadowViewProjFar));
+        std::memcpy(fc.shadowFar, mainShadowFc.shadowFar, sizeof(fc.shadowFar));
+        std::memcpy(fc.shadowFilter, mainShadowFc.shadowFilter, sizeof(fc.shadowFilter));
     }
     fc.materials[0] = static_cast<u32>(materialOffset);
     fc.materials[1] = static_cast<u32>(materials.size());
-    lastFrameTextures = {(withShadows && shadowCascades) || probeShadow ? fc.shadow[0] : kNoTexture, fc.env[3] ? fc.env[0] : kNoTexture,
-                         fc.env[3] ? fc.env[1] : kNoTexture, fc.style[0]};
+    lastFrameTextures = {(withShadows && shadowCascades) || probeShadow ? fc.shadow[0] : kNoTexture, fc.env[3] == 1 ? fc.env[0] : kNoTexture,
+                         fc.env[3] == 1 ? fc.env[1] : kNoTexture, fc.style[0]};
     if (u8* cpu = device.allocUpload(sizeof(fc), kRingAlignment, offset)) std::memcpy(cpu, &fc, sizeof(fc));
     else warnOverflow(sizeof(fc));
 }
@@ -2891,6 +3052,14 @@ void Renderer::setRenderScale(f32 maxScale) {
     if (m) m->resolution.maxScale = std::clamp(maxScale, 0.25f, 1.0f);
 }
 
+void Renderer::setUpscaler(Upscaler upscaler) {
+    if (m) m->resolution.upscaler = upscaler;
+}
+
+void Renderer::setProbeBlend(f32 distance) {
+    if (m) m->probeBlend = std::max(distance, 0.0f);
+}
+
 const ResolutionSettings& Renderer::resolution() const {
     static const ResolutionSettings none{};
     return m ? m->resolution : none;
@@ -2913,7 +3082,8 @@ void Renderer::Impl::runPost(PostChain& chain, const PostParams& post, const f32
     // Scene region uv (reduced area). The uber pass reads output pixels × scale / size
     const f32 region[4] = {rect[0] * scale / w, rect[1] * scale / h, (rect[0] + std::max(1.0f, rect[2] * scale)) / w,
                            (rect[1] + std::max(1.0f, rect[3] * scale)) / h};
-    const bool sharpen = scale < 0.999f && resolution.sharpness > 0.0f;
+    const bool sharpen = (scale < 0.999f || (&chain == &mainChain && temporalResolved && sceneScale < 0.999f)) && resolution.sharpness > 0.0f;
+    const bool edgeUpscale = &chain == &mainChain && scale < 0.999f && resolution.upscaler == Upscaler::Edge;
     const bool tone = post.toneMapping;
     const bool bloom = tone && postOptions.bloom && post.bloomIntensity > 0.0f;
     const u32 lut = post.lut < luts.size() ? post.lut : 0;
@@ -2962,8 +3132,9 @@ void Renderer::Impl::runPost(PostChain& chain, const PostParams& post, const f32
     const f32 effects[4] = {postOptions.filmGrain ? std::clamp(post.grain, 0.0f, 1.0f) : 0.0f,
                             postOptions.chromaticAberration ? std::clamp(post.chromaticAberration, 0.0f, 0.1f) : 0.0f,
                             std::fmod(time, 64.0f), std::clamp(resolution.sharpness, 0.0f, 1.0f)};
+    const bool metered = &chain == &mainChain && autoExposureOn && post.autoExposure && tone;
     const u32 flags = (tone ? kPostToneMap | kPostDither | (postOptions.antiAliasing ? kPostFxaa : 0u) | (post.punchy ? kPostPunchy : 0u) : 0u) |
-                      (sharpen ? kPostSharpen : 0u);
+                      (sharpen ? kPostSharpen : 0u) | (edgeUpscale ? kPostEdgeUpscale : 0u) | (metered ? kPostAutoExposure : 0u);
     const u32 postTextures[4] = {bloomReady ? device.textureIndex(device.renderTargetTexture(chain.bloom[0])) : kNoTexture,
                              tone && (lut != 0 || postOptions.colorBlind != ColorBlindMode::Off) ? device.textureIndex(luts[lut].texture)
                                                                                                  : kNoTexture,
@@ -2971,6 +3142,10 @@ void Renderer::Impl::runPost(PostChain& chain, const PostParams& post, const f32
     const f32 bloomColor[4] = {post.bloomTint.x, post.bloomTint.y, post.bloomTint.z, std::max(post.bloomThreshold, 0.0f)};
     const f32 sceneSize[4] = {w, h, scale / w, scale / h};
     if (!output && tone && hdrFrame()) pc.display[0] = std::max(hdrPeak() / hdr.paperWhite, 1.0f);
+    if (metered) {
+        pc.display[1] = static_cast<f32>(device.bufferIndex(autoExposureBuffer));
+        pc.display[2] = static_cast<f32>(view * kAutoExposureBytes);
+    }
     chain.exposureScale = exposure[0];
     chain.sampleScale = scale;
     std::memcpy(pc.exposure, exposure, sizeof(exposure));
@@ -3049,11 +3224,45 @@ void Renderer::Impl::runPost(PostChain& chain, const PostParams& post, const f32
     if (timed) endPass();
 }
 
+// Before the post pass of a main view: moves its exposure toward the scene's (compute, outside the render passes)
+void Renderer::Impl::meterExposure(const PostParams& post, const f32 rect[4], f32 scale) {
+    autoExposureOn = false;
+    if (!post.autoExposure || !post.toneMapping || !autoExposureCs) return;
+    if (!autoExposureBuffer) autoExposureBuffer = device.createStorageBuffer(static_cast<u64>(kMaxViews) * kAutoExposureBytes);
+    if (!autoExposureBuffer) return;
+    mkrhi::CommandList& cmd = device.cmd();
+    const bool reset = exposureFrame[view] == 0 || exposureFrame[view] + 1 != frameSerial;
+    const f32 dt = reset || photoFrame ? 0.0f : std::clamp(sceneParams.time - exposureTime[view], 0.0f, 1.0f);
+    exposureFrame[view] = frameSerial;
+    exposureTime[view] = sceneParams.time;
+    const f32 w = static_cast<f32>(mainChain.width), h = static_cast<f32>(mainChain.height);
+    AutoExposurePush push;
+    push.source = device.textureIndex(device.renderTargetTexture(mainChain.display ? mainChain.display : mainChain.scene));
+    push.outBuffer = device.storageBufferIndex(autoExposureBuffer);
+    push.offset = view * kAutoExposureBytes;
+    push.reset = reset ? 1u : 0u;
+    push.region[0] = rect[0] * scale / w, push.region[1] = rect[1] * scale / h;
+    push.region[2] = (rect[0] + std::max(1.0f, rect[2] * scale)) / w, push.region[3] = (rect[1] + std::max(1.0f, rect[3] * scale)) / h;
+    push.minEv = std::min(post.autoExposureMin, post.autoExposureMax);
+    push.maxEv = post.autoExposureMax;
+    push.blendBright = 1.0f - std::exp(-std::max(post.autoExposureSpeedBright, 0.0f) * dt);
+    push.blendDark = 1.0f - std::exp(-std::max(post.autoExposureSpeedDark, 0.0f) * dt);
+    push.low = std::clamp(post.autoExposureLow, 0.0f, 0.99f);
+    push.high = std::clamp(post.autoExposureHigh, push.low, 1.0f);
+    cmd.bufferBarrier(autoExposureBuffer, mkrhi::BufferState::ShaderRead, mkrhi::BufferState::UnorderedAccess);
+    cmd.setPipeline(autoExposureCs);
+    cmd.pushConstants(&push, sizeof(push));
+    cmd.dispatch(1, 1, 1);
+    cmd.bufferBarrier(autoExposureBuffer, mkrhi::BufferState::UnorderedAccess, mkrhi::BufferState::ShaderRead);
+    autoExposureOn = true;
+}
+
 void Renderer::Impl::resolveScene() {
     if (!sceneBound || sceneResolved) return;
     sceneResolved = true;
     mkrhi::CommandList& cmd = device.cmd();
     mainChain.display = {};
+    temporalResolved = false;
     const bool depthOk = depthTarget && depthTarget.id == mainChain.scene.id;
     const u32 w = mainChain.width, h = mainChain.height;
     // What the end of the scene does: TAA (velocity, then resolve) and depth of field (circle of confusion, then gather). The depth-reading passes of both run inside one
@@ -3092,11 +3301,17 @@ void Renderer::Impl::resolveScene() {
     resolveDof = resolveDof && dofCocTarget && dofOut;
     TaaPush taaPush;
     bool taaReady = false; // the velocity pass runs (TAA or motion blur needs it)
+    const f32 historyLayout = resolution.upscaler == Upscaler::Temporal && taaUpscale ? 1.0f : sceneScale;
+    if (resolveTaa && history().layout != historyLayout) history().valid = false, history().layout = historyLayout;
     if (resolveTaa || resolveMb) {
-        struct TaaConstants { f32 cur[16], prev[16], viewport[4]; } constants; // viewport: PSVelocityObj
+        struct TaaConstants { f32 cur[16], prev[16], viewport[4], output[4], jitter[4]; } constants{}; // viewport: PSVelocityObj, output, jitter: PSUpscale
         std::memcpy(constants.cur, taaCurVP.m, sizeof(constants.cur));
         std::memcpy(constants.prev, history().valid ? history().prevVP.m : taaCurVP.m, sizeof(constants.prev));
         for (u32 i = 0; i < 4; ++i) constants.viewport[i] = depthViewport[i];
+        for (u32 i = 0; i < 4; ++i) constants.output[i] = sceneViewport[i];
+        // Where this frame's samples sit relative to their pixel centers, in pixels of the reduced picture
+        constants.jitter[0] = -taaJitter[0] * 0.5f * depthViewport[2];
+        constants.jitter[1] = taaJitter[1] * 0.5f * depthViewport[3];
         u64 constOffset = 0;
         if (u8* cpu = device.allocUpload(sizeof(constants), kRingAlignment, &constOffset)) {
             std::memcpy(cpu, &constants, sizeof(constants));
@@ -3220,7 +3435,8 @@ void Renderer::Impl::resolveScene() {
         taaPush.textures[1] = device.textureIndex(device.renderTargetTexture(taaVel));
         cmd.beginTarget(history().out[write], nullptr, 0.0f);
         cmd.setViewport(0.0f, 0.0f, taaPush.params[2], taaPush.params[3]);
-        cmd.setPipeline(taaResolve);
+        temporalResolved = resolution.upscaler == Upscaler::Temporal && taaUpscale;
+        cmd.setPipeline(temporalResolved ? taaUpscale : taaResolve);
         cmd.useTextures({taaPush.current, taaPush.textures[0], taaPush.textures[1]});
         cmd.pushConstants(&taaPush, sizeof(taaPush));
         cmd.draw(3, 1);
@@ -3268,11 +3484,13 @@ void Renderer::Impl::resolveScene() {
     }
     PostParams post = sceneParams.post;
     if (debugView != DebugView::None) post.toneMapping = false; // view modes keep colors as is
+    const f32 displayScale = temporalResolved ? 1.0f : sceneScale; // the temporal upscaler's picture is already at output resolution
+    meterExposure(post, sceneViewport, displayScale);
     if (photoFrame && photoTarget) {
         const f32 rect[4] = {sceneViewport[0] * sceneScale, sceneViewport[1] * sceneScale, sceneViewport[2] * sceneScale, sceneViewport[3] * sceneScale};
         runPost(mainChain, post, rect, photoTarget, false, sceneParams.time, 1.0f);
     }
-    runPost(mainChain, post, sceneViewport, {}, true, sceneParams.time, sceneScale);
+    runPost(mainChain, post, sceneViewport, {}, true, sceneParams.time, displayScale);
 }
 
 mkrhi::RenderTarget Renderer::createRenderTarget(u32 width, u32 height) {
@@ -3298,6 +3516,7 @@ void Renderer::drawToTarget(mkrhi::RenderTarget target, const FrameParams& p, co
     // Temporarily changes the main view state: frame constants, frustum, view mode (offscreen is always the lit image)
     const u64 frameOffset = m->frameOffset;
     const Frustum frustum = m->frustum;
+    const Mat4 viewProj = m->viewProj;
     const DebugView debugView = m->debugView;
     const u32 highlight = m->highlight;
     const LightingModel projectLighting = m->lighting;
@@ -3313,12 +3532,13 @@ void Renderer::drawToTarget(mkrhi::RenderTarget target, const FrameParams& p, co
     m->viewRect[3] = static_cast<f32>(chain.height);
     m->writeFrameConstants(p, &m->frameOffset, false); // offscreen without shadows (lookdev, reflection probe baking)
     m->frustum = Frustum::fromViewProj(p.viewProj);
+    m->viewProj = p.viewProj;
     m->cameraPos = p.cameraPos;
     m->cameraForward = p.cameraForward;
 
     const Vec3 sky = p.fogColor;
     const f32 clear[4] = {sky.x, sky.y, sky.z, 1.0f};
-    cmd.beginTarget(chain.scene, clear, 0.0f, m->keepDepth());
+    cmd.beginTarget(chain.scene, clear, 0.0f, m->keepDepth() || m->probeFace);
     m->sceneChain = &chain;
     m->depthTarget = m->keepDepth() && m->device.depthTextureIndex(chain.scene) ? chain.scene : mkrhi::RenderTarget{};
     m->depthViewport[0] = m->depthViewport[1] = 0.0f;
@@ -3333,11 +3553,23 @@ void Renderer::drawToTarget(mkrhi::RenderTarget target, const FrameParams& p, co
     list.submit(*this);
     m->inOffscreen = false;
     m->depthTarget = {};
+    if (m->probeFace && m->probeDistance) {
+        const u32 push[2] = {m->device.depthTextureIndex(chain.scene), chain.width};
+        cmd.beginDepthRead(chain.scene);
+        cmd.beginTarget(m->probeDistance, nullptr, 0.0f);
+        cmd.setViewport(rect[0], rect[1], rect[2], rect[3]);
+        cmd.setPipeline(m->probeDepth);
+        cmd.pushConstants(push, sizeof(push));
+        cmd.draw(3, 1);
+        cmd.endTarget(m->probeDistance);
+        cmd.endDepthRead(chain.scene);
+    }
     cmd.endTarget(chain.scene);
     if (!m->probeFace) m->runPost(chain, p.post, rect, target, false, p.time);
 
     m->frameOffset = frameOffset;
     m->frustum = frustum;
+    m->viewProj = viewProj;
     m->debugView = debugView;
     m->highlight = highlight;
     m->lighting = projectLighting;
@@ -4725,6 +4957,11 @@ bool Renderer::meshBlend(MeshId mesh) const { return m && mesh < m->meshes.size(
 bool Renderer::meshAlphaClip(MeshId mesh) const { return m && mesh < m->meshes.size() && m->meshes[mesh].alphaClip; }
 Vec3 Renderer::cameraPos() const { return m ? m->cameraPos : Vec3{}; }
 Vec3 Renderer::cameraForward() const { return m ? m->cameraForward : Vec3{0.0f, 0.0f, 1.0f}; }
+const Mat4& Renderer::viewProj() const {
+    static const Mat4 none{};
+    return m ? m->viewProj : none;
+}
+
 const Frustum& Renderer::frustum() const {
     static const Frustum none; // with no planes everything is visible
     return m ? m->frustum : none;

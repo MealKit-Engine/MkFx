@@ -1,7 +1,7 @@
 // MealKit forward shading.
 // Reads instance data (position/rotation/scale/color) from the upload ring and transforms in the vertex shader.
 // The CPU builds no matrices and writes only 48-byte instances. Materials are glTF PBR metallic-roughness (vertex material index →
-// material table in the upload ring → bindless textures). Lighting: sun (1~2 shadow cascades, drawn first by VSShadow/PSShadow) + point lights (up to 8 per object chosen by the CPU, shadows only from lights with a tile in the local shadow atlas)
+// material table in the upload ring → bindless textures). Lighting: sun (1~4 shadow cascades, drawn first by VSShadow/PSShadow) + point lights (up to 8 per object chosen by the CPU, shadows only from lights with a tile in the local shadow atlas)
 // + ambient (SH of the sky HDRI, or a hemisphere gradient without one) + exponential fog.
 // With a sky HDRI, VSSky/PSSky draw the skybox before 3D, and reflections read the baked cube (mip = roughness).
 // With reflection probes, the vertex shader picks the one probe whose influence box contains the instance position and whose center is closest, and reads that cube instead of the sky reflection.
@@ -43,7 +43,7 @@ struct Instance // 64 bytes (render::InstanceData)
     uint prevRotation; // 10:10:10 snorm xyz (render::packRotation)
 };
 
-struct FrameConstants // 880 bytes (Renderer.cpp FrameConstants)
+struct FrameConstants // 1056 bytes (Renderer.cpp FrameConstants)
 {
     float4x4 viewProj;
     float4 cameraPos;
@@ -57,12 +57,12 @@ struct FrameConstants // 880 bytes (Renderer.cpp FrameConstants)
     float4 wind;        // xy = horizontal direction (world xz), z = strength, w = view time (seconds)
     uint4 style;        // x = toon ramp texture (bindless), y = hatch spacing in pixels (float bits), z = hatch strength (0 = off), w = hatch threshold
     float4x4 invViewProj; // skybox: screen → world
-    uint4 env;          // x = sky cube, y = reflection cube (g_cubes), z = reflection mip count, w = present
+    uint4 env;          // x = sky cube, y = reflection cube (g_cubes), z = reflection mip count, w = present (1 sky HDRI, 2 procedural sky)
     float4 envParams;   // x = intensity, y = cos(rotation), z = sin(rotation)
     float4 sh[9];       // ambient SH (rgb)
     uint4 probes;       // y = reflection probe count (the CPU picks one per instance: the per-instance picks)
     uint4 lights;       // x = point light table ring offset, y = count (64-byte entries: position xyz, range, color rgb (× intensity), cookie texture, direction xyz, cone = cos(outer) | cos(inner) << 16 as 16-bit unorm, 0 = point light, shadow tile or 0xFFFFFFFF, 3 spare); z = local shadow table ring offset (96 bytes per tile: viewProj, atlas rect, params), w = local shadow atlas texture (0 = none)
-    float4x4 shadowViewProj[2]; // per cascade world → shadow clip
+    float4x4 shadowViewProj[4]; // per cascade world → shadow clip (2 and 3 are loaded from the end of the buffer)
     float4 shadowForward; // camera forward direction (cascade selection)
     float4 shadowSplits;  // x = cascade 0 end distance, y = last cascade end distance, z/w = world size of a cascade 0/1 texel
     uint4 shadow;         // x = shadow map (bindless), y = cascade count (0 = none), z = size of one cascade
@@ -79,10 +79,13 @@ struct FrameConstants // 880 bytes (Renderer.cpp FrameConstants)
     float4 waterView;     // the view's viewport in scene target pixels x, y, width, height
     uint4 water2;         // x = planar reflection texture (bindless index + 1, 0 = none)
     float4 waterPlane;    // x = mirror height, y = 1 in the mirrored pass (pixels below the height are dropped)
+    float4 shadowFar;     // x/y = cascade 1/2 end distance (3 and 4 cascades), z/w = world size of a cascade 2/3 texel
+    float4 shadowFilter;  // x = cascade blend fraction (0 = off), y = 1: the 6×6 tent filter
+    float4 sky;           // procedural sky: x = haze, y = cos(sun disk radius) (2 = no disk), z = disk brightness, w = intensity
 };
 
 static const uint kNoTexture = 0xFFFFFFFFu;
-struct Material // 208 bytes (Renderer.cpp MaterialGpu)
+struct Material // 224 bytes (Renderer.cpp MaterialGpu)
 {
     float4 baseColor;
     float3 emissive;
@@ -103,6 +106,10 @@ struct Material // 208 bytes (Renderer.cpp MaterialGpu)
     float3 sssTint; // kMaterialSubsurface: color of the wrapped light
     float sssWrap;  // how far past the terminator the light wraps (0..1)
     float4 surfaceParams[4]; // surface shaders' input.params
+    uint occlusionTexture;   // R = ambient occlusion (kNoTexture = none); it and the clear coat are read only with physically based shading
+    float occlusionStrength;
+    float clearcoat;         // 0 = none
+    float clearcoatRoughness;
 };
 
 struct PushConstants
@@ -163,13 +170,19 @@ FrameConstants loadFrame()
     f.waterView = loadFloat4(b, o + 832);
     f.water2 = b.Load4(o + 848);
     f.waterPlane = loadFloat4(b, o + 864);
+    [unroll] for (uint c = 0; c < 2; ++c)
+        f.shadowViewProj[2 + c] = float4x4(loadFloat4(b, o + 880 + c * 64), loadFloat4(b, o + 896 + c * 64), loadFloat4(b, o + 912 + c * 64),
+                                           loadFloat4(b, o + 928 + c * 64));
+    f.shadowFar = loadFloat4(b, o + 1008);
+    f.shadowFilter = loadFloat4(b, o + 1024);
+    f.sky = loadFloat4(b, o + 1040);
     return f;
 }
 
 Material loadMaterial(FrameConstants frame, uint index)
 {
     ByteAddressBuffer b = mkBuffer(pc.ring);
-    uint o = frame.materials.x + min(index, frame.materials.y - 1) * 208;
+    uint o = frame.materials.x + min(index, frame.materials.y - 1) * 224;
     Material m;
     m.baseColor = loadFloat4(b, o);
     float4 e = loadFloat4(b, o + 16);
@@ -195,6 +208,11 @@ Material loadMaterial(FrameConstants frame, uint index)
     m.sssWrap = sss.w;
     [unroll] for (uint i = 0; i < 4; ++i)
         m.surfaceParams[i] = loadFloat4(b, o + 144 + i * 16);
+    uint4 extra = b.Load4(o + 208);
+    m.occlusionTexture = extra.x;
+    m.occlusionStrength = asfloat(extra.y);
+    m.clearcoat = asfloat(extra.z);
+    m.clearcoatRoughness = asfloat(extra.w);
     return m;
 }
 
@@ -552,7 +570,43 @@ float3 evalSh(FrameConstants f, float3 n)
     return max(c, 0.0);
 }
 
-// Ambient: SH of the HDRI, or a sky/ground hemisphere gradient without one
+// ---- Procedural sky: the same math as src/mkrender/Sky.cpp (which gives its SH), change both together
+float skyAirMass(float y)
+{
+    float h = max(y, 0.0);
+    return 1.0 / (h + 0.025 * exp(-11.0 * h));
+}
+
+// The sky's light from a unit direction, without the sun disk
+float3 skyRadiance(FrameConstants f, float3 d)
+{
+    float3 sun = f.sunDir.xyz;
+    float day = smoothstep(-0.12, 0.08, sun.y), intensity = f.sky.w;
+    float mie = 0.025 * f.sky.x;
+    float c = clamp(dot(d, sun), -1.0, 1.0);
+    float phaseR = 3.0 / (16.0 * 3.14159265) * (1.0 + c * c);
+    float phaseM = (1.0 - 0.76 * 0.76) / (4.0 * 3.14159265 * pow(1.0 + 0.76 * 0.76 - 2.0 * 0.76 * c, 1.5));
+    float mv = skyAirMass(d.y), ms = skyAirMass(sun.y);
+    float3 rayleigh = float3(0.046, 0.108, 0.264);
+    float3 tau = rayleigh + mie * 1.1;
+    float3 path = abs(mv - ms) < 0.01 ? mv * tau * exp(-tau * ms) : (exp(-tau * ms) - exp(-tau * mv)) * mv / (mv - ms);
+    float3 above = f.sunColor.rgb * 30.0 * path * (rayleigh * phaseR + mie * phaseM) / tau * day * intensity + float3(0.002, 0.003, 0.006) * intensity;
+    if (d.y >= 0.0)
+        return above;
+    return lerp(above, f.groundColor.rgb * (max(day, 0.02) * intensity), smoothstep(0.0, 0.03, -d.y));
+}
+
+// The sun's disk, dimmed and reddened by the air in front of it; only above the horizon
+float3 skySunDisk(FrameConstants f, float3 d)
+{
+    float inside = smoothstep(f.sky.y - (1.0 - f.sky.y) * 0.15, f.sky.y + (1.0 - f.sky.y) * 0.15, dot(d, f.sunDir.xyz));
+    if (f.sky.y > 1.0 || inside <= 0.0 || d.y < 0.0)
+        return float3(0.0, 0.0, 0.0);
+    float3 tau = float3(0.046, 0.108, 0.264) + 0.025 * f.sky.x * 1.1;
+    return f.sunColor.rgb * exp(-tau * skyAirMass(f.sunDir.y)) * (f.sky.z * f.sky.w * inside);
+}
+
+// Ambient: SH of the HDRI or the procedural sky, or a sky/ground hemisphere gradient without either
 float3 ambientLight(FrameConstants f, float3 n)
 {
     if (f.env.w != 0)
@@ -562,6 +616,41 @@ float3 ambientLight(FrameConstants f, float3 n)
 
 // Probe volume GI (Renderer::setProbeGi): the ambient cube of the 8 probes around worldPos, blended trilinearly (probes not written yet count for nothing), weighted by the
 // normal squared per axis. weight = how much of the result to trust: 1 inside the volume, fading to 0 one probe spacing outside it and where probes are still empty
+// How much of probe `probe` reaches point p (Chebyshev bound on the distances the probe saw in that direction, ProbeGi.hlsl)
+float giVisibility(uint buffer, uint probe, float3 toPoint, float margin)
+{
+    float dist = length(toPoint);
+    float3 a = abs(toPoint);
+    uint face;
+    float2 uv; // the face cameras of ProbeGi.hlsl kForward / kUp
+    if (a.x >= a.y && a.x >= a.z)
+    {
+        face = toPoint.x >= 0.0 ? 0u : 1u;
+        uv = float2(toPoint.x >= 0.0 ? -toPoint.z : toPoint.z, -toPoint.y) / a.x;
+    }
+    else if (a.y >= a.z)
+    {
+        face = toPoint.y >= 0.0 ? 2u : 3u;
+        uv = float2(toPoint.x, toPoint.y >= 0.0 ? toPoint.z : -toPoint.z) / a.y;
+    }
+    else
+    {
+        face = toPoint.z >= 0.0 ? 4u : 5u;
+        uv = float2(toPoint.z >= 0.0 ? toPoint.x : -toPoint.x, -toPoint.y) / a.z;
+    }
+    float2 tile = clamp((uv * 0.5 + 0.5) * 8.0 - 0.5, 0.0, 7.0);
+    uint2 t0 = uint2(min(floor(tile), 6.0));
+    float2 k = tile - float2(t0);
+    uint base = 256u * 96u + probe * 3072u + face * 512u + (t0.y * 8u + t0.x) * 8u;
+    float4 top = asfloat(mkBufferLoad4(buffer, base)), bottom = asfloat(mkBufferLoad4(buffer, base + 64u));
+    float2 moments = lerp(lerp(top.xy, top.zw, k.x), lerp(bottom.xy, bottom.zw, k.x), k.y);
+    if (dist <= moments.x + margin)
+        return 1.0;
+    float variance = max(moments.y - moments.x * moments.x, margin * margin);
+    float over = dist - moments.x - margin;
+    float p = variance / (variance + over * over);
+    return p * p * p;
+}
 float3 giAmbient(FrameConstants f, float3 worldPos, float3 n, out float weight)
 {
     weight = 0.0;
@@ -580,7 +669,8 @@ float3 giAmbient(FrameConstants f, float3 worldPos, float3 n, out float weight)
     float3 nn = n * n;
     uint sx = n.x >= 0.0 ? 0u : 1u, sy = n.y >= 0.0 ? 2u : 3u, sz = n.z >= 0.0 ? 4u : 5u;
     float3 sum = 0.0;
-    float valid = 0.0, total = 0.0;
+    float valid = 0.0, total = 0.0, seen = 0.0;
+    float margin = 0.08 * min(f.giSpacing.x, min(f.giSpacing.y, f.giSpacing.z));
     [unroll]
     for (uint i = 0; i < 8; ++i)
     {
@@ -591,12 +681,18 @@ float3 giAmbient(FrameConstants f, float3 worldPos, float3 n, out float weight)
         uint offset = ((c.z * f.giGrid.z + c.y) * f.giGrid.y + c.x) * 96u;
         float4 ax = asfloat(mkBufferLoad4(buffer, offset + sx * 16u)), ay = asfloat(mkBufferLoad4(buffer, offset + sy * 16u)), az = asfloat(mkBufferLoad4(buffer, offset + sz * 16u));
         float written = ax.w;
-        sum += (ax.rgb * nn.x + ay.rgb * nn.y + az.rgb * nn.z) * (w * written);
+        float3 probePos = f.giOrigin.xyz + (base + corner + 0.5) * f.giSpacing.xyz;
+        float3 toPoint = worldPos + n * (2.0 * margin) - probePos;
+        // probes behind the surface count less, and probes that can't see the point almost not at all
+        float facing = dot(-normalize(toPoint), n) * 0.5 + 0.5;
+        float v = w * written * (facing * facing + 0.05) * max(giVisibility(buffer, (c.z * f.giGrid.z + c.y) * f.giGrid.y + c.x, toPoint, margin), 0.001);
+        sum += (ax.rgb * nn.x + ay.rgb * nn.y + az.rgb * nn.z) * v;
+        seen += v;
         valid += w * written;
         total += w;
     }
     weight = fade * saturate(valid / max(total, 1e-4));
-    return sum / max(valid, 1e-4) * f.giOrigin.w;
+    return sum / max(seen, 1e-6) * f.giOrigin.w;
 }
 
 // Ambient at a surface point: the sky ambient, replaced by the probe volume's where it has data
@@ -609,18 +705,64 @@ float3 ambientAt(FrameConstants f, float3 worldPos, float3 n)
 }
 
 // Reflection cube (mip = roughness): the reflection probe's cube if any (world direction, scene baked brightness as is), otherwise the sky HDRI
-bool hasReflection(FrameConstants f, uint probe) { return probe != 0 || f.env.w != 0; }
+// Probe blending (Renderer::setProbeBlend): the surface being shaded, set by PSMain
+static float3 g_probePoint = 0.0;
+
+// How much of probe i the surface gets: 0 outside its box, 1 from the blend distance inward. cube = its cube + 1 | mip count << 24
+float probeWeight(FrameConstants f, uint i, out uint cube)
+{
+    ByteAddressBuffer b = mkBuffer(pc.ring);
+    uint o = f.probes.x - 1 + i * 32;
+    float4 a = loadFloat4(b, o);
+    float3 inside = loadFloat4(b, o + 16).xyz - abs(g_probePoint - a.xyz);
+    cube = asuint(a.w);
+    return saturate(min(inside.x, min(inside.y, inside.z)) / asfloat(f.probes.w));
+}
+
+bool hasReflection(FrameConstants f, uint probe)
+{
+    if (f.env.w != 0) return true;
+    if (f.probes.x == 0) return probe != 0;
+    uint cube;
+    for (uint i = 0; i < f.probes.y; ++i)
+        if (probeWeight(f, i, cube) > 0.0) return true;
+    return false;
+}
+
+float3 probeReflection(float3 r, float roughness, uint probe)
+{
+    uint cube = (probe - 1) & 0xFFFFFFu;
+    float probeMips = float(max((probe - 1) >> 24, 1u) - 1);
+    return mkSampleCubeLevel(cube, g_linearClamp, r, roughness * probeMips).rgb;
+}
+
+float3 skyReflection(FrameConstants f, float3 r, float roughness)
+{
+    if (f.env.w == 2) // procedural sky: sharp where smooth, toward the light on a surface facing that way where rough (the sun's highlight is the sun light's)
+        return lerp(skyRadiance(f, r), evalSh(f, r), saturate(roughness * 1.5));
+    float mips = float(max(f.env.z, 1u) - 1);
+    return mkSampleCubeLevel(f.env.y, g_linearClamp, envDirection(f, r), roughness * mips).rgb * f.envParams.x;
+}
 
 float3 reflection(FrameConstants f, float3 r, float roughness, uint probe)
 {
-    if (probe != 0)
+    if (f.probes.x != 0) // every probe the surface is in, by weight; what they leave is the sky's
     {
-        uint cube = (probe - 1) & 0xFFFFFFu;
-        float probeMips = float(max((probe - 1) >> 24, 1u) - 1);
-        return mkSampleCubeLevel(cube, g_linearClamp, r, roughness * probeMips).rgb;
+        float3 sum = 0.0;
+        float total = 0.0;
+        for (uint i = 0; i < f.probes.y; ++i)
+        {
+            uint cube;
+            float w = probeWeight(f, i, cube);
+            if (w <= 0.0) continue;
+            sum += probeReflection(r, roughness, cube) * w;
+            total += w;
+        }
+        if (total < 1.0 && f.env.w != 0) return sum + skyReflection(f, r, roughness) * (1.0 - total);
+        return sum / max(total, 1.0e-4);
     }
-    float mips = float(max(f.env.z, 1u) - 1);
-    return mkSampleCubeLevel(f.env.y, g_linearClamp, envDirection(f, r), roughness * mips).rgb * f.envParams.x;
+    if (probe != 0) return probeReflection(r, roughness, probe);
+    return skyReflection(f, r, roughness);
 }
 
 // Shadow of a spot or point light from the local shadow atlas (Renderer::planLocalShadows): slot is the light's first tile, a point light picks one of its six cube faces by the
@@ -711,11 +853,147 @@ float localShadow(FrameConstants f, ByteAddressBuffer b, uint slot, float3 light
 #endif
 }
 
+#if LIGHTING_MODEL == 0
+// Physically based shading (Renderer::setPhysicalShading; frame.water2.y). PSMain fills these for its pixel, the light functions read them.
+static bool g_physical = false;
+static float3 g_energy = 1.0;     // specular energy lost between microfacets, given back (multiple scattering)
+static float g_coat = 0.0;        // clear coat: a second, smooth layer on top
+static float g_coatRoughness = 0.1;
+static float3 g_coatNormal = float3(0, 1, 0); // the mesh's normal: the coat is flat over the normal map's detail
+
+float ggxD(float ndh, float a2)
+{
+    float d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * d * d);
+}
+
+// Height-correlated Smith visibility (Heitz 2014), including 1 / (4 ndl ndv)
+float ggxVisibility(float ndl, float ndv, float a2)
+{
+    float gv = ndl * sqrt(ndv * ndv * (1.0 - a2) + a2);
+    float gl = ndv * sqrt(ndl * ndl * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-5);
+}
+
+// Disney's diffuse (Burley 2012): flatter than Lambert on rough surfaces seen at grazing angles. 1 where Lambert is 1
+float burley(float ndl, float ndv, float ldh, float roughness)
+{
+    float f90 = 0.5 + 2.0 * ldh * ldh * roughness;
+    float light = 1.0 + (f90 - 1.0) * pow(1.0 - ndl, 5.0);
+    float view = 1.0 + (f90 - 1.0) * pow(1.0 - ndv, 5.0);
+    return light * view;
+}
+
+// The clear coat's highlight from one light, times its n.l, and the share it reflects (what the layers under it don't get)
+float coatLight(float3 v, float3 l, out float reflected)
+{
+    float3 h = normalize(l + v);
+    float ndl = saturate(dot(g_coatNormal, l)), ndv = max(dot(g_coatNormal, v), 1e-4);
+    float a = g_coatRoughness * g_coatRoughness, a2 = max(a * a, 1e-7);
+    reflected = g_coat * (0.04 + 0.96 * pow(1.0 - saturate(dot(l, h)), 5.0));
+    return ggxD(saturate(dot(g_coatNormal, h)), a2) * ggxVisibility(ndl, ndv, a2) * 3.14159265 * reflected * ndl;
+}
+
+// One direct light on a physically based surface, times n.l: diffuse and specular apart (the view modes want them so), the clear coat over both.
+// radiance uses the renderer's convention (a white Lambert surface facing the light has that brightness), so the specular lobes are multiplied by pi
+void physicalLight(float3 n, float3 v, float3 l, float3 diffuseColor, float3 f0, float roughness, out float3 diffuse, out float3 specular)
+{
+    float3 h = normalize(l + v);
+    float ndl = saturate(dot(n, l)), ndv = max(dot(n, v), 1e-4), ndh = saturate(dot(n, h)), ldh = saturate(dot(l, h));
+    float a = roughness * roughness, a2 = max(a * a, 1e-7);
+    float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - ldh, 5.0);
+    diffuse = diffuseColor * (burley(ndl, ndv, ldh, roughness) * ndl);
+    specular = fresnel * g_energy * (ggxD(ndh, a2) * ggxVisibility(ndl, ndv, a2) * 3.14159265 * ndl);
+    if (g_coat > 0.0)
+    {
+        float reflected;
+        float coat = coatLight(v, l, reflected);
+        diffuse *= 1.0 - reflected;
+        specular = specular * (1.0 - reflected) + coat;
+    }
+}
+#endif
+
+float3 unpackLightAxis(uint p)
+{
+    float2 e = float2((int)(p << 16) >> 16, (int)p >> 16) / 32767.0;
+    float3 v = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0)
+        v.xy = (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(v);
+}
+
+// A rectangle light (PointLight::areaWidth): diffuse comes from the point of the rectangle nearest the surface, the highlight from the point the mirrored view
+// ray meets (or passes closest to), with the lobe widened and dimmed by how big the light looks from here
+float3 shadeAreaLight(FrameConstants f, ByteAddressBuffer b, uint o, float2 size, float3 worldPos, float3 n, float3 v, float3 diffuseColor, float3 f0, float roughness)
+{
+    float4 pr = loadFloat4(b, o);
+    float3 radiance = loadFloat3(b, o + 16);
+    float3 facing = loadFloat3(b, o + 32);
+    float3 right = unpackLightAxis(b.Load(o + 28));
+    float3 up = cross(facing, right);
+    float2 half = size * 0.5;
+    float3 p = worldPos - pr.xyz;
+    float front = dot(p, facing);
+    if (front <= 0.0)
+        return 0.0;
+    float3 q = pr.xyz + right * clamp(dot(p, right), -half.x, half.x) + up * clamp(dot(p, up), -half.y, half.y);
+    float3 toLight = q - worldPos;
+    float d2 = dot(toLight, toLight);
+    float range = max(pr.w - length(half), 1.0e-3);
+    float window = saturate(1.0 - (d2 * d2) / (range * range * range * range));
+    float atten = window * window / (d2 + 1.0) * saturate(front / sqrt(max(d2, 1e-8)) * 4.0); // fades toward the light's own plane
+    float3 l = toLight * rsqrt(max(d2, 1e-8));
+    uint shadowSlot = b.Load(o + 48);
+    if (shadowSlot != 0xFFFFFFFFu && atten > 0.0)
+        atten *= localShadow(f, b, shadowSlot, pr.xyz, worldPos, n, true, asfloat(b.Load(o + 52)));
+    // the middle of the rectangle too, so a surface is not lit by an edge grazing its horizon alone
+    float3 toCenter = normalize(pr.xyz - worldPos);
+    float ndl = saturate(dot(n, normalize(l + toCenter)));
+#if LIGHTING_MODEL == 1
+    float3 ramp = mkSampleLevel2D(f.style.x, g_linearClamp, float2(saturate(dot(n, l) * 0.5 + 0.5), 0.5), 0).rgb;
+    return diffuseColor * ramp * ramp * radiance * atten;
+#else
+    float3 r = reflect(-v, n);
+    float along = dot(r, facing);
+    float3 aim = along < -1.0e-4 ? worldPos + r * (-front / along) : worldPos + r * sqrt(d2);
+    float3 a0 = aim - pr.xyz;
+    float3 s = pr.xyz + right * clamp(dot(a0, right), -half.x, half.x) + up * clamp(dot(a0, up), -half.y, half.y);
+    float3 toS = s - worldPos;
+    float3 ls = toS * rsqrt(max(dot(toS, toS), 1e-8));
+    float a = max(roughness * roughness, 0.002);
+    float wide = saturate(a + sqrt(half.x * half.y) / (2.0 * max(length(toS), 1e-3)));
+    float energy = a / wide;
+    energy *= energy;
+    float wideRoughness = sqrt(wide);
+    float3 h = normalize(ls + v);
+    float ndls = saturate(dot(n, ls)), ndh = saturate(dot(n, h)), ndv = max(dot(n, v), 1e-4), vdh = saturate(dot(v, h));
+    float a2 = wide * wide;
+    float d = a2 / (3.14159265 * pow(ndh * ndh * (a2 - 1.0) + 1.0, 2.0));
+    float k = wide * 0.5;
+    float vis = 1.0 / ((ndls * (1.0 - k) + k) * (ndv * (1.0 - k) + k) * 4.0);
+    float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+#if LIGHTING_MODEL == 0
+    if (g_physical)
+    {
+        float3 diffuse, specular, unused;
+        physicalLight(n, v, normalize(l + toCenter), diffuseColor, f0, roughness, diffuse, unused);
+        physicalLight(n, v, ls, diffuseColor, f0, wideRoughness, unused, specular);
+        return (diffuse + specular * energy) * radiance * atten;
+    }
+#endif
+    return (diffuseColor * ndl + d * vis * fresnel * (ndls * energy)) * radiance * atten;
+#endif
+}
+
 // One point light's contribution: distance attenuation is inverse square times a window function (0 at range). Diffuse is Lambert, PBR also GGX specular
 float3 shadeLight(FrameConstants f, ByteAddressBuffer b, uint index, float3 worldPos, float3 n, float3 v, float3 diffuseColor, float3 f0, float roughness)
 {
     float3 color = 0.0;
     uint o = f.lights.x + index * 64;
+    float2 area = asfloat(b.Load2(o + 56));
+    if (area.x > 0.0)
+        return shadeAreaLight(f, b, o, area, worldPos, n, v, diffuseColor, f0, roughness);
     float4 pr = loadFloat4(b, o);
     float3 radiance = loadFloat3(b, o + 16);
     float3 toLight = pr.xyz - worldPos;
@@ -759,6 +1037,14 @@ float3 shadeLight(FrameConstants f, ByteAddressBuffer b, uint index, float3 worl
     float k = a * 0.5;
     float vis = 1.0 / ((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k) * 4.0);
     float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+#if LIGHTING_MODEL == 0
+    if (g_physical)
+    {
+        float3 diffuse, specular;
+        physicalLight(n, v, l, diffuseColor, f0, roughness, diffuse, specular);
+        return (diffuse + specular) * radiance * atten;
+    }
+#endif
     color += (diffuseColor + d * vis * fresnel) * radiance * (atten * ndl);
 #endif
     return color;
@@ -801,24 +1087,21 @@ float3 pointLights(FrameConstants f, uint2 lights, float2 fragXY, float3 worldPo
 }
 
 // Sun shadow (0 = shade, 1 = lit). Cascade chosen by distance along camera forward; pushed 1.5 texels along the normal to prevent self-shadow acne.
-// Filtered read: four Gathers (4×4 texels) compared with bilinear weights and averaged (reversed-Z: closer to the light = larger depth)
-float sunShadow(FrameConstants f, float3 worldPos, float3 n)
+// Filtered read: four Gathers (4×4 texels) compared with bilinear weights and averaged, or nine with a tent weight (ShadowSettings::smoothFilter)
+// (reversed-Z: closer to the light = larger depth)
+float cascadeShadow(FrameConstants f, uint c, float3 worldPos, float3 n)
 {
-    if (f.shadow.y == 0)
-        return 1.0;
-    float viewDepth = dot(worldPos - f.shadowOrigin.xyz, f.shadowForward.xyz);
-    if (viewDepth >= f.shadowSplits.y)
-        return 1.0;
-    uint c = (viewDepth < f.shadowSplits.x || f.shadow.y == 1) ? 0 : 1;
-    float texelWorld = c == 0 ? f.shadowSplits.z : f.shadowSplits.w;
-    float3 p = worldPos + n * (texelWorld * 1.5);
+    float texelWorld = c == 0 ? f.shadowSplits.z : c == 1 ? f.shadowSplits.w : c == 2 ? f.shadowFar.z : f.shadowFar.w;
+    bool smoothed = f.shadowFilter.y > 0.0;
+    float3 p = worldPos + n * (texelWorld * (smoothed && asfloat(f.shadow.w) <= 0.0 ? 2.0 : 1.5));
     float4 clip = mul(float4(p, 1.0), f.shadowViewProj[c]);
     float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
     float size = float(f.shadow.z);
-    if (any(uv < 2.0 / size) || any(uv > 1.0 - 2.0 / size))
+    float edge = smoothed ? 3.0 : 2.0; // how far the filter reads, in texels
+    if (any(uv < edge / size) || any(uv > 1.0 - edge / size))
         return 1.0;
-    float2 dims = float2(size * float(f.shadow.y), size);
-    float2 texel = (float2(uv.x + float(c), uv.y) * float2(size, size)) - 0.5; // atlas pixels (relative to texel center)
+    float2 dims = float2(size * float(min(f.shadow.y, 2u)), size * float((f.shadow.y + 1u) / 2u));
+    float2 texel = ((uv + float2(float(c & 1u), float(c >> 1u))) * size) - 0.5; // atlas pixels (relative to texel center)
     float receiver = clip.z + 0.0002;
     float tanSun = asfloat(f.shadow.w);
     if (tanSun > 0.0)
@@ -859,10 +1142,22 @@ float sunShadow(FrameConstants f, float3 worldPos, float3 n)
             float4 s = mkShadowGather(f.shadow.x, (base + 1.0) / dims, receiver);
             lit += lerp(lerp(s.w, s.z, w.x), lerp(s.x, s.y, w.x), w.y);
         }
-        float fadeSoft = saturate((f.shadowSplits.y - viewDepth) / (f.shadowSplits.y * 0.1));
-        return lerp(1.0, lit / 8.0, fadeSoft);
+        return lit / 8.0;
     }
     float lit = 0.0;
+    if (smoothed)
+    {
+        // Nine bilinear taps two texels apart, weighted 1 2 1 in each direction
+        [unroll] for (int y = -1; y <= 1; ++y)
+            [unroll] for (int x = -1; x <= 1; ++x)
+            {
+                float2 t = texel + float2(x, y) * 2.0;
+                float2 base = floor(t), w = t - base;
+                float4 s = mkShadowGather(f.shadow.x, (base + 1.0) / dims, receiver);
+                lit += lerp(lerp(s.w, s.z, w.x), lerp(s.x, s.y, w.x), w.y) * float((2 - abs(x)) * (2 - abs(y)));
+            }
+        return lit / 16.0;
+    }
     [unroll] for (uint i = 0; i < 4; ++i)
     {
         float2 offset = float2((i & 1u) ? 1.0 : -1.0, (i & 2u) ? 1.0 : -1.0);
@@ -871,7 +1166,43 @@ float sunShadow(FrameConstants f, float3 worldPos, float3 n)
         float4 s = mkShadowGather(f.shadow.x, (base + 1.0) / dims, receiver); // (0,1) (1,1) (1,0) (0,0)
         lit += lerp(lerp(s.w, s.z, w.x), lerp(s.x, s.y, w.x), w.y);
     }
-    lit *= 0.25;
+    return lit * 0.25;
+}
+
+// Where cascade c ends, along camera forward
+float cascadeEnd(FrameConstants f, uint c)
+{
+    if (c + 1 >= f.shadow.y)
+        return f.shadowSplits.y;
+    return c == 0 ? f.shadowSplits.x : (c == 1 ? f.shadowFar.x : f.shadowFar.y);
+}
+
+uint cascadeFor(FrameConstants f, float viewDepth)
+{
+    uint c = 0;
+    [unroll] for (uint i = 0; i < 3; ++i)
+        if (c + 1 < f.shadow.y && viewDepth >= cascadeEnd(f, c))
+            ++c;
+    return c;
+}
+
+float sunShadow(FrameConstants f, float3 worldPos, float3 n)
+{
+    if (f.shadow.y == 0)
+        return 1.0;
+    float viewDepth = dot(worldPos - f.shadowOrigin.xyz, f.shadowForward.xyz);
+    if (viewDepth >= f.shadowSplits.y)
+        return 1.0;
+    uint c = cascadeFor(f, viewDepth);
+    float lit = cascadeShadow(f, c, worldPos, n);
+    if (f.shadowFilter.x > 0.0 && c + 1 < f.shadow.y) // crossfade into the next cascade over the end of this one
+    {
+        float end = cascadeEnd(f, c);
+        float band = (end - (c == 0 ? 0.0 : cascadeEnd(f, c - 1))) * f.shadowFilter.x;
+        float t = saturate((viewDepth - (end - band)) / band);
+        if (t > 0.0)
+            lit = lerp(lit, cascadeShadow(f, c + 1, worldPos, n), t);
+    }
     float fade = saturate((f.shadowSplits.y - viewDepth) / (f.shadowSplits.y * 0.1)); // fades over the last 10%
     return lerp(1.0, lit, fade);
 }
@@ -887,15 +1218,15 @@ float3 heatRamp(float t)
     return lerp(c, float3(0.95, 0.15, 0.1), saturate(t - 3.0));
 }
 
-// The cascade sunShadow reads for this pixel: 0 or 1, 2 beyond the shadow distance or with shadows off
+// The cascade sunShadow reads for this pixel: 0..3, 4 beyond the shadow distance or with shadows off
 uint shadowCascadeAt(FrameConstants f, float3 worldPos)
 {
     if (f.shadow.y == 0)
-        return 2;
+        return 4;
     float viewDepth = dot(worldPos - f.shadowOrigin.xyz, f.shadowForward.xyz);
     if (viewDepth >= f.shadowSplits.y)
-        return 2;
-    return (viewDepth < f.shadowSplits.x || f.shadow.y == 1) ? 0 : 1;
+        return 4;
+    return cascadeFor(f, viewDepth);
 }
 #endif
 
@@ -1211,6 +1542,8 @@ void waterSurroundings(inout FrameConstants frame, float3 p, inout float3 albedo
 float4 PSMain(VSOutput input, bool isFront : SV_IsFrontFace) : SV_Target
 {
     FrameConstants frame = loadFrame();
+    g_probePoint = input.worldPos;
+    if (frame.probes.z != 0) g_mkGradScale = asfloat(frame.probes.z);
     if (frame.waterPlane.y > 0.0 && input.worldPos.y < frame.waterPlane.x - 0.03) // the mirrored pass: only what is above the surface
         discard;
     Material mat = loadMaterial(frame, input.material);
@@ -1325,10 +1658,12 @@ float4 PSMain(VSOutput input, bool isFront : SV_IsFrontFace) : SV_Target
             return float4(metallic.xxx, 1.0);
         return float4(emissive, 1.0);
     }
-    if (pc.debugView == 13) // shadow cascades: 0 green, 1 yellow, none gray
+    if (pc.debugView == 13) // shadow cascades: 0 green, 1 yellow, 2 orange, 3 blue, none gray
     {
         uint c = shadowCascadeAt(frame, input.worldPos);
         float3 tint = c == 0 ? float3(0.2, 0.8, 0.25) : (c == 1 ? float3(0.95, 0.8, 0.15) : float3(0.5, 0.5, 0.5));
+        if (c == 2 || c == 3)
+            tint = c == 2 ? float3(0.95, 0.45, 0.15) : float3(0.25, 0.45, 0.95);
         return float4(tint * (0.35 + 0.65 * halfLambert), 1.0);
     }
     if (pc.debugView == 16) // Forward+ light clusters: lights in this pixel's cluster, blue (1) to red (all kept), magenta where lights were dropped, gray = off
@@ -1386,15 +1721,53 @@ float4 PSMain(VSOutput input, bool isFront : SV_IsFrontFace) : SV_Target
     float3 diffuse = albedo * (1.0 - metallic);
     float3 ambientSpecular = hasReflection(frame, input.probe) ? reflection(frame, reflect(-v, n), roughness, input.probe) * envBrdf(f0, roughness, ndv)
                                               : f0 * ambient * (1.0 - roughness * 0.7); // old approximation without an HDRI
+    float3 sunDiffuse = diffuse * (frame.sunColor.rgb * (halfLambert * halfLambert * shadow));
+    float3 sunSpecular = specular * frame.sunColor.rgb * shadow;
+    float3 ambientDiffuse = diffuse * ambient;
+    g_physical = frame.water2.y != 0u;
+    if (g_physical)
+    {
+        // Specular antialiasing (Tokuyoshi and Kaplanyan 2019): normals that change within a pixel widen the highlight instead of sparkling
+        float3 dx = ddx(n), dy = ddy(n);
+        float kernel = min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18);
+        roughness = sqrt(sqrt(saturate(a2 + kernel)));
+        float3 ab = envBrdf(1.0, roughness, ndv); // reflected share of white light by one bounce
+        g_energy = 1.0 + f0 * (1.0 / max(ab.x, 0.1) - 1.0);
+        g_coat = saturate(mat.clearcoat);
+        g_coatRoughness = clamp(mat.clearcoatRoughness, 0.04, 1.0);
+        g_coatNormal = terrain ? n : normalize(input.normal) * (isFront ? 1.0 : -1.0);
+        float occlusion = 1.0;
+        if (!terrain && mat.occlusionTexture != kNoTexture)
+            occlusion = saturate(1.0 + mat.occlusionStrength * (sampleTexture(mat.occlusionTexture, input.uv, float4(1, 1, 1, 1)).r - 1.0));
+        float3 specularColor = envBrdf(f0, roughness, ndv) * g_energy;
+        float specularOcclusion = saturate(pow(ndv + occlusion, exp2(-16.0 * roughness - 1.0)) - 1.0 + occlusion); // Lagarde
+        ambientSpecular = (hasReflection(frame, input.probe) ? reflection(frame, reflect(-v, n), roughness, input.probe) * specularColor
+                                                             : f0 * ambient * (1.0 - roughness * 0.7)) * specularOcclusion;
+        ambientDiffuse = diffuse * (1.0 - saturate(specularColor)) * ambient * occlusion;
+        physicalLight(n, v, l, diffuse, f0, roughness, sunDiffuse, sunSpecular);
+        sunDiffuse *= frame.sunColor.rgb * shadow;
+        sunSpecular *= frame.sunColor.rgb * shadow;
+        if (g_coat > 0.0)
+        {
+            // What the coat reflects of the surroundings, taken from what is under it
+            float cndv = max(dot(g_coatNormal, v), 1e-4);
+            float under = 1.0 - g_coat * (0.04 + 0.96 * pow(1.0 - cndv, 5.0));
+            float3 coatEnv = hasReflection(frame, input.probe)
+                                 ? reflection(frame, reflect(-v, g_coatNormal), g_coatRoughness, input.probe) * (envBrdf(0.04, g_coatRoughness, cndv).x * g_coat)
+                                 : ambient * (1.0 - under);
+            ambientDiffuse *= under;
+            ambientSpecular = ambientSpecular * under + coatEnv * specularOcclusion;
+        }
+    }
 #if DEBUG_VIEWS
     if (pc.debugView == 10) // sun only: diffuse and specular with the shadow
-        return float4(diffuse * frame.sunColor.rgb * (halfLambert * halfLambert * shadow) + specular * frame.sunColor.rgb * shadow, 1.0);
+        return float4(sunDiffuse + sunSpecular, 1.0);
     if (pc.debugView == 11) // ambient only
-        return float4(diffuse * ambient, 1.0);
+        return float4(ambientDiffuse, 1.0);
     if (pc.debugView == 12) // reflections only
         return float4(ambientSpecular, 1.0);
 #endif
-    float3 color = diffuse * (frame.sunColor.rgb * (halfLambert * halfLambert * shadow) + ambient) + specular * frame.sunColor.rgb * shadow +
+    float3 color = sunDiffuse + ambientDiffuse + sunSpecular +
                    ambientSpecular + emissive + pointLights(frame, input.lights, input.position.xy, input.worldPos, n, v, diffuse, f0, roughness);
 #elif LIGHTING_MODEL == 1
     // Toon: diffuse via ramp texture (half Lambert → color steps), highlight is a single hard-edged spot. Metals tint highlights/environment
@@ -1809,7 +2182,7 @@ void PSShadow(VSOutput input)
 }
 
 // Skybox: one fullscreen triangle (no vertex buffer). Drawn before 3D without depth; 3D covers it. Doesn't get fog
-// Without a sky HDRI it's a gradient of the scene's fog and sky colors
+// Without a sky HDRI it's the procedural sky, or a gradient of the scene's fog and sky colors
 struct SkyOutput
 {
     float4 position : SV_Position;
@@ -1831,7 +2204,9 @@ float4 PSSky(SkyOutput input) : SV_Target
     float4 world = mul(float4(input.clip, 1.0, 1.0), frame.invViewProj); // near plane (reversed-Z)
     float3 d = normalize(world.xyz / world.w - frame.cameraPos.xyz);
     float3 color;
-    if (frame.env.w != 0)
+    if (frame.env.w == 2)
+        color = skyRadiance(frame, d) + skySunDisk(frame, d);
+    else if (frame.env.w != 0)
         color = mkSampleCubeLevel(frame.env.x, g_linearClamp, envDirection(frame, d), 0).rgb * frame.envParams.x;
     else // no HDRI: fog color at the horizon (where fogged 3D meets it) up to the sky color overhead
         color = lerp(frame.fogColor.rgb, frame.skyColor.rgb, sqrt(saturate(d.y)));

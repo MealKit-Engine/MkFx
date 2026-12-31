@@ -416,6 +416,7 @@ const std::vector<Field>& fields() {
         MKFX_FIELD_IF(friction, Float, "Friction", "Speed along the surface lost at a hit (0 to 1)", "Motion", 0, 1, false, "collide"),
         MKFX_FIELD_IF(hitLoss, Float, "Life lost at a hit", "Share of its lifetime a particle loses at a hit (1: it is gone)", "Motion", 0, 1, false, "collide"),
         MKFX_CHOICE(draw, "Draw as", "Sprite: faces the camera. Stretched: along its way. Ribbon: a band through the particles in the order they were born. Beam: a line to a point. Mesh: a model. Distortion: bends the picture behind it", "Look", "sprite", "stretched", "ribbon", "beam", "mesh", "distortion"),
+        MKFX_CHOICE_IF(facing, "Facing", "Camera: it turns to the viewer. Flat: it lies across the main direction, on the ground for one that points up", "Look", nullptr, "camera", "flat"),
         MKFX_FIELD_IF(stretch, Float, "Stretch", "As long as the way of this time (s)", "Look", 0, 0.3f, false, "draw", "stretched"),
         MKFX_FIELD_IF(beamTo, Vec3, "Beam to", "Where the beam ends, from the effect's place (m). A game can aim it", "Look", -10, 10, false, "draw", "beam"),
         MKFX_FIELD_IF(beamNoise, Float, "Beam jitter", "How far the beam strays from its line (m)", "Look", 0, 1, false, "draw", "beam"),
@@ -497,6 +498,7 @@ const char* gpuProblem(const Effect& effect, size_t emitter) {
     if (e.prewarm > 0.0f) return "it has a prewarm";
     if (e.light > 0.0f) return "its particles give light";
     if (e.sort == Sort::Distance) return "it is sorted by distance";
+    if (e.facing == Facing::Flat && e.draw == Draw::Sprite) return "its particles lie flat";
     const Emitter plain;
     if (!(e.offset == plain.offset) || e.arc != plain.arc || e.shell != plain.shell) return "it has an offset, an arc or a shell";
     if (!(e.speedScale == plain.speedScale) || !(e.orbit == plain.orbit) || !(e.radial == plain.radial)) return "it has a speed over life, an orbit or a radial speed";
@@ -504,7 +506,7 @@ const char* gpuProblem(const Effect& effect, size_t emitter) {
 }
 
 bool hasLook(const Emitter& e) {
-    return e.draw != Draw::Sprite || !e.texture.empty() || e.lit == YesNo::Yes || !e.shader.empty() || e.blend == Blend::Multiply;
+    return e.draw != Draw::Sprite || e.facing == Facing::Flat || !e.texture.empty() || e.lit == YesNo::Yes || !e.shader.empty() || e.blend == Blend::Multiply;
 }
 
 std::vector<UsedFile> usedFiles(const Effect& effect) {

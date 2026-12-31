@@ -32,7 +32,7 @@ inline mkrender::ParticleLook toLook(const Drawn& d, uint32_t flags, uint32_t te
     p.size = d.size, p.sizeEnd = d.sizeEnd;
     p.color = d.color.value, p.colorEnd = d.colorEnd.value;
     p.softness = d.softness;
-    p.flags = flags | (d.segment ? mkrender::kLookSegment : 0u);
+    p.flags = flags | (d.segment ? mkrender::kLookSegment : 0u) | (d.flat ? mkrender::kLookFlat : 0u);
     p.texture = texture;
     p.rotation = d.segment ? mkrender::packDirection(toRender(d.startWay)) : mkrender::particleBits(d.rotation);
     p.frameMix = d.segment ? mkrender::packDirection(toRender(d.endWay)) : mkrender::particleBits(d.cellMix);

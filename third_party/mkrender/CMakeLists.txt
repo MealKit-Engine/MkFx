@@ -19,7 +19,7 @@
 #   MKRENDER_USER_CONFIG       header with the host's own math/mesh/image types (include/mkrender/Config.h), and
 #   MKRENDER_USER_CONFIG_INCLUDE_DIRS  the folders it needs
 cmake_minimum_required(VERSION 3.25)
-project(mkrender VERSION 0.35.0 LANGUAGES C CXX)
+project(mkrender VERSION 0.44.0 LANGUAGES C CXX)
 
 set(MKRHI_BACKEND "DX12" CACHE STRING "mkrhi graphics backend (DX12, Vulkan or WebGPU)")
 set_property(CACHE MKRHI_BACKEND PROPERTY STRINGS DX12 Vulkan WebGPU)
@@ -365,6 +365,8 @@ if(MKRENDER_DXC)
     mkrender_shader(Decal.hlsl VSMain vs_6_6 g_DecalVS)
     mkrender_shader(Decal.hlsl PSMain ps_6_6 g_DecalPS)
     mkrender_shader(ProbeGi.hlsl CSMain cs_6_6 g_ProbeGiCS)
+    mkrender_shader(ProbeDepth.hlsl VSMain vs_6_6 g_ProbeDepthVS)
+    mkrender_shader(ProbeDepth.hlsl PSMain ps_6_6 g_ProbeDepthPS)
     mkrender_shader(Fog.hlsl CSMain cs_6_6 g_FogCS)
     mkrender_shader(Fog.hlsl VSMain vs_6_6 g_FogVS)
     mkrender_shader(Fog.hlsl PSApply ps_6_6 g_FogApplyPS)
@@ -376,6 +378,7 @@ if(MKRENDER_DXC)
     mkrender_shader(Taa.hlsl VSMain vs_6_6 g_TaaVS)
     mkrender_shader(Taa.hlsl PSVelocity ps_6_6 g_TaaVelocityPS)
     mkrender_shader(Taa.hlsl PSResolve ps_6_6 g_TaaResolvePS)
+    mkrender_shader(Taa.hlsl PSUpscale ps_6_6 g_TaaUpscalePS)
     mkrender_shader(Ssao.hlsl VSMain vs_6_6 g_SsaoVS)
     mkrender_shader(Ssao.hlsl PSAo ps_6_6 g_SsaoAoPS)
     mkrender_shader(Ssao.hlsl PSGtao ps_6_6 g_SsaoGtaoPS)
@@ -402,6 +405,9 @@ if(MKRENDER_DXC)
     mkrender_shader(UiBlur.hlsl PSBlur ps_6_6 g_UiBlurPS)
     # Forward+ light culling (shaders/LightCull.hlsl, include/mkrender/LightCluster.h); tests/ComputeTest.cpp checks it against the CPU reference
     mkrender_shader(LightCull.hlsl CSMain cs_6_6 g_LightCullCS)
+    if(NOT MKRHI_BACKEND STREQUAL "WebGPU") # Renderer::autoExposureSupported
+        mkrender_shader(AutoExposure.hlsl CSMain cs_6_6 g_AutoExposureCS)
+    endif()
     # Compute test shaders (tests/ComputeTest.cpp)
     mkrender_shader(ComputeTest.hlsl CSFill cs_6_6 g_ComputeFillCS)
     mkrender_shader(ComputeTest.hlsl CSAdd cs_6_6 g_ComputeAddCS)
@@ -419,6 +425,8 @@ if(MKRENDER_DXC)
         include/mkrender/Renderer.h
         include/mkrender/DrawList.h
         src/mkrender/Renderer.cpp
+        src/mkrender/Sky.h
+        src/mkrender/Sky.cpp
         ${mkrender_shader_headers})
     target_include_directories(mkrender PUBLIC include PRIVATE src ${MKRENDER_SHADER_OUT})
     target_link_libraries(mkrender PUBLIC mkrhi)

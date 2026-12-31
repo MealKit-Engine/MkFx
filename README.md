@@ -39,7 +39,7 @@ build reread it on their own, so a save shows in the game at once.
 - **Bake to flipbook** (File): the effect drawn by the game's renderer from the front into one picture with transparency, a cell per moment, for far away
   or for many at once. A looping effect's flipbook closes on itself.
 - **Effect** inspector: the effect's **emitters** (add, duplicate, remove, order: a later one is drawn in front), its **parameters** (numbers and
-  colors a game may set by name), and the fields of the selected emitter (Emission, Motion, Look). Beside the shapes: an **offset** per emitter, an **arc** and a **shell** of the sphere, cone or ring, and over a particle's life **speed**, **orbit** around the main direction and **radial speed**. The `...` button of a field makes it change
+  colors a game may set by name), and the fields of the selected emitter (Emission, Motion, Look). Beside the shapes: an **offset** per emitter, an **arc** and a **shell** of the sphere, cone or ring, and over a particle's life **speed**, **orbit** around the main direction and **radial speed**. A sprite can **face** the camera or lie **flat** (on the ground, for rings and marks). The `...` button of a field makes it change
   over the particle's life, take a value between two (each particle its own), or be multiplied by a parameter. On a curve or color ramp a
   double-click adds a point, drag moves it, right-click removes it; a picked point says how it goes on to the next (straight, smooth, slow start, slow end, hold).
   Lines the engine would ignore are listed; saving drops them. Undo/redo (Ctrl+Z / Ctrl+Y), save (Ctrl+S), save all (Ctrl+Shift+S).

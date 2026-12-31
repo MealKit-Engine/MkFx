@@ -32,6 +32,7 @@ int main() {
     reason([](mkfx::Effect& fx) { fx.emitters[0].light = 1.0f; });
     reason([](mkfx::Effect& fx) { fx.emitters[0].sort = mkfx::Sort::Distance; });
     reason([](mkfx::Effect& fx) { fx.emitters[0].arc = 90.0f; });
+    reason([](mkfx::Effect& fx) { fx.emitters[0].facing = mkfx::Facing::Flat; });
     reason([](mkfx::Effect& fx) { fx.emitters[0].orbit = mkfx::Curve(1.0f); });
     return mkkit::checkStrings(TOOL_SOURCE_DIR, STRINGS_DIR, 10) || missing;
 }
