@@ -6,6 +6,7 @@
 //   MkFx --convert <file.fx>...   writes each file again in the newest format (one that is there already stays as it is)
 //   MkFx --write effects/<name>.fx --from <text file> --project <folder> [--base <text file>] [--dry-run]   the whole new text of an effect, checked first
 //   MkFx --undo-write effects/<name>.fx --project <folder> [--dry-run]   takes the last --write back (mkcontract/Write.h)
+//   MkFx --check-files --project <folder>   what is wrong with every effect of the project, or with the ones given with --check-file effects/<name>.fx
 //   MkFx --rename <effect> <new name> --project <folder>   the .fx file and the .feedback lines that use it
 //   MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   what one burst of each effect costs, heaviest first (mkfx/Sim.h
 //        Cost); exit code 1 when one draws more than n screens (none given: only prints)
@@ -212,7 +213,7 @@ int main(int argc, char** argv) {
     }
     if (write.asked()) {
         write.project = project;
-        return mkcontract::runWrite(write, {{mkfx::kExtension}, [&](const std::string& text) { return mkfx::tool::writeFindings(project, write.file, text); }});
+        return mkcontract::runWrite(write, {{mkfx::kExtension}, [&](const std::string& text) { return mkfx::tool::writeFindings(project, write.file, text, write.check); }});
     }
     if (checking) return check(checks);
     if (converting) return convert(checks);

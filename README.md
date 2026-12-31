@@ -49,6 +49,7 @@ MkFx --convert <file.fx>...    # writes format 1 files again as format 2 (no win
 MkFx --rename <effect> <new name> --project <folder>   # the .fx file and every place in the project that uses it, all or nothing
 MkFx --write <effects/x.fx> --from <text file> --project <folder> [--base <text file>] [--dry-run]   # no window: the whole new text of that file under assets, checked first; prints the difference, exit 1 when it brings in a mistake (MealKit-Contract docs/CONTRACT.md "Writing asset files")
 MkFx --undo-write <effects/x.fx> --project <folder> [--dry-run]   # takes back the newest --write of that file, unless it was changed since
+MkFx --check-files --project <folder>   # no window: what is wrong with every effect of the project and its modules, exit 1 on an error; --check-file <effects/x.fx> for one
 MkFx --uses <asset> --project <folder>   # no window: every place in the project that names the asset (a path under assets, or a folder of them)
 MkFx --rename-asset <asset> --to <path> --project <folder> [--dry-run] [--anyway]   # renames or moves it and changes all these places, all or nothing
 MkFx --undo-rename --project <folder> [--dry-run]   # takes the newest rename back, unless one of its files was changed since

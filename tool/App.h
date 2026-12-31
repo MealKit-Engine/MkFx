@@ -5,7 +5,6 @@
 // game reread on their own (module-feedback pollEffects), so a save shows in the game at once.
 #include "Doc.h"
 #include "GameView.h"
-#include "LivePreview.h"
 #include "Model.h"
 #include "Reaction.h"
 #include "Sound.h"
@@ -24,6 +23,8 @@
 #include <mkkit/Shell.h>
 #include <mkkit/Status.h>
 #include <mkkit/UndoStack.h>
+
+#include <mkcontract/Preview.h>
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -220,10 +221,8 @@ private:
     bool m_showA = false;
     std::map<std::string, Effect> m_keptA; // by effect
     // Edits shown in running games
-    LivePreview m_livePreview;
+    mkcontract::live::Preview m_livePreview; // unsaved effects in the running games of the project
     bool m_live = true;
-    double m_liveCheck = 0.0;
-    std::vector<mkcontract::live::Instance> m_games;
     int m_background = 0; // 0 dark, 1 gray, 2 light
     // As the game draws it. Where that can't be, or m_simple: soft discs and flat pictures through ImGui
     GameView m_view;
