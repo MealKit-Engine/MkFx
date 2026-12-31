@@ -387,7 +387,7 @@ The game's renderer = 게임 렌더러
 Tone mapping = 톤 매핑
 Volume = 음량
 What the project's .feedback files play with the effect: sound, light, shake, flash, hit stop and shockwave = 프로젝트의 .feedback 파일이 이펙트와 함께 재생하는 것: 소리, 빛, 흔들림, 번쩍임, 히트 스톱, 충격파
-the renderer needs X11 (XWayland) = 렌더러에는 X11(XWayland)이 필요해요
+the renderer needs an X11 or Wayland window = 렌더러에는 X11 또는 Wayland 창이 필요해요
 this build has no renderer (it was made without DXC) = 이 빌드에는 렌더러가 없어요 (DXC 없이 만들었어요)
 no sound device = 소리 장치가 없어요
 Trail = 꼬리
@@ -444,3 +444,10 @@ Wobble = 일렁임
 Undo asset rename = 에셋 이름 바꾸기 되돌리기
 Cannot open %s: %s = %s을(를) 열 수 없어요: %s
 %d place(s) have the same word, such as game code, and keep it: look at Where it is used. = 게임 코드처럼 같은 단어가 있는 %d곳은 그대로 둬요. 사용하는 곳 보기에서 확인하세요.
+
+# Assets panel, files dropped on the window, file dialogs
+Assets = 에셋
+Cannot open the file dialog: %s = 파일 창을 열 수 없어요: %s
+That effect isn't in this project: %s = 이 프로젝트의 이펙트가 아니에요: %s
+Drop pictures, a model or an effect = 그림, 모델, 이펙트를 놓을 수 있어요
+Select an effect first: the pictures go into its emitter = 먼저 이펙트를 선택하세요. 그림은 그 이미터에 들어가요

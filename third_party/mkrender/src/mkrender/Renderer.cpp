@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -77,6 +78,11 @@
 #include "g_ShaftVS.h"
 #include "g_UberPS.h"
 #include "g_UiPS.h"
+#include "g_DisplayPS.h"
+#include "g_DisplayVS.h"
+#include "g_UiBlurVS.h"
+#include "g_UiHalfPS.h"
+#include "g_UiBlurPS.h"
 #include "g_UiVS.h"
 
 namespace mkrender {
@@ -220,6 +226,11 @@ struct ForwardPush {
     u32 surface = 0; // Forward.hlsl pc.surface (kAllSurfaces in debug views)
     f32 boxCenter[4] = {}; // mesh draws: quantization box (GpuVertex position = center + snorm * extent)
     f32 boxExtent[4] = {};
+    void setOffsets(u32 at) { // skinned meshes: ring offset of the vertex offsets (~0u = none), in the two spare words (Forward.hlsl vertexOffset)
+        if (at == ~0u) return;
+        std::memcpy(&boxCenter[3], &at, sizeof(at));
+        boxExtent[3] = 1.0f;
+    }
 };
 
 // GPU vertex (24 bytes, 32 with SkinWeights): Vertex quantized at upload. The CPU Vertex (36 bytes) stays as is
@@ -264,11 +275,23 @@ struct UiPush {
     f32 screenSize[2] = {};
     u32 ring = 0;
     u32 quadOffset = 0;
-    u32 glyphAtlas = 0;
-    u32 imageAtlas = 0;
+    u32 glyphAtlas[kUiMaxAtlasPages] = {};
+    u32 imageAtlas[kUiMaxAtlasPages] = {};
     u32 firstQuad = 0; // where this draw starts in the list
-    u32 pad = 0;
+    u32 layer = 0;     // what a blur draws, the highest bit: opaque
+    f32 layerScale[2] = {}; // 0: blurs draw nothing
 };
+static_assert(sizeof(UiPush) == mkrhi::Device::kPushConstantBytes);
+
+struct UiBlurPush { // shaders/UiBlur.hlsl BlurPush
+    f32 area[4] = {};
+    f32 scale[2] = {};
+    f32 step[2] = {};
+    u32 source = 0;
+    f32 sigma = 0.0f;
+    f32 pad[2] = {};
+};
+static_assert(sizeof(UiBlurPush) == 48);
 
 // shaders/Post.hlsl PostPush (48 bytes)
 struct PostPush {
@@ -427,7 +450,7 @@ static f32 halton(u32 index, u32 base) {
     return result;
 }
 
-// shaders/Post.hlsl PostConstants (upload ring, 96 bytes)
+// shaders/Post.hlsl PostConstants (upload ring, 112 bytes)
 struct PostConstants {
     f32 exposure[4]; // exposure scale, bloom strength, vignette strength, vignette softness
     f32 effects[4];  // grain, chromatic aberration, time, sharpening
@@ -435,8 +458,21 @@ struct PostConstants {
     f32 bloom[4];    // bloom color, threshold
     f32 region[4];   // scene region uv
     f32 sceneSize[4];
+    f32 display[4]; // HDR output: the brightest highlight (1 = paper white; 0 = ordinary output)
 };
-static_assert(sizeof(PostConstants) == 96);
+static_assert(sizeof(PostConstants) == 112);
+// shaders/Display.hlsl
+struct DisplayPush {
+    u32 source, mode;
+    f32 texel[2], paperWhite, peak, seed, pad;
+};
+static_assert(sizeof(DisplayPush) == 32);
+u16 toHalf(f32 v) { // 0 < v < 65504, normal values only
+    int exponent = 0;
+    const f32 fraction = std::frexp(v, &exponent); // 0.5..1
+    return static_cast<u16>(std::clamp(exponent + 14, 1, 30) << 10 | static_cast<int>((fraction * 2.0f - 1.0f) * 1024.0f));
+}
+f32 srgbEncode(f32 v) { return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f; }
 constexpr u32 kPostToneMap = 1u, kPostFxaa = 2u, kPostDither = 4u, kPostSharpen = 8u, kPostPunchy = 16u; // Post.hlsl kPost*
 constexpr u32 kLutWidth = kLutSize * kLutSize; // 32³ as a horizontal strip 1024 × 32 (32 cells per blue slice)
 
@@ -482,6 +518,11 @@ struct GpuMesh {
     }
 };
 
+const std::vector<BoneMatrix>& identityPalette() {
+    static const std::vector<BoneMatrix> identity(64, BoneMatrix{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}});
+    return identity;
+}
+
 // Skin pipeline: the same desc with the vertex shader (SKINNED=1) and two joint attributes, 32-byte vertex stride
 mkrhi::PipelineDesc skinnedDesc(mkrhi::PipelineDesc d, mkrhi::ShaderCode vs) {
     d.vs = vs;
@@ -524,6 +565,35 @@ struct Renderer::Impl {
     mkrhi::PipelineDesc forwardDebugDesc, forwardDebugSkinDesc;
 #endif
     mkrhi::Pipeline ui, uiInvert, uiAdd, uiMultiply, uiScreen; // one per blend of a quad (kUiBlendMask)
+    mkrhi::Pipeline uiHalf, uiBlur; // shaders/UiBlur.hlsl
+    mkrhi::PipelineDesc uiHalfDesc, uiBlurDesc;
+    // For the UI's blurs, made at the first one: the layers and a copy of the back buffer, then two of each halving (0: whole size)
+    static constexpr u32 kUiHalves = 6;
+    mkrhi::RenderTarget uiLayers[kUiMaxLayers], uiBehind, uiShrunk[kUiHalves][2];
+    u32 uiShrunkSize(u32 halves, bool down) const { return std::max(1u, ((down ? device.height() : device.width()) + (1u << halves) - 1u) >> halves); }
+    mkrhi::RenderTarget uiTarget(mkrhi::RenderTarget& target, u32 halves = 0) {
+        if (!target) target = device.createRenderTarget(uiShrunkSize(halves, false), uiShrunkSize(halves, true), mkrhi::TargetKind::Canvas);
+        return target;
+    }
+    // HDR output (setHdrOutput): beginFrame picks the display mode (syncDisplay), the overlay then draws to the device's canvas and endFrame turns that
+    // into the display's values (shaders/Display.hlsl)
+    HdrOutput hdr;
+    bool hdrChanged = false;
+    mkrhi::DisplayInfo display;
+    std::chrono::steady_clock::time_point displayAsked{}; // when display was filled
+    mkrhi::DisplayMode displayMode = mkrhi::DisplayMode::Sdr;
+    mkrhi::Pipeline encode, encodeSdr; // to the back buffer, to an 8-bit target
+    mkrhi::PipelineDesc encodeDesc;
+    mkrhi::RenderTarget captureCopy; // 8-bit picture of a HDR frame (requestCapture), that frame only
+    bool captureNow = false;         // this frame is drawn without highlights and brightness, for captureFn
+    bool captureCodes = false;       // requestDisplayCapture
+    const mkrhi::DisplayInfo& displayInfo();
+    void syncDisplay();
+    void encodeDisplay();
+    f32 hdrPeak() const { return hdr.peak > 0.0f ? hdr.peak : display.maxNits > 0.0f ? display.maxNits : 1000.0f; }
+    bool hdrFrame() const { return displayMode != mkrhi::DisplayMode::Sdr && (!captureNow || captureCodes); }
+    // Blurs a part of a target of the window's size and tells push where the result is
+    void blurUi(mkrhi::RenderTarget source, const f32 box[4], f32 radius, UiPush& push);
     // shaders/ParticleLook.hlsl: [0] blends, [1] multiplies, [2] and [3] the same for GPU particles. [0] of the list is the built-in shader, then createParticleShader's
     struct LookShader {
         mkrhi::Pipeline pipeline[4];
@@ -644,7 +714,26 @@ struct Renderer::Impl {
         MeshId mesh;
         u32 offset, count; // the copy of the moving instances in the upload ring
         u32 palette = 0, prevPalette = 0; // skinned meshes: this and last frame's palettes (ring offsets), one instance
+        u32 vertexOffsets = ~0u;          // and their vertex offsets
     };
+    u32 vertexOffsets = ~0u;     // set by drawSkinned around drawMesh: ring offset of the vertex offsets
+    u64 frameSerial = 0;         // PackedOffsets::frame
+    // Ring offset of a list's vertex offsets, uploaded by the first pass of the frame that draws them (~0u = none, or the ring is full: drawn unmoved)
+    u32 uploadOffsets(const PackedOffsets* offsets) {
+        if (!offsets || offsets->empty()) return ~0u;
+        if (offsets->frame == frameSerial) return offsets->uploaded;
+        const u64 bytes = offsets->words.size() * sizeof(u32);
+        u64 at = 0;
+        offsets->frame = frameSerial;
+        offsets->uploaded = ~0u;
+        if (u8* cpu = device.allocUpload(bytes, kRingAlignment, &at)) {
+            std::memcpy(cpu, offsets->words.data(), bytes);
+            offsets->uploaded = static_cast<u32>(at);
+        } else {
+            warnOverflow(bytes);
+        }
+        return offsets->uploaded;
+    }
     u32 prevPaletteOffset = ~0u; // set by drawSkinned around drawMesh when the caller gave last frame's palette
     std::vector<VelocityDraw> velocityDraws;
     std::vector<InstanceData> velocityScratch;
@@ -697,6 +786,7 @@ struct Renderer::Impl {
         mkrhi::RenderTarget reflection; // the mirrored scene of planar reflection, half size (main view, made when first asked for)
         u32 width = 0, height = 0;
         u32 bloomSize[kBloomLevels][2] = {};
+        u32 boost = 1; // photo: this many times the usual size, so what is measured in pixels grows along (requestPhoto)
         f32 exposureScale = 1.0f; // the last runPost: what pixelInspect reports
         f32 sampleScale = 1.0f;   // and the render scale (output pixel × scale = scene texel)
     };
@@ -753,12 +843,26 @@ struct Renderer::Impl {
     f32 taaFeedback = 0.9f;
     bool taaOn = false;           // this frame: enabled, supported, no dynamic resolution, no view mode (decided in writeFrameConstants)
     f32 taaJitter[2] = {};
-    u32 taaFrame = 0;
-    bool taaHistoryValid = false;
-    Mat4 taaCurVP, taaPrevVP;     // unjittered
-    mkrhi::RenderTarget taaVel, taaOut[2];
+    Mat4 taaCurVP;                // unjittered
+    struct ViewHistory {          // what a view keeps from its last frame (split screen: every view its own)
+        u32 frame = 0;
+        bool valid = false;
+        Mat4 prevVP;              // unjittered
+        mkrhi::RenderTarget out[2];
+        u32 write = 0;            // the out index written this frame (the other holds the history)
+    };
+    ViewHistory histories[kMaxViews];
+    ViewHistory& history() { return histories[view]; }
+    u32 view = 0;                 // the view being drawn (nextView)
+    u32 lastViews = 1;            // views of the last frame
+    mkrhi::RenderTarget taaVel;
     u32 taaSize[2] = {};
-    u32 taaWrite = 0;             // the taaOut index written this frame (the other holds the history)
+    void dropHistory(u32 from) { // outside a frame
+        for (u32 i = from; i < kMaxViews; ++i) {
+            for (mkrhi::RenderTarget& t : histories[i].out) device.destroyRenderTarget(t), t = {};
+            histories[i].valid = false;
+        }
+    }
     bool ssaoGtaoOn = false; // setAmbientOcclusion gtao: the horizon based estimator instead of the hemisphere one
     mkrhi::RenderTarget ssaoTarget[2]; // half resolution of the main chain (created on first use, destroyed with the chain)
     u32 ssaoSize[2] = {};
@@ -799,6 +903,11 @@ struct Renderer::Impl {
     } pixelRequest;
     PixelInspect pixel;
     CaptureFn captureFn = nullptr; // requestCapture (next endFrame)
+    CaptureFn photoFn = nullptr; // requestPhoto: the next beginFrame takes it on
+    void* photoUser = nullptr;
+    u32 photoScale = 1;
+    bool photoFrame = false; // this frame is drawn larger and read back at endFrame
+    mkrhi::RenderTarget photoTarget; // Ldr, the size of mainChain, that frame only
     void* captureUser = nullptr;
     void drawSky(const FrameParams& p); // after writing frame constants, before 3D (sky HDRI, or the fog → sky color gradient)
     LightingModel lighting = LightingModel::Pbr;
@@ -818,7 +927,7 @@ struct Renderer::Impl {
     f32 hatchSpacing = 4.0f, hatchStrength = 0.0f, hatchThreshold = 0.6f; // setHatching (strength 0 = off)
 
     // 2D UI (shaders/Ui.hlsl): glyph SDF atlas + image atlas
-    mkrhi::Texture uiAtlas[2];
+    mkrhi::Texture uiAtlas[2][kUiMaxAtlasPages]; // the first page from the start, the others when something is on them
     struct TextureUpload {
         mkrhi::Texture texture;
         u32 bpp;
@@ -931,9 +1040,12 @@ struct Renderer::Impl {
             {"Ui.hlsl", &uiAdd, &uiAddDesc, "VSMain", "PSMain", ""},
             {"Ui.hlsl", &uiMultiply, &uiMultiplyDesc, "VSMain", "PSMain", ""},
             {"Ui.hlsl", &uiScreen, &uiScreenDesc, "VSMain", "PSMain", ""},
+            {"UiBlur.hlsl", &uiHalf, &uiHalfDesc, "VSMain", "PSHalf", ""},
+            {"UiBlur.hlsl", &uiBlur, &uiBlurDesc, "VSMain", "PSBlur", ""},
             {"Post.hlsl", &bloomDown, &bloomDownDesc, "VSMain", "PSBloomDown", ""},
             {"Post.hlsl", &bloomUp, &bloomUpDesc, "VSMain", "PSBloomUp", ""},
             {"Post.hlsl", &uber, &uberDesc, "VSMain", "PSUber", ""},
+            {"Display.hlsl", &encode, &encodeDesc, "VSMain", "PSMain", ""},
         };
         reloads.insert(reloads.end(), std::begin(others), std::end(others));
 #if MKRENDER_DEBUG_VIEWS
@@ -955,9 +1067,9 @@ struct Renderer::Impl {
         }
     }
 
-    // Copies pending atlas regions into this frame's upload ring (next frame if there's no room)
     void beginPass(GpuPass pass) {
         endPass();
+        if (view > 0 && pass != GpuPass::Ui) return; // a timer is written once per frame: the passes' times are the first view's
         openPass = static_cast<i32>(pass);
         device.cmd().beginTimer(static_cast<u32>(pass));
     }
@@ -966,6 +1078,7 @@ struct Renderer::Impl {
         openPass = -1;
     }
 
+    // Copies pending atlas regions into this frame's upload ring (next frame if there's no room)
     void flushUploads() {
         mkrhi::CommandList& cmd = device.cmd();
         size_t done = 0;
@@ -1168,6 +1281,11 @@ bool Renderer::init(const RendererDesc& desc) {
     ui.screenBlend = true;
     m->uiScreen = m->device.createPipeline(ui);
     m->uiScreenDesc = ui;
+    m->uiHalfDesc.vs = m->uiBlurDesc.vs = {g_UiBlurVS, sizeof(g_UiBlurVS)};
+    m->uiHalfDesc.ps = {g_UiHalfPS, sizeof(g_UiHalfPS)}, m->uiBlurDesc.ps = {g_UiBlurPS, sizeof(g_UiBlurPS)};
+    m->uiHalfDesc.target = m->uiBlurDesc.target = mkrhi::Target::Overlay;
+    m->uiHalfDesc.cullBack = m->uiBlurDesc.cullBack = false;
+    m->uiHalf = m->device.createPipeline(m->uiHalfDesc), m->uiBlur = m->device.createPipeline(m->uiBlurDesc);
     mkrhi::PipelineDesc sky;
     sky.vs = {g_SkyVS, sizeof(g_SkyVS)};
     sky.ps = {g_SkyPS, sizeof(g_SkyPS)};
@@ -1348,6 +1466,10 @@ bool Renderer::init(const RendererDesc& desc) {
     m->bloomDown = m->device.createPipeline(m->bloomDownDesc);
     m->bloomUp = m->device.createPipeline(m->bloomUpDesc);
     m->uber = m->device.createPipeline(m->uberDesc);
+    m->encodeDesc = post;
+    m->encodeDesc.vs = {g_DisplayVS, sizeof(g_DisplayVS)};
+    m->encodeDesc.ps = {g_DisplayPS, sizeof(g_DisplayPS)};
+    m->encodeDesc.target = mkrhi::Target::Present; // built at the first HDR frame
     m->addShaderReloads();
 
     createMaterial({}); // index 0: default white (meshes without material, boxes)
@@ -1358,8 +1480,8 @@ bool Renderer::init(const RendererDesc& desc) {
         identity[i * 3 + 2] = static_cast<f32>(i / (kLutSize * kLutSize)) / (kLutSize - 1);
     }
     createLut(identity.data()); // index 0: identity (for color blindness correction only)
-    m->uiAtlas[0] = m->device.createTexture(kUiAtlasSize, kUiAtlasSize, mkrhi::Format::R8Unorm);
-    m->uiAtlas[1] = m->device.createTexture(kUiAtlasSize, kUiAtlasSize, mkrhi::Format::Rgba8Unorm);
+    m->uiAtlas[0][0] = m->device.createTexture(kUiAtlasSize, kUiAtlasSize, mkrhi::Format::R8Unorm);
+    m->uiAtlas[1][0] = m->device.createTexture(kUiAtlasSize, kUiAtlasSize, mkrhi::Format::Rgba8Unorm);
     m->toonRamp = m->device.createTexture(kToonRampWidth, 1, mkrhi::Format::Rgba8Unorm);
     setToonRamp(nullptr);
     return true;
@@ -1641,16 +1763,31 @@ MeshId Renderer::createMesh(const MeshData& data) {
 }
 
 bool Renderer::beginFrame(const FrameParams& p) {
-    if (m && width() && height() && (m->mainChain.width != width() || m->mainChain.height != height()))
-        m->resizeChain(m->mainChain, width(), height()); // the HDR scene target is window size (deletion happens outside a frame)
+    if (m && width() && height()) {
+        m->syncDisplay();
+        if (m->captureCopy) m->device.destroyRenderTarget(m->captureCopy), m->captureCopy = {};
+        m->captureNow = m->captureFn && m->displayMode != mkrhi::DisplayMode::Sdr && !m->captureOut && !m->photoFn;
+        if (m->captureNow && !m->captureCodes) m->captureCopy = m->device.createRenderTarget(width(), height(), mkrhi::TargetKind::Ldr);
+        if (m->photoTarget) m->device.destroyRenderTarget(m->photoTarget), m->photoTarget = {};
+        m->photoFrame = m->photoFn && !m->captureOut && p.debugView == DebugView::None;
+        const u32 boost = m->photoFrame ? std::clamp(std::min(m->photoScale, kMaxPhotoSide / std::max({width(), height(), 1u})), 1u, 4u) : 1u;
+        const u32 w = width() * boost, h = height() * boost;
+        if (m->mainChain.width != w || m->mainChain.height != h) m->resizeChain(m->mainChain, w, h); // the HDR scene target is window size (deletion happens outside a frame)
+        m->mainChain.boost = boost;
+        if (m->photoFrame) m->photoTarget = m->device.createRenderTarget(w, h, mkrhi::TargetKind::Ldr);
+    }
     if (m) { // cluster buffers replaced last frame (destroying waits for the GPU, which is rare: the buffer only grows)
         for (const mkrhi::Buffer b : m->retiredClusterBuffers) m->device.destroyBuffer(b);
         m->retiredClusterBuffers.clear();
     }
+    if (m && m->view + 1 < m->lastViews) m->dropHistory(m->view + 1); // fewer views than the frame before: their pictures aren't needed
     if (m && m->giOn) m->ensureGi(); // outside a frame: the buffer and the face targets wait for the GPU
     if (!m || !m->mainChain.scene || !m->device.beginFrame()) return false;
     m->giList = nullptr;
     m->overlayBegun = false;
+    m->lastViews = m->view + 1;
+    m->view = 0;
+    ++m->frameSerial;
     m->applyQuality(); // restored by endFrame
     if (!m->surfaces.empty()) // materials, meshes and shaders change at any time: the margins are recomputed here, before culling
         for (GpuMesh& mesh : m->meshes) {
@@ -1660,14 +1797,42 @@ bool Renderer::beginFrame(const FrameParams& p) {
                 if (m->surfaceMoves(id)) mesh.bounds.margin = std::max(mesh.bounds.margin, m->surfaces[id - 1]->maxOffset);
             }
         }
-    mkrhi::CommandList& cmd = m->device.cmd();
+    m->flushUploads(); // toon ramp/UI atlases (copies happen before binding draw targets)
+    m->updateResolution();
+    m->materialOffset = 0;
+    const u64 materialBytes = m->materials.size() * sizeof(MaterialGpu);
+    if (u8* mat = m->device.allocUpload(materialBytes, kRingAlignment, &m->materialOffset)) std::memcpy(mat, m->materials.data(), materialBytes);
+    else m->warnOverflow(materialBytes);
+    m->stats = {};
+    const mkrhi::GpuTimes& gpu = m->device.gpuTimes();
+    m->stats.gpuValid = gpu.valid;
+    m->stats.gpuFrameMs = gpu.frameMs;
+    for (u32 i = 0; i < kGpuPassCount; ++i) m->stats.gpuPassMs[i] = gpu.timerMs[i];
+    beginView(p);
+    m->stats.resolutionScale = m->sceneScale;
+    m->inFrame = true;
+    ++m->gpuFrame;
+    return true;
+}
 
+bool Renderer::nextView(const FrameParams& p) {
+    // A photo is one view's picture, and what is drawn over the window comes after the last view
+    if (!m || !m->inFrame || m->inOffscreen || m->overlayBegun || m->photoFrame || m->view + 1 >= kMaxViews) return false;
+    m->ensureScene(); // a view where nothing was drawn has its sky
+    m->resolveScene();
+    m->endPass();
+    ++m->view;
+    beginView(p);
+    return true;
+}
+
+// The part of beginFrame every view needs: where it goes in the window, its camera, constants, lights, shadows and reflection
+void Renderer::beginView(const FrameParams& p) {
     const Vec3 sky = lerp(p.fogColor, p.tintColor, std::clamp(p.tintAmount, 0.0f, 1.0f)); // the background gets the flash too
     m->debugView = supportsDebugView(p.debugView) ? p.debugView : DebugView::None;
     m->highlight = p.highlightMaterial == kNoHighlight ? 0 : p.highlightMaterial + 1;
     const bool overdraw = m->debugView == DebugView::Overdraw;
     const f32 clear[4] = {overdraw ? 0.0f : sky.x, overdraw ? 0.0f : sky.y, overdraw ? 0.0f : sky.z, 1.0f};
-    m->flushUploads(); // toon ramp/UI atlases (copies happen before binding draw targets)
     std::memcpy(m->sceneClear, clear, sizeof(clear));
 
     const f32 fullW = static_cast<f32>(width()), fullH = static_cast<f32>(height());
@@ -1680,14 +1845,9 @@ bool Renderer::beginFrame(const FrameParams& p) {
     }
     const f32 viewport[4] = {vx, vy, vw, vh};
     std::memcpy(m->sceneViewport, viewport, sizeof(viewport));
-    (void)cmd;
-    m->updateResolution();
     m->sceneScale = m->debugView == DebugView::None ? m->renderScale : 1.0f;
+    if (m->photoFrame) m->sceneScale = static_cast<f32>(m->mainChain.boost);
 
-    m->materialOffset = 0;
-    const u64 materialBytes = m->materials.size() * sizeof(MaterialGpu);
-    if (u8* mat = m->device.allocUpload(materialBytes, kRingAlignment, &m->materialOffset)) std::memcpy(mat, m->materials.data(), materialBytes);
-    else m->warnOverflow(materialBytes);
     m->shadowCascades = 0;
     m->velocityDraws.clear();
     m->normalDraws.clear();
@@ -1751,18 +1911,9 @@ bool Renderer::beginFrame(const FrameParams& p) {
     m->sceneParams.probes = nullptr;
     m->sceneParams.lights = nullptr;
 
-    m->stats = {};
     m->frustum = Frustum::fromViewProj(p.viewProj);
     m->cameraPos = p.cameraPos;
     m->cameraForward = p.cameraForward;
-    const mkrhi::GpuTimes& gpu = m->device.gpuTimes();
-    m->stats.gpuValid = gpu.valid;
-    m->stats.gpuFrameMs = gpu.frameMs;
-    for (u32 i = 0; i < kGpuPassCount; ++i) m->stats.gpuPassMs[i] = gpu.timerMs[i];
-    m->stats.resolutionScale = m->sceneScale;
-    m->inFrame = true;
-    ++m->gpuFrame;
-    return true;
 }
 
 bool Renderer::Impl::ensureClusterBuffer(u64 bytes) {
@@ -2134,6 +2285,7 @@ void Renderer::drawShadows(const DrawList& list) {
         for (const DrawList::SkinnedItem& item : list.skinned()) {
             base = hashBytes(base, &item.instance, sizeof(InstanceData));
             base = hashBytes(base, list.bones(item), static_cast<size_t>(std::min(item.boneCount, 64u)) * sizeof(BoneMatrix));
+            if (const PackedOffsets* moved = list.offsets(item)) base = hashBytes(base, moved->words.data(), moved->words.size() * sizeof(u32));
         }
         base = hashBytes(base, m->materials.data(), m->materials.size() * sizeof(MaterialGpu));
         for (const MaterialGpu& mat : m->materials)
@@ -2177,15 +2329,26 @@ void Renderer::drawShadows(const DrawList& list) {
             }
             std::memcpy(cpu, visible.data(), bytes);
             const GpuMesh& gm = m->meshes[mesh];
-            if (gm.skinned) continue; // skinned meshes below together with palettes
             ForwardPush push{m->device.uploadBufferIndex(), static_cast<u32>(frameOffset), static_cast<u32>(offset), 0, 0};
             gm.setBox(push);
+            if (gm.skinned) { // added without a palette (Renderer::drawInstances): bind pose. The ones with palettes are below
+                u64 paletteOffset = 0;
+                const std::vector<BoneMatrix>& identity = identityPalette();
+                u8* palette = m->device.allocUpload(identity.size() * sizeof(BoneMatrix), kRingAlignment, &paletteOffset);
+                if (!palette) {
+                    m->warnOverflow(identity.size() * sizeof(BoneMatrix));
+                    continue;
+                }
+                std::memcpy(palette, identity.data(), identity.size() * sizeof(BoneMatrix));
+                push.paletteOffset = static_cast<u32>(paletteOffset);
+                cmd.setPipeline(m->shadowSkin);
+            }
             cmd.pushConstants(&push, sizeof(push));
             cmd.setVertexBuffer(gm.vertexBuffer, gm.stride());
             cmd.setIndexBuffer(gm.indexBuffer);
             cmd.drawIndexed(gm.indexCount, static_cast<u32>(visible.size()));
             m->stats.drawCalls += 1;
-            if (m->drawMoved(gm, push, static_cast<u32>(visible.size()), [](const SurfaceShader& s) { return s.shadow[0]; }))
+            if (m->drawMoved(gm, push, static_cast<u32>(visible.size()), [&](const SurfaceShader& s) { return s.shadow[gm.skinned]; }) || gm.skinned)
                 cmd.setPipeline(m->shadowPipeline);
         }
         // Skinned meshes: upload the palette per character, one at a time
@@ -2195,9 +2358,11 @@ void Renderer::drawShadows(const DrawList& list) {
             const GpuMesh& gm = m->meshes[item.mesh];
             const InstanceData& inst = item.instance;
             const Vec3 s = inst.scale;
-            const f32 scale = std::max({std::abs(s.x), std::abs(s.y), std::abs(s.z)}) * DrawList::kSkinnedBoundsScale;
+            const f32 scale = std::max({std::abs(s.x), std::abs(s.y), std::abs(s.z)});
+            const PackedOffsets* moved = list.offsets(item);
+            const f32 radius = gm.bounds.radius * DrawList::kSkinnedBoundsScale + (moved ? moved->reach : 0.0f);
             const Vec3 center = inst.position + rotate(inst.rotation, Vec3{gm.bounds.center.x * s.x, gm.bounds.center.y * s.y, gm.bounds.center.z * s.z});
-            if (!frustum.sphereVisible(center, gm.bounds.radius * scale + gm.bounds.margin)) continue;
+            if (!frustum.sphereVisible(center, radius * scale + gm.bounds.margin)) continue;
             const u64 paletteBytes = static_cast<u64>(std::min(item.boneCount, 64u)) * sizeof(BoneMatrix);
             u64 paletteOffset = 0, instanceOffset = 0;
             u8* palette = m->device.allocUpload(paletteBytes, kRingAlignment, &paletteOffset);
@@ -2212,6 +2377,7 @@ void Renderer::drawShadows(const DrawList& list) {
             ForwardPush push{m->device.uploadBufferIndex(), static_cast<u32>(frameOffset), static_cast<u32>(instanceOffset), 0, 0};
             push.paletteOffset = static_cast<u32>(paletteOffset);
             gm.setBox(push);
+            push.setOffsets(m->uploadOffsets(moved));
             cmd.pushConstants(&push, sizeof(push));
             cmd.setVertexBuffer(gm.vertexBuffer, gm.stride());
             cmd.setIndexBuffer(gm.indexBuffer);
@@ -2312,11 +2478,11 @@ void Renderer::Impl::writeFrameConstants(const FrameParams& p, u64* offset, bool
     FrameConstants fc{};
     Mat4 viewProj = p.viewProj; // the main view with TAA gets a sub-pixel shift of the projection (clip x += jx * w), the shadow passes and others none
     if (mainView) {
-        taaOn = taa && withShadows && sceneScale >= 0.999f && debugView == DebugView::None && device.depthTextureIndex(mainChain.scene) != 0;
+        taaOn = taa && !photoFrame && withShadows && sceneScale >= 0.999f && debugView == DebugView::None && device.depthTextureIndex(mainChain.scene) != 0;
         taaJitter[0] = taaJitter[1] = 0.0f;
         if (taaOn || motionBlur) taaCurVP = p.viewProj; // the velocity pass (TAA and motion blur) reprojects with it
         if (taaOn) {
-            const u32 index = taaFrame % 8 + 1;
+            const u32 index = history().frame % 8 + 1;
             taaJitter[0] = (halton(index, 2) - 0.5f) * 2.0f / std::max(1.0f, sceneViewport[2] * sceneScale);
             taaJitter[1] = (halton(index, 3) - 0.5f) * 2.0f / std::max(1.0f, sceneViewport[3] * sceneScale);
             for (u32 r = 0; r < 4; ++r) {
@@ -2670,12 +2836,15 @@ void Renderer::Impl::resizeChain(PostChain& chain, u32 width, u32 height) {
         device.destroyRenderTarget(dofCocTarget), dofCocTarget = {};
         device.destroyRenderTarget(dofOut), dofOut = {};
         dofSize[0] = dofSize[1] = 0;
-        for (mkrhi::RenderTarget& t : taaOut) device.destroyRenderTarget(t), t = {};
+        dropHistory(0);
         device.destroyRenderTarget(taaVel), taaVel = {};
         taaSize[0] = taaSize[1] = 0;
-        taaHistoryValid = false;
         device.destroyRenderTarget(shaftTarget), shaftTarget = {};
         shaftSize[0] = shaftSize[1] = 0;
+        device.destroyRenderTarget(uiBehind), uiBehind = {};
+        for (mkrhi::RenderTarget& t : uiLayers) device.destroyRenderTarget(t), t = {};
+        for (auto& pair : uiShrunk)
+            for (mkrhi::RenderTarget& t : pair) device.destroyRenderTarget(t), t = {};
     }
     chain.scene = device.createRenderTarget(width, height, mkrhi::TargetKind::Scene);
     chain.width = width;
@@ -2730,8 +2899,8 @@ const ResolutionSettings& Renderer::resolution() const {
 void Renderer::Impl::ensureBloom(PostChain& chain) {
     if (chain.bloom[0]) return;
     for (u32 i = 0; i < kBloomLevels; ++i) {
-        chain.bloomSize[i][0] = std::max(1u, chain.width >> (i + 1));
-        chain.bloomSize[i][1] = std::max(1u, chain.height >> (i + 1));
+        chain.bloomSize[i][0] = std::max(1u, chain.width / chain.boost >> (i + 1)); // a photo's glow is as wide as on screen
+        chain.bloomSize[i][1] = std::max(1u, chain.height / chain.boost >> (i + 1));
         chain.bloom[i] = device.createRenderTarget(chain.bloomSize[i][0], chain.bloomSize[i][1], mkrhi::TargetKind::Hdr);
     }
 }
@@ -2801,6 +2970,7 @@ void Renderer::Impl::runPost(PostChain& chain, const PostParams& post, const f32
                              flags, distortionOffset};
     const f32 bloomColor[4] = {post.bloomTint.x, post.bloomTint.y, post.bloomTint.z, std::max(post.bloomThreshold, 0.0f)};
     const f32 sceneSize[4] = {w, h, scale / w, scale / h};
+    if (!output && tone && hdrFrame()) pc.display[0] = std::max(hdrPeak() / hdr.paperWhite, 1.0f);
     chain.exposureScale = exposure[0];
     chain.sampleScale = scale;
     std::memcpy(pc.exposure, exposure, sizeof(exposure));
@@ -2864,7 +3034,7 @@ void Renderer::Impl::runPost(PostChain& chain, const PostParams& post, const f32
         // A view smaller than the window (letterboxed game, editor scene tab) leaves the rest to nobody: black, or old frames show there
         constexpr f32 black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         const bool covers = rect[0] <= 0.0f && rect[1] <= 0.0f && rect[0] + rect[2] >= w && rect[1] + rect[3] >= h;
-        cmd.beginOverlay(covers ? nullptr : black);
+        cmd.beginOverlay(covers || view > 0 ? nullptr : black);
         cmd.setViewport(rect[0], rect[1], rect[2], rect[3]);
     }
     cmd.setPipeline(uber);
@@ -2902,14 +3072,13 @@ void Renderer::Impl::resolveScene() {
     }
     resolveSsr = resolveSsr && ssrNormalT && ssrHitT && ssrOut;    if (needVelocity && (!taaVel || taaSize[0] != w || taaSize[1] != h)) {
         device.destroyRenderTarget(taaVel);
-        for (mkrhi::RenderTarget& t : taaOut) device.destroyRenderTarget(t), t = {};
+        dropHistory(0);
         device.destroyRenderTarget(mbOut), mbOut = {};
         taaVel = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
         taaSize[0] = w, taaSize[1] = h;
-        taaHistoryValid = false;
     }
-    if (resolveTaa && (!taaOut[0] || !taaOut[1]))
-        for (mkrhi::RenderTarget& t : taaOut) t = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
+    if (resolveTaa && (!history().out[0] || !history().out[1]))
+        for (mkrhi::RenderTarget& t : history().out) t = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
     if (resolveMb && !mbOut) mbOut = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
     if (resolveDof && (!dofCocTarget || dofSize[0] != w || dofSize[1] != h)) {
         device.destroyRenderTarget(dofCocTarget);
@@ -2918,7 +3087,7 @@ void Renderer::Impl::resolveScene() {
         dofOut = device.createRenderTarget(w, h, mkrhi::TargetKind::Hdr);
         dofSize[0] = w, dofSize[1] = h;
     }
-    resolveTaa = resolveTaa && taaVel && taaOut[0] && taaOut[1];
+    resolveTaa = resolveTaa && taaVel && history().out[0] && history().out[1];
     resolveMb = resolveMb && taaVel && mbOut;
     resolveDof = resolveDof && dofCocTarget && dofOut;
     TaaPush taaPush;
@@ -2926,7 +3095,7 @@ void Renderer::Impl::resolveScene() {
     if (resolveTaa || resolveMb) {
         struct TaaConstants { f32 cur[16], prev[16], viewport[4]; } constants; // viewport: PSVelocityObj
         std::memcpy(constants.cur, taaCurVP.m, sizeof(constants.cur));
-        std::memcpy(constants.prev, taaHistoryValid ? taaPrevVP.m : taaCurVP.m, sizeof(constants.prev));
+        std::memcpy(constants.prev, history().valid ? history().prevVP.m : taaCurVP.m, sizeof(constants.prev));
         for (u32 i = 0; i < 4; ++i) constants.viewport[i] = depthViewport[i];
         u64 constOffset = 0;
         if (u8* cpu = device.allocUpload(sizeof(constants), kRingAlignment, &constOffset)) {
@@ -2936,7 +3105,7 @@ void Renderer::Impl::resolveScene() {
             taaPush.depthTexture = device.depthTextureIndex(mainChain.scene);
             for (u32 i = 0; i < 4; ++i) taaPush.viewport[i] = depthViewport[i];
             taaPush.textures[2] = static_cast<u32>(frameOffset);
-            taaPush.params[0] = taaFeedback, taaPush.params[1] = taaHistoryValid ? 1.0f : 0.0f;
+            taaPush.params[0] = taaFeedback, taaPush.params[1] = history().valid ? 1.0f : 0.0f;
             taaPush.params[2] = static_cast<f32>(w), taaPush.params[3] = static_cast<f32>(h);
             taaReady = true;
         } else {
@@ -2949,7 +3118,7 @@ void Renderer::Impl::resolveScene() {
         dofPush.frameOffset = static_cast<u32>(frameOffset);
         dofPush.depthTexture = device.depthTextureIndex(mainChain.scene);
         for (u32 i = 0; i < 4; ++i) dofPush.viewport[i] = depthViewport[i];
-        dofPush.params[0] = dofFocus, dofPush.params[1] = dofBlur, dofPush.params[2] = dofSharp;
+        dofPush.params[0] = dofFocus, dofPush.params[1] = dofBlur * static_cast<f32>(mainChain.boost), dofPush.params[2] = dofSharp;
     }
     SsrPush ssrPush;
     if (resolveSsr) {
@@ -3008,6 +3177,7 @@ void Renderer::Impl::resolveScene() {
                     push.paletteOffset = d.palette;
                     push.highlight = d.prevPalette; // the skin velocity shader reads last frame's palette here
                     mesh.setBox(push);
+                    push.setOffsets(d.vertexOffsets);
                     cmd.pushConstants(&push, sizeof(push));
                     cmd.setVertexBuffer(mesh.vertexBuffer, mesh.stride());
                     cmd.setIndexBuffer(mesh.indexBuffer);
@@ -3044,27 +3214,27 @@ void Renderer::Impl::resolveScene() {
         mainChain.display = ssrOut;
     }
     if (taaReady && resolveTaa) {
-        const u32 write = taaWrite ^ 1u; // the history is what the last frame wrote (taaWrite)
+        const u32 write = history().write ^ 1u; // the history is what the last frame wrote (history().write)
         taaPush.current = device.textureIndex(device.renderTargetTexture(mainChain.display ? mainChain.display : mainChain.scene));
-        taaPush.textures[0] = device.textureIndex(device.renderTargetTexture(taaOut[taaWrite]));
+        taaPush.textures[0] = device.textureIndex(device.renderTargetTexture(history().out[history().write]));
         taaPush.textures[1] = device.textureIndex(device.renderTargetTexture(taaVel));
-        cmd.beginTarget(taaOut[write], nullptr, 0.0f);
+        cmd.beginTarget(history().out[write], nullptr, 0.0f);
         cmd.setViewport(0.0f, 0.0f, taaPush.params[2], taaPush.params[3]);
         cmd.setPipeline(taaResolve);
         cmd.useTextures({taaPush.current, taaPush.textures[0], taaPush.textures[1]});
         cmd.pushConstants(&taaPush, sizeof(taaPush));
         cmd.draw(3, 1);
-        cmd.endTarget(taaOut[write]);
+        cmd.endTarget(history().out[write]);
         stats.drawCalls += 1;
-        mainChain.display = taaOut[write];
-        taaWrite = write;
-        taaFrame++;
+        mainChain.display = history().out[write];
+        history().write = write;
+        history().frame++;
     }
     if (taaReady) {
-        taaPrevVP = taaCurVP;
-        taaHistoryValid = true;
+        history().prevVP = taaCurVP;
+        history().valid = true;
     } else if (!taaOn && !resolveMb) {
-        taaHistoryValid = false; // the history is stale once TAA and motion blur were off for a frame
+        history().valid = false; // the history is stale once TAA and motion blur were off for a frame
     }
     if (resolveDof) {
         dofPush.current = device.textureIndex(device.renderTargetTexture(mainChain.display ? mainChain.display : mainChain.scene));
@@ -3085,7 +3255,7 @@ void Renderer::Impl::resolveScene() {
         mb.current = device.textureIndex(device.renderTargetTexture(mainChain.display ? mainChain.display : mainChain.scene));
         mb.velocity = device.textureIndex(device.renderTargetTexture(taaVel));
         for (u32 i = 0; i < 4; ++i) mb.viewport[i] = depthViewport[i];
-        mb.params[0] = mbShutter, mb.params[1] = mbMaxPx;
+        mb.params[0] = mbShutter, mb.params[1] = mbMaxPx * static_cast<f32>(mainChain.boost);
         cmd.beginTarget(mbOut, nullptr, 0.0f);
         cmd.setViewport(0.0f, 0.0f, static_cast<f32>(w), static_cast<f32>(h));
         cmd.setPipeline(mbPipe);
@@ -3098,6 +3268,10 @@ void Renderer::Impl::resolveScene() {
     }
     PostParams post = sceneParams.post;
     if (debugView != DebugView::None) post.toneMapping = false; // view modes keep colors as is
+    if (photoFrame && photoTarget) {
+        const f32 rect[4] = {sceneViewport[0] * sceneScale, sceneViewport[1] * sceneScale, sceneViewport[2] * sceneScale, sceneViewport[3] * sceneScale};
+        runPost(mainChain, post, rect, photoTarget, false, sceneParams.time, 1.0f);
+    }
     runPost(mainChain, post, sceneViewport, {}, true, sceneParams.time, sceneScale);
 }
 
@@ -3176,7 +3350,7 @@ void Renderer::drawInstances(MeshId meshId, const InstanceData* instances, u32 c
     if (!m || !m->inFrame || count == 0 || meshId >= m->meshes.size()) return;
     m->ensureScene();
     if (m->meshes[meshId].skinned) { // a skinned mesh added without a palette: bind pose (identity palette)
-        static const std::vector<BoneMatrix> identity(64, BoneMatrix{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}});
+        const std::vector<BoneMatrix>& identity = identityPalette();
         for (u32 i = 0; i < count; ++i) drawSkinned(meshId, instances[i], identity.data(), 64);
         return;
     }
@@ -3185,7 +3359,40 @@ void Renderer::drawInstances(MeshId meshId, const InstanceData* instances, u32 c
 
 bool Renderer::meshSkinned(MeshId mesh) const { return m && mesh < m->meshes.size() && m->meshes[mesh].skinned; }
 
-void Renderer::drawSkinned(MeshId meshId, const InstanceData& instance, const BoneMatrix* bones, u32 boneCount, const BoneMatrix* prevBones) {
+void packVertexOffsets(const VertexOffset* offsets, u32 count, const VertexOffset* previous, PackedOffsets& out) {
+    f32 reach2 = 0.0f, position = 0.0f, normal = 0.0f; // largest components: what the snorm16 values are fractions of
+    for (const VertexOffset* list : {offsets, previous}) {
+        for (u32 i = 0; list && i < count; ++i) {
+            const Vec3 p = list[i].position, n = list[i].normal;
+            reach2 = std::max(reach2, dot(p, p));
+            position = std::max({position, std::abs(p.x), std::abs(p.y), std::abs(p.z)});
+            normal = std::max({normal, std::abs(n.x), std::abs(n.y), std::abs(n.z)});
+        }
+    }
+    out.reach = std::sqrt(reach2);
+    out.frame = 0;
+    out.words.resize(4 + static_cast<size_t>(count) * 3 * (previous ? 2 : 1));
+    u32* w = out.words.data();
+    w[0] = count;
+    std::memcpy(&w[1], &position, sizeof(f32));
+    std::memcpy(&w[2], &normal, sizeof(f32));
+    w[3] = previous ? 1u : 0u;
+    w += 4;
+    const f32 ip = position > 0.0f ? 1.0f / position : 0.0f, in = normal > 0.0f ? 1.0f / normal : 0.0f;
+    const auto pair = [](f32 low, f32 high) {
+        return static_cast<u32>(static_cast<u16>(toSnorm16(low))) | static_cast<u32>(static_cast<u16>(toSnorm16(high))) << 16;
+    };
+    for (const VertexOffset* list : {offsets, previous})
+        for (u32 i = 0; list && i < count; ++i, w += 3) {
+            const Vec3 p = list[i].position * ip, n = list[i].normal * in;
+            w[0] = pair(p.x, p.y);
+            w[1] = pair(p.z, n.x);
+            w[2] = pair(n.y, n.z);
+        }
+}
+
+void Renderer::drawSkinned(MeshId meshId, const InstanceData& instance, const BoneMatrix* bones, u32 boneCount, const BoneMatrix* prevBones,
+                           const PackedOffsets* offsets) {
     if (!m || !m->inFrame || meshId >= m->meshes.size() || !bones || boneCount == 0) return;
     m->ensureScene();
     u64 paletteOffset = 0;
@@ -3205,8 +3412,9 @@ void Renderer::drawSkinned(MeshId meshId, const InstanceData& instance, const Bo
             m->warnOverflow(bytes);
         }
     }
+    m->vertexOffsets = m->meshes[meshId].skinned ? m->uploadOffsets(offsets) : ~0u;
     m->drawMesh(meshId, &instance, 1, static_cast<u32>(paletteOffset));
-    m->prevPaletteOffset = ~0u;
+    m->prevPaletteOffset = m->vertexOffsets = ~0u;
 }
 
 void Renderer::Impl::drawMesh(MeshId meshId, const InstanceData* instances, u32 count, u32 paletteOffset) {
@@ -3229,7 +3437,8 @@ void Renderer::Impl::drawMesh(MeshId meshId, const InstanceData* instances, u32 
         if (!velocityScratch.empty()) {
             if (u8* dst = device.allocUpload(velocityScratch.size() * sizeof(InstanceData), kRingAlignment, &velOffset)) {
                 std::memcpy(dst, velocityScratch.data(), velocityScratch.size() * sizeof(InstanceData));
-                velocityDraws.push_back({meshId, static_cast<u32>(velOffset), static_cast<u32>(velocityScratch.size()), skinVelocity ? paletteOffset : 0u, skinVelocity ? prevPaletteOffset : 0u});
+                velocityDraws.push_back({meshId, static_cast<u32>(velOffset), static_cast<u32>(velocityScratch.size()), skinVelocity ? paletteOffset : 0u, skinVelocity ? prevPaletteOffset : 0u,
+                                         vertexOffsets});
             } else {
                 warnOverflow(velocityScratch.size() * sizeof(InstanceData));
             }
@@ -3307,6 +3516,7 @@ void Renderer::Impl::drawMesh(MeshId meshId, const InstanceData* instances, u32 
     push.highlight = highlight;
     if (debugView != DebugView::None) push.surface = kAllSurfaces; // surface shaders are off: draw their meshes where they stand
     mesh.setBox(push);
+    push.setOffsets(vertexOffsets);
     const bool magicDrawn = mesh.blend && debugView == DebugView::None;
     const bool twoSided = mesh.doubleSided && !magicDrawn && debugView == DebugView::None;
     // Water: the scene depth is bound read-only for this draw (like the soft particles) so the shader can color by water depth and draw shoreline foam,
@@ -3729,8 +3939,10 @@ bool Renderer::depthOfFieldSupported() const { return softParticlesSupported(); 
 
 void Renderer::setTaa(bool enabled, f32 feedback) {
     if (!m) return;
-    if (m->taa && !enabled) m->taaHistoryValid = false;
-    if (!m->taa && enabled) m->taaFrame = 0; // the same jitter sequence every time it is switched on
+    for (Impl::ViewHistory& h : m->histories) {
+        if (m->taa && !enabled) h.valid = false;
+        if (!m->taa && enabled) h.frame = 0; // the same jitter sequence every time it is switched on
+    }
     m->taa = enabled;
     m->taaFeedback = std::clamp(feedback, 0.0f, 0.98f);
 }
@@ -4015,7 +4227,7 @@ void Renderer::drawEdgeOutline() {
     push.depthTexture = m->device.depthTextureIndex(m->depthTarget);
     for (u32 i = 0; i < 4; ++i) push.viewport[i] = m->depthViewport[i];
     push.color[0] = m->edgeColor.x, push.color[1] = m->edgeColor.y, push.color[2] = m->edgeColor.z, push.color[3] = m->edgeOpacity;
-    push.params[0] = m->edgeWidth, push.params[1] = m->edgeThreshold;
+    push.params[0] = m->edgeWidth * static_cast<f32>(m->mainChain.boost), push.params[1] = m->edgeThreshold;
     cmd.beginDepthRead(m->depthTarget);
     cmd.setViewport(m->depthViewport[0], m->depthViewport[1], m->depthViewport[2], m->depthViewport[3]);
     cmd.setPipeline(m->edgePipe);
@@ -4081,14 +4293,26 @@ void Renderer::beginOverlay() {
     m->beginPass(GpuPass::Ui); // UI + debug UI
 }
 
+u32 Renderer::uiAtlasPages() const {
+#if defined(MKRHI_BACKEND_WEBGPU)
+    return 1; // a draw there binds two of the textures that aren't pooled
+#else
+    return kUiMaxAtlasPages;
+#endif
+}
+
 void Renderer::updateUiAtlas(UiAtlas atlas, u32 x, u32 y, u32 w, u32 h, const u8* pixels) {
-    if (!m || w == 0 || h == 0 || x + w > kUiAtlasSize || y + h > kUiAtlasSize) return;
+    const u32 page = x / kUiAtlasSize;
+    x %= kUiAtlasSize;
+    if (!m || w == 0 || h == 0 || page >= uiAtlasPages() || x + w > kUiAtlasSize || y + h > kUiAtlasSize) return;
     const u32 bpp = atlas == UiAtlas::Glyphs ? 1u : 4u;
+    mkrhi::Texture& texture = m->uiAtlas[static_cast<u32>(atlas)][page];
+    if (!texture) texture = m->device.createTexture(kUiAtlasSize, kUiAtlasSize, bpp == 1 ? mkrhi::Format::R8Unorm : mkrhi::Format::Rgba8Unorm);
     // Large regions are split into row batches (so they fit in the frame upload ring)
     const u32 rowsPerPiece = std::max(1u, static_cast<u32>((1u << 20) / (w * bpp)));
     for (u32 row = 0; row < h; row += rowsPerPiece) {
         Impl::TextureUpload u;
-        u.texture = m->uiAtlas[static_cast<u32>(atlas)];
+        u.texture = texture;
         u.bpp = bpp;
         u.x = x;
         u.y = y + row;
@@ -4097,6 +4321,54 @@ void Renderer::updateUiAtlas(UiAtlas atlas, u32 x, u32 y, u32 w, u32 h, const u8
         u.pixels.assign(pixels + static_cast<size_t>(row) * w * bpp, pixels + static_cast<size_t>(row + u.h) * w * bpp);
         m->uploads.push_back(std::move(u));
     }
+}
+
+void Renderer::Impl::blurUi(mkrhi::RenderTarget source, const f32 box[4], f32 radius, UiPush& push) {
+    mkrhi::CommandList& cmd = device.cmd();
+    // As wide as mkui's own (three box blurs of a third of the radius to each side)
+    const f32 third = std::max(radius, 0.0f) / 3.0f, wide = third * (third + 1.0f);
+    u32 halves = 0;
+    while (halves + 1 < kUiHalves && std::sqrt(wide) / static_cast<f32>(1u << halves) > 4.0f) ++halves;
+    const u32 unit = 1u << halves;
+    // Halving and stretching blur too: that much less is left to do
+    const f32 sigma = std::sqrt(std::max(wide / static_cast<f32>(unit * unit) - (halves ? 0.25f : 0.0f), 0.01f));
+    // The part that is needed, in whole pixels of the smallest size
+    const f32 reach = sigma * 3.0f * static_cast<f32>(unit) + static_cast<f32>(unit * 2);
+    const u32 last[2] = {uiShrunkSize(halves, false), uiShrunkSize(halves, true)};
+    u32 from[2], to[2];
+    for (u32 i = 0; i < 2; ++i) {
+        from[i] = static_cast<u32>(std::clamp((box[i] - reach) / static_cast<f32>(unit), 0.0f, static_cast<f32>(last[i] - 1)));
+        to[i] = std::clamp(static_cast<u32>(std::max(std::ceil((box[2 + i] + reach) / static_cast<f32>(unit)), 0.0f)), from[i] + 1, last[i]);
+    }
+    const auto pass = [&](mkrhi::RenderTarget target, u32 level, mkrhi::Pipeline pipeline, u32 sourceLevel, f32 stepX, f32 stepY) {
+        UiBlurPush p;
+        const f32 w = static_cast<f32>(uiShrunkSize(sourceLevel, false)), h = static_cast<f32>(uiShrunkSize(sourceLevel, true));
+        const f32 times = static_cast<f32>(1u << (level - sourceLevel)), own = static_cast<f32>(1u << (halves - sourceLevel));
+        p.scale[0] = times / w, p.scale[1] = times / h;
+        // Centers of the texels at the edges: the sampler never mixes in one from outside
+        p.area[0] = (static_cast<f32>(from[0]) * own + 0.5f) / w, p.area[1] = (static_cast<f32>(from[1]) * own + 0.5f) / h;
+        p.area[2] = (std::min(static_cast<f32>(to[0]) * own, w) - 0.5f) / w, p.area[3] = (std::min(static_cast<f32>(to[1]) * own, h) - 0.5f) / h;
+        for (u32 i = 0; i < 2; ++i) p.area[i] -= 1e-6f, p.area[2 + i] += 1e-6f;
+        p.step[0] = stepX / w, p.step[1] = stepY / h;
+        p.source = device.textureIndex(device.renderTargetTexture(source));
+        p.sigma = sigma;
+        const u32 size = 1u << (halves - level);
+        const f32 x = static_cast<f32>(from[0] * size), y = static_cast<f32>(from[1] * size);
+        cmd.beginTarget(target, nullptr, 0.0f);
+        cmd.setViewport(x, y, static_cast<f32>(std::min(to[0] * size, uiShrunkSize(level, false)) - from[0] * size), static_cast<f32>(std::min(to[1] * size, uiShrunkSize(level, true)) - from[1] * size));
+        cmd.setPipeline(pipeline);
+        cmd.useTextures({p.source});
+        cmd.pushConstants(&p, sizeof(p));
+        cmd.draw(3, 1);
+        cmd.endTarget(target);
+        stats.drawCalls += 1;
+        source = target;
+    };
+    for (u32 level = 1; level <= halves; ++level) pass(uiTarget(uiShrunk[level][0], level), level, uiHalf, level - 1, 0.0f, 0.0f);
+    pass(uiTarget(uiShrunk[halves][1], halves), halves, uiBlur, halves, 1.0f, 0.0f);
+    pass(uiTarget(uiShrunk[halves][0], halves), halves, uiBlur, halves, 0.0f, 1.0f);
+    push.layer = device.textureIndex(device.renderTargetTexture(source));
+    push.layerScale[0] = 1.0f / static_cast<f32>(unit * last[0]), push.layerScale[1] = 1.0f / static_cast<f32>(unit * last[1]);
 }
 
 void Renderer::drawUi(const UiQuad* quads, u32 count) {
@@ -4114,27 +4386,85 @@ void Renderer::drawUi(const UiQuad* quads, u32 count) {
     }
     std::memcpy(cpu, quads, bytes);
     mkrhi::CommandList& cmd = m->device.cmd();
-    cmd.beginOverlay();
-    cmd.setViewport(0.0f, 0.0f, static_cast<f32>(width()), static_cast<f32>(height()));
+    const f32 screenW = static_cast<f32>(width()), screenH = static_cast<f32>(height());
+    u32 depth = 0; // layers open
+    const auto bind = [&] {
+        if (depth) cmd.beginTarget(m->uiLayers[depth - 1], nullptr, 0.0f);
+        else cmd.beginOverlay();
+        cmd.setViewport(0.0f, 0.0f, screenW, screenH);
+    };
+    bind();
     UiPush push;
-    push.screenSize[0] = static_cast<f32>(width());
-    push.screenSize[1] = static_cast<f32>(height());
-    push.ring = m->device.uploadBufferIndex();
+    push.screenSize[0] = screenW;
+    push.screenSize[1] = screenH;
+    const u32 ring = m->device.uploadBufferIndex();
+    // HDR output: the UI's own white. As a factor on sRGB values it is exact for white and close for the rest
+    const f32 uiWhite = m->hdrFrame() && m->hdr.uiWhite > 0.0f ? srgbEncode(m->hdr.uiWhite / m->hdr.paperWhite) : 1.0f;
+    const u32 bright = std::fabs(uiWhite - 1.0f) > 1e-3f ? static_cast<u32>(toHalf(std::clamp(uiWhite, 0.1f, 8.0f))) << 16 : 0u;
+    push.ring = ring;
     push.quadOffset = static_cast<u32>(offset);
-    push.glyphAtlas = m->device.textureIndex(m->uiAtlas[0]);
-    push.imageAtlas = m->device.textureIndex(m->uiAtlas[1]);
-    // Runs of quads with the same blend. The whole list stays bound: masks are named by their place in it
-    for (u32 start = 0; start < count;) {
+    for (u32 page = 0; page < kUiMaxAtlasPages; ++page) {
+        push.glyphAtlas[page] = m->device.textureIndex(m->uiAtlas[0][m->uiAtlas[0][page] ? page : 0]);
+        push.imageAtlas[page] = m->device.textureIndex(m->uiAtlas[1][m->uiAtlas[1][page] ? page : 0]);
+    }
+    const auto draw = [&](u32 start, u32 end, bool blurred) {
         const u32 blend = quads[start].flags & kUiBlendMask;
-        u32 end = start + 1;
-        while (end < count && (quads[end].flags & kUiBlendMask) == blend) ++end;
         cmd.setPipeline(blend & kUiInvert ? m->uiInvert : blend == kUiAdd ? m->uiAdd : blend == kUiMultiply ? m->uiMultiply : blend == kUiScreen ? m->uiScreen : m->ui);
-        cmd.useTextures({push.glyphAtlas, push.imageAtlas});
+        cmd.useTextures({blurred ? push.layer & 0x7FFFFFFFu : push.glyphAtlas[0], push.imageAtlas[0]});
+        push.ring = ring | (blend == 0 || blend == kUiAdd ? bright : 0u); // the other blends say how much of what is behind stays
         push.firstQuad = start;
         cmd.pushConstants(&push, sizeof(push));
         cmd.draw(6, end - start);
         m->stats.drawCalls += 1;
-        start = end;
+    };
+    const auto blurs = [&](u32 i) { return (quads[i].flags & kUiKinds) == kUiBackdrop || (quads[i].flags & kUiKinds) == kUiLayer; };
+    // Runs of quads with the same blend. The whole list stays bound: masks are named by their place in it
+    for (u32 start = 0; start < count;) {
+        const UiQuad& q = quads[start];
+        if (!blurs(start)) {
+            u32 end = start + 1;
+            while (end < count && !blurs(end) && (quads[end].flags & kUiBlendMask) == (q.flags & kUiBlendMask)) ++end;
+            draw(start, end, false);
+            start = end;
+            continue;
+        }
+        const u32 at = start++;
+        const bool layer = (q.flags & kUiKinds) == kUiLayer;
+        if (layer && !(q.flags & kUiLayerEnd)) {
+            if (depth == kUiMaxLayers) continue; // mkui never opens more
+            if (depth) cmd.endTarget(m->uiLayers[depth - 1]);
+            const f32 empty[4] = {};
+            cmd.beginTarget(m->uiTarget(m->uiLayers[depth++]), empty, 0.0f);
+            cmd.setViewport(0.0f, 0.0f, screenW, screenH);
+            continue;
+        }
+        if (layer && !depth) continue;
+        const f32 box[4] = {std::max({q.rect[0], q.clip[0], 0.0f}), std::max({q.rect[1], q.clip[1], 0.0f}), std::min({q.rect[0] + q.rect[2], q.clip[2], screenW}),
+                            std::min({q.rect[1] + q.rect[3], q.clip[3], screenH})};
+        const bool seen = box[0] < box[2] && box[1] < box[3];
+        if (!layer && !seen) continue;
+        mkrhi::RenderTarget source = depth ? m->uiLayers[depth - 1] : m->uiTarget(m->uiBehind);
+        const bool opaque = depth == 0;
+        bool there = seen;
+        if (depth) cmd.endTarget(source);
+        else { // the part the blur reads
+            const f32 reach = q.softness * 1.5f + 64.0f;
+            const u32 x = static_cast<u32>(std::max(box[0] - reach, 0.0f)), y = static_cast<u32>(std::max(box[1] - reach, 0.0f));
+            const u32 right = static_cast<u32>(std::min(std::ceil(box[2] + reach), screenW)), bottom = static_cast<u32>(std::min(std::ceil(box[3] + reach), screenH));
+            there = cmd.copyOverlay(source, x, y, right - x, bottom - y);
+        }
+        if (layer) --depth;
+        if (there) m->blurUi(source, box, q.softness, push);
+        bind();
+        if (!there) continue;
+        if (opaque) push.layer |= 0x80000000u;
+        draw(at, at + 1, true);
+        push.layerScale[0] = push.layerScale[1] = 0.0f;
+    }
+    if (depth) { // an end is missing
+        cmd.endTarget(m->uiLayers[depth - 1]);
+        depth = 0;
+        bind();
     }
 }
 
@@ -4153,6 +4483,7 @@ void Renderer::endFrame() {
     m->resolveScene();
     if (!m->overlayBegun) updateProbeGi(); // a frame without an overlay (no UI drawn)
     m->endPass();
+    m->encodeDisplay();
     if (m->captureOut) {
         mkrhi::Capture capture;
         capture.source = m->captureSource;
@@ -4161,7 +4492,29 @@ void Renderer::endFrame() {
         m->captureOut->height = capture.height;
         m->captureOut->rgba = std::move(capture.rgba);
         m->captureOut = nullptr;
-    } else if (!m->captureFn) {
+    } else if (m->photoFrame) {
+        mkrhi::Capture capture;
+        capture.source = m->photoTarget;
+        m->device.endFrame(m->vsync, &capture);
+        // The game's part of the window (all of it, unless the view is letterboxed)
+        const f32 scale = m->sceneScale;
+        const u32 x = std::min(static_cast<u32>(m->sceneViewport[0] * scale), capture.width), y = std::min(static_cast<u32>(m->sceneViewport[1] * scale), capture.height);
+        Image image;
+        image.width = std::min(static_cast<u32>(m->sceneViewport[2] * scale), capture.width - x);
+        image.height = std::min(static_cast<u32>(m->sceneViewport[3] * scale), capture.height - y);
+        if (image.width == capture.width && image.height == capture.height) {
+            image.rgba = std::move(capture.rgba);
+        } else if (!capture.rgba.empty()) {
+            image.rgba.resize(static_cast<size_t>(image.width) * image.height * 4);
+            for (u32 row = 0; row < image.height; ++row)
+                std::memcpy(&image.rgba[static_cast<size_t>(row) * image.width * 4], &capture.rgba[(static_cast<size_t>(y + row) * capture.width + x) * 4],
+                            static_cast<size_t>(image.width) * 4);
+        }
+        const CaptureFn fn = m->photoFn;
+        m->photoFn = nullptr;
+        m->photoFrame = false;
+        fn(image, m->photoUser);
+    } else if (!m->captureFn || (m->displayMode != mkrhi::DisplayMode::Sdr && !m->captureNow)) { // asked for in the middle of a HDR frame: the next one
         if (!m->pixelRequest.pending) {
             m->device.endFrame(m->vsync);
         } else { // the HDR scene color and the final pixel (waits for the GPU, so only while the user picks)
@@ -4196,6 +4549,7 @@ void Renderer::endFrame() {
         }
     } else {
         mkrhi::Capture capture;
+        capture.source = m->captureCopy;
         m->device.endFrame(m->vsync, &capture);
         Image image;
         image.width = capture.width;
@@ -4209,6 +4563,97 @@ void Renderer::endFrame() {
     m->restoreQuality();
 }
 
+// ---------------------------------------------------------------- HDR output
+
+const mkrhi::DisplayInfo& Renderer::Impl::displayInfo() {
+    const auto now = std::chrono::steady_clock::now();
+    if (displayAsked == std::chrono::steady_clock::time_point{} || now - displayAsked > std::chrono::seconds(1)) {
+        display = device.displayInfo();
+        displayAsked = now;
+    }
+    return display;
+}
+
+// Before a frame: the display mode follows the setting, the system's HDR switch and the display the window is on
+void Renderer::Impl::syncDisplay() {
+    using mkrhi::DisplayMode;
+    if (hdr.on || device.displayMode() != DisplayMode::Sdr) {
+        DisplayMode want = DisplayMode::Sdr;
+        if (hdr.on && hdr.simulate) want = DisplayMode::Hdr10;
+        else if (hdr.on) want = displayInfo().hdr10 ? DisplayMode::Hdr10 : display.scRgb ? DisplayMode::ScRgb : DisplayMode::Sdr;
+        if ((want != device.displayMode() || hdrChanged) && !device.setDisplayMode(want, hdr.simulate)) device.setDisplayMode(DisplayMode::Sdr);
+        hdrChanged = false;
+    }
+    if (device.displayMode() == displayMode) return;
+    displayMode = device.displayMode();
+    for (mkrhi::RenderTarget& t : uiLayers) device.destroyRenderTarget(t), t = {}; // the canvas's format: made again when needed
+    device.destroyRenderTarget(uiBehind), uiBehind = {};
+    for (auto& level : uiShrunk)
+        for (mkrhi::RenderTarget& t : level) device.destroyRenderTarget(t), t = {};
+    if (displayMode == DisplayMode::Sdr) {
+        MKRHI_INFO("HDR output off");
+        return;
+    }
+    MKRHI_INFO("HDR output on: %s, display peak %.0f nits%s", displayMode == DisplayMode::Hdr10 ? "HDR10" : "scRGB", static_cast<f64>(hdrPeak()),
+               hdr.simulate ? " (simulated)" : "");
+    if (encode) device.recreatePipeline(encode, encodeDesc);
+    else encode = device.createPipeline(encodeDesc);
+    if (!encodeSdr) {
+        mkrhi::PipelineDesc desc = encodeDesc;
+        desc.target = mkrhi::Target::Overlay;
+        encodeSdr = device.createPipeline(desc);
+    }
+}
+
+// The last pass of a HDR frame: canvas -> display, and the 8-bit picture somebody asked for
+void Renderer::Impl::encodeDisplay() {
+    if (displayMode == mkrhi::DisplayMode::Sdr) return;
+    mkrhi::CommandList& cmd = device.cmd();
+    DisplayPush push{};
+    push.source = device.textureIndex(device.canvasTexture());
+    push.texel[0] = 1.0f / static_cast<f32>(device.width()), push.texel[1] = 1.0f / static_cast<f32>(device.height());
+    push.mode = displayMode == mkrhi::DisplayMode::Hdr10 ? 1u : 2u;
+    push.paperWhite = hdr.paperWhite;
+    push.peak = std::max(hdrPeak(), hdr.paperWhite);
+    push.seed = std::fmod(static_cast<f32>(frameSerial % 4096) * 0.37f, 64.0f);
+    const auto pass = [&](mkrhi::Pipeline pipeline) {
+        cmd.setViewport(0.0f, 0.0f, static_cast<f32>(device.width()), static_cast<f32>(device.height()));
+        cmd.setPipeline(pipeline);
+        cmd.useTextures({push.source});
+        cmd.pushConstants(&push, sizeof(push));
+        cmd.draw(3, 1);
+        stats.drawCalls += 1;
+    };
+    cmd.beginPresent();
+    pass(encode);
+    if (!captureCopy) return;
+    push.mode = 0;
+    cmd.beginTarget(captureCopy, nullptr, 0.0f);
+    pass(encodeSdr);
+    cmd.endTarget(captureCopy);
+}
+
+void Renderer::setHdrOutput(const HdrOutput& output) {
+    if (!m) return;
+    HdrOutput o = output;
+    o.paperWhite = std::clamp(o.paperWhite, 80.0f, 1000.0f);
+    o.uiWhite = o.uiWhite > 0.0f ? std::clamp(o.uiWhite, 40.0f, 1000.0f) : 0.0f;
+    o.peak = o.peak > 0.0f ? std::clamp(o.peak, o.paperWhite, 10000.0f) : 0.0f;
+    m->hdrChanged |= o.on != m->hdr.on || o.simulate != m->hdr.simulate;
+    m->hdr = o;
+}
+const HdrOutput& Renderer::hdrOutput() const {
+    static const HdrOutput none;
+    return m ? m->hdr : none;
+}
+bool Renderer::hdrAvailable() const {
+    if (!m) return false;
+    const mkrhi::DisplayInfo& info = m->displayInfo();
+    return info.hdr10 || info.scRgb;
+}
+bool Renderer::hdrActive() const { return m && m->displayMode != mkrhi::DisplayMode::Sdr; }
+f32 Renderer::displayPeak() const { return m ? m->displayInfo().maxNits : 0.0f; }
+
 void Renderer::setVsync(bool enabled) {
     if (m) m->vsync = enabled;
 }
@@ -4217,7 +4662,19 @@ void Renderer::requestCapture(CaptureFn fn, void* user) {
     if (!m) return;
     m->captureFn = fn;
     m->captureUser = user;
+    m->captureCodes = false;
 }
+void Renderer::requestDisplayCapture(CaptureFn fn, void* user) {
+    requestCapture(fn, user);
+    if (m) m->captureCodes = true;
+}
+void Renderer::requestPhoto(u32 scale, CaptureFn fn, void* user) {
+    if (!m || !fn) return;
+    m->photoScale = std::clamp(scale, 1u, 4u);
+    m->photoFn = fn;
+    m->photoUser = user;
+}
+bool Renderer::photoPending() const { return m && m->photoFn; }
 void Renderer::parallelFor(u32 count, u32 minChunk, const std::function<void(u32 begin, u32 end)>& body) const {
     if (m && m->parallelFor) m->parallelFor(count, minChunk, body);
     else if (count) body(0, count);

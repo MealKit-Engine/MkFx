@@ -27,6 +27,10 @@ build reread it on their own, so a save shows in the game at once.
 - **Compare with A** (Preview menu): switches between your edits and the saved file, or the state **Keep this as A** kept; **Go back to A** is one undo step.
 - **Import pictures** (File, or the button beside **Picture**): one picture as it is, or the frames of an animation packed into one flipbook in
   `assets/textures`; the emitter gets the picture, columns and rows.
+- **Assets** panel: the project's effects, pictures and models with a search. Drag one onto **Picture** or **Model**, to the window of another tool, or from
+  the file manager into MkFx. The folder button of these fields picks from the same files.
+- **Settings** (Ctrl+,): language, theme (dark, light, high contrast), size of everything and of text, for the whole suite. **View > Layouts** keeps panel
+  arrangements under a name. **Manual** (Shift+F1) opens the manual at this tool.
 - **Effect** inspector: the effect's **emitters** (add, duplicate, remove, order: a later one is drawn in front), its **parameters** (numbers and
   colors a game may set by name), and the fields of the selected emitter (Emission, Motion, Look). The `...` button of a field makes it change
   over the particle's life, take a value between two (each particle its own), or be multiplied by a parameter. On a curve or color ramp a
@@ -67,13 +71,14 @@ the engine with `-DMEALKIT_MKFX_DIR=<this checkout>`. `tests/data/particles.gold
 
 Preview limits: the ground is all that particles on the processor collide with; GPU particles collide with what the camera sees. Models stand still in their bind
 pose, with their color, glow and roughness only. A scene shows its boxes, models, sun, sky and fog. A reaction leaves no decals and hits no object. On Linux
-the renderer needs X11 or XWayland; on macOS there is only the simple preview.
+the renderer needs an X11 or Wayland window; on macOS there is only the simple preview.
 
 ## Build
 
 ```sh
 pwsh -NoProfile -File <workspace>/.claude/scripts/mk-build.ps1 -Repo MkFx   # build/linux, or build.bat on Windows
-ctest --test-dir build/linux   # mkfx_tests (reads files the engine wrote), mkfx_strings_test, mkfx_golden (tests/golden)
+ctest --test-dir build/linux   # mkfx_tests (reads files the engine wrote), mkfx_strings_test, mkfx_golden (tests/golden), mkfx_window_* (the window against
+                              # tests/window; approve a change: MKKIT_GOLDEN_UPDATE=1 ctest --test-dir build/linux -R mkfx_window, and look at the pictures)
 ```
 
 The renderer's shaders need DXC: CMake downloads the pinned release once per PC (`cmake/Dxc.cmake`, checked by its hash). `-DMKFX_RENDERER=OFF` builds

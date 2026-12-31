@@ -234,9 +234,6 @@ int main(int argc, char** argv) {
                 break;
             }
     }
-#ifdef __linux__
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland"); // the game's renderer draws to X11 windows (XWayland)
-#endif
     mkfx::tool::App app;
     mkkit::SdlAppHooks hooks;
     hooks.start = [&](const mkkit::SdlAppHost& host) {
@@ -255,6 +252,7 @@ int main(int argc, char** argv) {
     hooks.requestQuit = [&] { app.requestQuit(); };
     hooks.done = [&] { return app.canQuit(); };
     hooks.frame = [&](double dt) { app.frame(dt); };
+    hooks.event = [&](const SDL_Event& event) { app.onEvent(event); };
     hooks.title = [&] { return app.title(); };
     hooks.stop = [&] { app.shutdown(); };
     return mkkit::runSdlApp({.title = "MkFx", .width = 1400, .height = 860, .docking = true, .layoutName = "MkFx", .iconPng = kAppIconPng, .iconPngSize = sizeof(kAppIconPng), .version = MKFX_VERSION}, common, hooks);

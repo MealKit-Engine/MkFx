@@ -377,6 +377,16 @@ struct PostOptions {
 };
 inline constexpr u32 kLutSize = 32;
 
+// HDR output (Renderer::setHdrOutput): on a display that has it switched on, bright light goes above the white of the picture and the UI. The picture itself
+// stays the graded SDR one (tone mapping, LUT, vignette); only its highlights are spread over the display's extra range (shaders/Post.hlsl)
+struct HdrOutput {
+    bool on = false;          // used while the display takes it (hdrAvailable), otherwise the ordinary output stays: safe to leave on
+    f32 paperWhite = 200.0f;  // how bright white is, nits (80-1000). SDR content on an HDR desktop is around 200
+    f32 uiWhite = 0.0f;       // the white of the UI (drawUi), nits. 0 = paperWhite
+    f32 peak = 0.0f;          // the brightest highlights, nits. 0 = what the display says it can (1000 if it says nothing)
+    bool simulate = false;    // tests: HDR10 values in the ordinary 8-bit window, on any display (requestDisplayCapture reads them)
+};
+
 // Dynamic resolution (docs/ROADMAP.md stage 2 "Dynamic resolution"): the main view 3D is drawn into a reduced area of the HDR target and the uber pass upscales it to native resolution
 // (bilinear + contrast adaptive sharpening). UI is always native resolution. The controller lowers the scale when GPU frame time exceeds budgetMs
 // and raises it slowly up to maxScale when there's headroom. Offscreen (drawToTarget) and view modes are always 1
@@ -387,6 +397,8 @@ struct ResolutionSettings {
     f32 budgetMs = 8.0f;   // sum of the project GPU budget
     f32 sharpness = 0.5f;  // sharpening when reduced 0..1
 }; // side length of the color grading LUT (.cube files are resampled to this size)
+
+inline constexpr u32 kMaxViews = 4; // views in one frame (Renderer::nextView)
 
 struct FrameParams {
     Viewport viewport;
@@ -456,11 +468,22 @@ using ParallelFor = void (*)(u32 count, u32 minChunk, const std::function<void(u
 using ShaderApply = std::function<bool(const mkrhi::ShaderCode& vs, const mkrhi::ShaderCode& ps)>;
 // Called by init once per pipeline: its source in shaders/ (file, entry points, defines like "LIGHTING_MODEL=1 -D SKINNED=1", empty if none)
 using ShaderReloadAdd = std::function<void(const char* file, const char* vsEntry, const char* psEntry, const char* defines, ShaderApply apply)>;
+// VertexOffsets (Mesh.h) of a mesh's first vertices in the form the vertex shader reads (Forward.hlsl vertexOffset): 16 bytes, then 12 per vertex
+struct PackedOffsets {
+    std::vector<u32> words;
+    f32 reach = 0.0f; // the largest move (m), for culling
+    mutable u64 frame = 0;    // Renderer: the frame it was uploaded in, and where to
+    mutable u32 uploaded = 0;
+    bool empty() const { return words.empty(); }
+};
+// previous: the same vertices last frame (velocity of TAA and motion blur), or null. Reuses out's memory
+void packVertexOffsets(const VertexOffset* offsets, u32 count, const VertexOffset* previous, PackedOffsets& out);
+
 // Receives a back buffer capture (requestCapture) at endFrame
 using CaptureFn = void (*)(const Image& image, void* user);
 
 struct RendererDesc {
-    void* window = nullptr; // native window handle (HWND on Windows, mkrhi::XlibWindow* on Linux)
+    void* window = nullptr; // native window handle (HWND on Windows, mkrhi::XlibWindow* on Linux: X11 or Wayland)
     u32 width = 0;
     u32 height = 0;
     bool vsync = true;
@@ -499,7 +522,7 @@ struct UiQuad {
     f32 rect[4] = {};                    // x, y, w, h (box before rotation)
     f32 clip[4] = {-1e9f, -1e9f, 1e9f, 1e9f}; // x0, y0, x1, y1 (nothing drawn outside)
     f32 radii[4] = {};                   // top left, top right, bottom right, bottom left
-    f32 uv[4] = {};                      // atlas u0, v0, u1, v1 (images/text)
+    f32 uv[4] = {};                      // atlas u0, v0, u1, v1 (images/text); the whole part of u is the page
     f32 gradient[4] = {};                // linear: start xy, end xy / radial: center xy, radius xy (box 0..1 coordinates)
     u32 color0 = 0;                      // sRGB RGBA8 (rgba()), straight alpha
     u32 color1 = 0;
@@ -513,13 +536,19 @@ struct UiQuad {
 static_assert(sizeof(UiQuad) == 112, "UiQuad must match the HLSL layout");
 
 inline constexpr u32 kUiShape = 0, kUiImage = 1, kUiGlyph = 2, kUiShadow = 3;
+// mkui "backdropBlur": what is drawn so far, blurred by softness, in the box. mkui "blur": the quads up to the matching kUiLayer | kUiLayerEnd go into
+// a layer of their own, which the end blurs by its softness and draws. color1's alpha says how much (mkui/Ui.h, kQuadBackdrop and kQuadLayer)
+inline constexpr u32 kUiBackdrop = 5, kUiLayer = 6, kUiLayerEnd = 1u << 4, kUiKinds = 0x7, kUiMaxLayers = 3;
 inline constexpr u32 kUiInvert = 1u << 3; // turns what is behind to its negative instead of covering it (mkui "blend invert")
 inline constexpr u32 kUiLinear = 1u << 4, kUiRadial = 2u << 4;
 inline constexpr u32 kUiAdd = 1u << 16, kUiMultiply = 2u << 16, kUiScreen = 3u << 16; // mkui "blend add", "blend multiply", "blend screen"
 inline constexpr u32 kUiBlendMask = kUiInvert | kUiScreen;
 
+inline constexpr u32 kMaxPhotoSide = 8192; // pixels (Renderer::requestPhoto)
+
 enum class UiAtlas : u8 { Glyphs, Images }; // glyph SDF (1 byte), UI images (RGBA 4 bytes)
-inline constexpr u32 kUiAtlasSize = 2048;
+inline constexpr u32 kUiAtlasSize = 2048; // of a page
+inline constexpr u32 kUiMaxAtlasPages = 4;
 
 // Forward renderer (on top of the RHI, doesn't call graphics APIs directly). Processes 2 frames concurrently, and per-frame data
 // is written to the RHI upload ring. On integrated graphics (UMA) the upload memory is the memory the GPU reads, so there's no copy at all.
@@ -731,10 +760,18 @@ public:
 
     // If false, this frame isn't drawn (minimized etc.).
     bool beginFrame(const FrameParams& params);
+    // Split screen: finishes the view drawn so far and starts another one in the same frame, in its own FrameParams::viewport (views must not overlap;
+    // what no view covers is black). Then submit that view's DrawList; the first view's list has to live until the frame ends. UI and other overlays come once,
+    // after the last view. Every view has its own shadows, reflections, TAA history and screen effects, so it costs about as much as its own frame
+    // of that size; GpuTimes of the passes are the first view's. False (go on with the overlay) after kMaxViews and while a photo is taken.
+    // Keep the order of the views from frame to frame
+    bool nextView(const FrameParams& params);
     // Draws instances of the same mesh in one draw call.
     void drawInstances(MeshId mesh, const InstanceData* instances, u32 count);
     // One skinned mesh (one draw call per character): bones is the palette (joint count, max 64)
-    void drawSkinned(MeshId mesh, const InstanceData& instance, const BoneMatrix* bones, u32 boneCount, const BoneMatrix* prevBones = nullptr); // prevBones: see DrawList::addSkinned
+    // prevBones: see DrawList::addSkinned. offsets: vertices moved in the bind pose (packVertexOffsets), uploaded once per frame however many passes draw them
+    void drawSkinned(MeshId mesh, const InstanceData& instance, const BoneMatrix* bones, u32 boneCount, const BoneMatrix* prevBones = nullptr,
+                     const PackedOffsets* offsets = nullptr);
     bool meshSkinned(MeshId mesh) const;
     // Particles (DrawList::submit calls it after opaque 3D): one draw call, GPU pass Vfx
     void drawParticles(const Particle* particles, u32 count);
@@ -774,10 +811,14 @@ public:
     void drawToTarget(mkrhi::RenderTarget target, const FrameParams& params, const DrawList& list, LightingModel lighting);
     // Binds the back buffer to draw UI after 3D (the main view 3D goes through post to the back buffer here)
     void beginOverlay();
-    // Changes one region of a UI atlas (anytime; uploaded to the GPU before the next drawUi). pixels are w×h with no gaps between rows
+    // How many pages of kUiAtlasSize² either UI atlas may have (1 on WebGPU). A page takes memory from its first updateUiAtlas on
+    u32 uiAtlasPages() const;
+    // Changes one region of a UI atlas (anytime; uploaded to the GPU before the next drawUi). pixels are w×h with no gaps between rows.
+    // Page p starts at x = p * kUiAtlasSize; a region lies in one page
     void updateUiAtlas(UiAtlas atlas, u32 x, u32 y, u32 w, u32 h, const u8* pixels);
     // Draws 2D UI: after 3D, at native back buffer resolution (independent of dynamic resolution), no depth. One draw call,
-    // and one more at each change of the blend (kUiBlendMask)
+    // and one more at each change of the blend (kUiBlendMask). Blurs (kUiBackdrop, kUiLayer) cost some passes over their box each, and
+    // targets of the window's size from the first one on
     void drawUi(const UiQuad* quads, u32 count);
     void endFrame();
     void waitIdle();
@@ -788,10 +829,25 @@ public:
     u32 width() const;
     u32 height() const;
 
+    // HDR output: from the next frame on. The window follows the system's HDR switch and the display it is on (checked once a second)
+    void setHdrOutput(const HdrOutput& output);
+    const HdrOutput& hdrOutput() const;
+    bool hdrAvailable() const; // the display under the window takes HDR now (never in a browser)
+    bool hdrActive() const;    // the window is drawn in HDR
+    f32 displayPeak() const;   // what the display says it can show, nits (0 = unknown)
+
     void setVsync(bool enabled);
     bool vsync() const;
     // Reads the back buffer at the next endFrame and passes it to fn (the host saves it). Deferred a frame if captureTarget is pending
     void requestCapture(CaptureFn fn, void* user);
+    // The same, but in HDR output the values the display gets (PQ codes, 8-bit; empty unless HdrOutput::simulate). requestCapture always gives the ordinary picture:
+    // for it, one frame is drawn without the highlights
+    void requestDisplayCapture(CaptureFn fn, void* user);
+    // Photo: the next frame draws its main view at scale (1-4) times the window's size, with every effect it has on screen, and passes the picture to fn at
+    // endFrame, without the UI and debug drawing over it. The window shows the same frame as always. The targets are made for that one frame and it waits for
+    // the GPU: a hitch, and memory for the size (the scale is lowered to stay under kMaxPhotoSide a side). One capture per frame: requestCapture waits for the next
+    void requestPhoto(u32 scale, CaptureFn fn, void* user);
+    bool photoPending() const;
     // At this frame's endFrame, reads the offscreen target (drawn with drawToTarget) into out (sRGB 8-bit, waits for the GPU).
     // Reflection probe baking. out must live until endFrame. requestCapture in the same frame is deferred to the next frame
     void captureTarget(mkrhi::RenderTarget target, Image* out);
@@ -811,6 +867,7 @@ public:
     mkrhi::GpuMemory gpuMemory() const; // a driver query, so not called every frame (FrameStats does it every report period)
 
 private:
+    void beginView(const FrameParams& params);
     struct Impl;
     Impl* m = nullptr;
 };

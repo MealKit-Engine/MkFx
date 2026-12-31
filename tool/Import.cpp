@@ -24,28 +24,57 @@ constexpr const char* kFolderOfPictures = "textures/";
 
 } // namespace
 
-void App::browsePictures() {
-    m_picturesDone = false;
-    static constexpr SDL_DialogFileFilter kKinds[] = {{"PNG, JPG, TGA, BMP", "png;jpg;jpeg;tga;bmp"}};
-    SDL_ShowOpenFileDialog(
-        [](void* user, const char* const* list, int) {
-            App* app = static_cast<App*>(user);
-            std::lock_guard<std::mutex> lock(app->m_dialogMutex);
-            app->m_dialogPictures.clear();
-            for (; list && *list; ++list) app->m_dialogPictures.push_back(*list);
-            app->m_picturesDone = true;
-        },
-        this, window, kKinds, 1, nullptr, true);
+void App::browsePictures() { m_pictureDialog.openFiles(window, {{"PNG, JPG, TGA, BMP", "png;jpg;jpeg;tga;bmp"}}, true); }
+
+// Files dropped on the window, from the file manager or an asset from another tool (mkkit/AssetDrag.h)
+void App::onEvent(const SDL_Event& event) {
+    if (event.type == SDL_EVENT_DROP_BEGIN) m_dropping.clear();
+    if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) m_dropping.emplace_back(event.drop.data);
+    if (event.type == SDL_EVENT_DROP_COMPLETE && !m_dropping.empty()) takeDropped(std::exchange(m_dropping, {}));
 }
 
-void App::takePictures() {
-    if (!m_picturesDone.exchange(false)) return;
-    std::vector<std::string> files;
-    {
-        std::lock_guard<std::mutex> lock(m_dialogMutex);
-        files = std::move(m_dialogPictures);
+// The project's pictures, models and effects: onto an emitter, or over to another tool
+void App::drawAssets() {
+    bool* open = m_shell.dock.panel("Assets");
+    if (!open) return;
+    m_shell.dock.firstBeside("Effects");
+    if (ImGui::Begin(panelTitle(nullptr, "Assets").c_str(), open, ImGuiWindowFlags_NoFocusOnAppearing)) {
+        const mkkit::AssetPicker::Result r = m_assets.draw();
+        if (r.opened) takeDropped({mkcontract::joinPath(mkcontract::joinPath(m_project, "assets"), r.opened->path)});
     }
-    importPictures(std::move(files));
+    ImGui::End();
+}
+
+void App::takeDropped(std::vector<std::string> files) {
+    if (files.size() == 1) {
+        const std::string assets = mkcontract::normalizeDirectory(mkcontract::joinPath(m_project, "assets"));
+        const std::string file = mkcontract::utf8Of(mkcontract::pathOf(files.front()).lexically_normal());
+        const bool inside = !m_project.empty() && file.size() > assets.size() + 1 && mkcontract::sameDirectory(file.substr(0, assets.size()), assets);
+        std::string asset = inside ? file.substr(assets.size() + 1) : std::string();
+        std::replace(asset.begin(), asset.end(), '\\', '/');
+        if (mkkit::hasExtension(file, {kExtension})) {
+            const std::string folder = mkcontract::utf8Of(mkcontract::pathOf(file).parent_path());
+            if (inside) select(file);
+            else m_notices.add(trf("That effect isn't in this project: %s", folder.c_str()), true);
+            return;
+        }
+        // An asset of this project goes into the selected emitter as it is
+        if (inside && current() && m_emitter >= 0 && m_emitter < static_cast<int>(current()->fx.emitters.size())) {
+            Emitter& e = current()->fx.emitters[static_cast<size_t>(m_emitter)];
+            const bool picture = mkkit::hasExtension(asset, {".png"}), model = mkkit::hasExtension(asset, {".glb", ".gltf"});
+            if (picture || model) {
+                beforeEdit();
+                (picture ? e.texture : e.model) = asset;
+                if (model) e.draw = Draw::Mesh;
+                m_notices.add(e.name + ": " + asset);
+                return;
+            }
+        }
+    }
+    std::erase_if(files, [](const std::string& f) { return !mkkit::hasExtension(f, {std::begin(kImageKinds), std::end(kImageKinds)}); });
+    if (files.empty()) m_notices.add(tr("Drop pictures, a model or an effect"), true);
+    else if (!current() || current()->fx.emitters.empty()) m_notices.add(tr("Select an effect first: the pictures go into its emitter"), true);
+    else importPictures(std::move(files));
 }
 
 void App::importPictures(std::vector<std::string> files) {

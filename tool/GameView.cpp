@@ -466,7 +466,9 @@ bool GameView::init(std::string& why) {
 #elif defined(__linux__)
     view->xlib.display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
     view->xlib.window = static_cast<unsigned long>(SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
-    if (view->xlib.display) desc.window = &view->xlib;
+    view->xlib.waylandDisplay = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
+    view->xlib.waylandSurface = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+    if (view->xlib.display || view->xlib.waylandDisplay) desc.window = &view->xlib;
 #else
     (void)props;
 #endif
@@ -477,7 +479,7 @@ bool GameView::init(std::string& why) {
     desc.debugViews = true;
     view->renderer = std::make_unique<mkrender::Renderer>();
     if (!desc.window || !view->renderer->init(desc)) {
-        why = desc.window ? view->renderer->initError() : trn("the renderer needs X11 (XWayland)");
+        why = desc.window ? view->renderer->initError() : trn("the renderer needs an X11 or Wayland window");
         view->renderer.reset();
         SDL_DestroyWindow(view->window);
         return false;
