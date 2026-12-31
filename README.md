@@ -31,6 +31,13 @@ build reread it on their own, so a save shows in the game at once.
   the file manager into MkFx. The folder button of these fields picks from the same files.
 - **Settings** (Ctrl+,): language, theme (dark, light, high contrast), size of everything and of text, for the whole suite. **View > Layouts** keeps panel
   arrangements under a name. **Manual** (Shift+F1) opens the manual at this tool.
+- **New effect** starts from a preset or a finished **template**: muzzle flash, hit impact, fireball, campfire, torch, smoke column, steam vent, fountain,
+  rain, snow, confetti, heal, level up, pickup sparkle, portal, teleport, aura, debris, firework (`tool/Templates.cpp`).
+- **Built-in pictures** (the button beside **Picture**): soft dot, glow, disc, ring, spark, star, flare, smoke, flame, shard, leaf, snowflake, drop,
+  square and two flipbooks. MkFx draws them itself and puts the ones an effect uses into `assets/textures/mkfx/`; white, so the particle's color tints them.
+- **Resize or retime** (Edit): the whole effect larger or smaller, faster or slower, in one step.
+- **Bake to flipbook** (File): the effect drawn by the game's renderer from the front into one picture with transparency, a cell per moment, for far away
+  or for many at once. A looping effect's flipbook closes on itself.
 - **Effect** inspector: the effect's **emitters** (add, duplicate, remove, order: a later one is drawn in front), its **parameters** (numbers and
   colors a game may set by name), and the fields of the selected emitter (Emission, Motion, Look). The `...` button of a field makes it change
   over the particle's life, take a value between two (each particle its own), or be multiplied by a parameter. On a curve or color ramp a
@@ -53,6 +60,9 @@ MkFx --check-files --project <folder>   # no window: what is wrong with every ef
 MkFx --uses <asset> --project <folder>   # no window: every place in the project that names the asset (a path under assets, or a folder of them)
 MkFx --rename-asset <asset> --to <path> --project <folder> [--dry-run] [--anyway]   # renames or moves it and changes all these places, all or nothing
 MkFx --undo-rename --project <folder> [--dry-run]   # takes the newest rename back, unless one of its files was changed since
+MkFx --library [<name> --project <folder>]   # the built-in pictures; with a name, writes it into the project
+MkFx --resize <factor> [--retime <factor>] --project <folder> --file <name>   # the whole effect larger or faster, written back
+MkFx --bake <out.png> --project <folder> --file <name> [--columns <n>] [--rows <n>] [--cell <pixels>]   # the effect as a flipbook with transparency
 MkFx --cost --project <folder> [--file <name>] [--max-screens <n>]   # what one play of each effect costs, heaviest first; exit 1 over n screens
 MkFx --pack <out.png> [--columns <n>] [--cell <pixels>] [--black-is-clear] <picture>...   # frames into one flipbook (no window); says its columns and rows
 MkFx --import <picture>... --project <folder> --file <name>   # opens the window with that import (repeat --import for each frame)

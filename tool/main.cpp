@@ -19,6 +19,9 @@
 #include "App.h"
 #include "Pictures.h"
 #include "ProjectFiles.h"
+#include "Bake.h"
+#include "Library.h"
+#include "Transform.h"
 
 #include "mkfx/Sim.h"
 
@@ -157,6 +160,51 @@ int costs(const std::string& project, const std::string& only, float maxScreens)
     return bad ? 1 : 0;
 }
 
+// --library: the names of the pictures that come with MkFx; with one of them, writes it into the project
+int pictures(const std::string& project, const std::string& id) {
+    if (id.empty()) {
+        for (const mkfx::tool::LibraryPicture& p : mkfx::tool::libraryPictures())
+            std::printf("LIBRARY %s: %s, columns %u, rows %u\n", p.id, mkfx::tool::libraryFile(p.id).c_str(), p.columns, p.rows);
+        return 0;
+    }
+    mkfx::Effect fx;
+    fx.emitters[0].texture = mkfx::tool::libraryFile(id);
+    std::vector<std::string> written;
+    std::string error;
+    if (project.empty() || !mkfx::tool::libraryPictureOf(fx.emitters[0].texture)) error = "--library <name of the list> --project <folder>";
+    else if (!mkfx::tool::addLibraryPictures(project, fx, written, error)) error = "cannot write " + error;
+    if (!error.empty()) {
+        std::printf("LIBRARY FAIL %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("LIBRARY ok %s%s\n", fx.emitters[0].texture.c_str(), written.empty() ? " (it is there already)" : "");
+    return 0;
+}
+
+// --resize, --retime: the whole effect larger or faster, written back into its file
+int change(const std::string& project, const std::string& name, float size, float speed) {
+    const auto fail = [&](const std::string& why) {
+        std::printf("RESIZE FAIL %s: %s\n", name.c_str(), why.c_str());
+        return 1;
+    };
+    if (project.empty() || name.empty()) return fail("--project <folder> and --file <effect> are missing");
+    if (!(size > 0.0f && speed > 0.0f)) return fail("a factor is above 0");
+    std::string text;
+    mkfx::Effect fx, base;
+    const std::string path = mkfx::tool::effectFile(project, name);
+    std::vector<mkfx::Problem> problems;
+    const mkfx::FindBase find = mkfx::tool::baseFiles(project);
+    if (!mkcontract::readFile(path, text) || !mkfx::parse(text, fx, &problems, nullptr, find)) return fail("cannot read it");
+    if (!problems.empty()) return fail("it has lines that would be lost (see --check)");
+    std::string baseText;
+    const bool based = !fx.base.empty() && find(fx.base, baseText) && mkfx::parse(baseText, base, nullptr, nullptr, find);
+    mkfx::tool::resize(fx, size);
+    mkfx::tool::retime(fx, speed);
+    if (!mkcontract::writeFile(path, mkfx::write(fx, based ? &base : nullptr))) return fail("cannot write " + path);
+    std::printf("RESIZE ok %s: size x %g, speed x %g\n", name.c_str(), static_cast<double>(size), static_cast<double>(speed));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -169,6 +217,10 @@ int main(int argc, char** argv) {
     mkfx::tool::PackOptions packOptions;
     mkfx::tool::PictureJob picture;
     mkcontract::WriteJob write;
+    bool listing = false, resizing = false;
+    float resizeBy = 1.0f, retimeBy = 1.0f;
+    std::string library, bakeOut;
+    uint32_t bakeRows = 0;
     mkkit::CommonArgs common; // --frames, --capture, --lang, --select, --command, --palette (mkkit/AppFrame.h)
     for (int i = 1; i < argc; ++i) {
         if (checking || converting) {
@@ -202,6 +254,11 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--at") == 0 && i + 1 < argc) picture.at = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--fog") == 0 && i + 1 < argc) picture.view.fog = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--overdraw") == 0) picture.view.overdraw = true;
+        else if (std::strcmp(argv[i], "--bake") == 0 && i + 1 < argc) bakeOut = argv[++i];
+        else if (std::strcmp(argv[i], "--rows") == 0 && i + 1 < argc) bakeRows = static_cast<uint32_t>(std::max(std::atoi(argv[++i]), 0));
+        else if (std::strcmp(argv[i], "--library") == 0) listing = true, library = i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : "";
+        else if (std::strcmp(argv[i], "--resize") == 0 && i + 1 < argc) resizeBy = static_cast<float>(std::atof(argv[++i])), resizing = true;
+        else if (std::strcmp(argv[i], "--retime") == 0 && i + 1 < argc) retimeBy = static_cast<float>(std::atof(argv[++i])), resizing = true;
         else if (std::strcmp(argv[i], "--behind") == 0 && i + 1 < argc) {
             picture.view.file = argv[++i];
             picture.view.behind = picture.view.file == "floor" ? mkfx::tool::ViewSettings::Behind::Floor : mkfx::tool::ViewSettings::Behind::File;
@@ -219,6 +276,22 @@ int main(int argc, char** argv) {
     if (converting) return convert(checks);
     if (renaming) return rename(project, renameFrom, renameTo);
     if (packing) return pack(picture.out, checks, packOptions);
+    if (listing) return pictures(project, library);
+    if (resizing) return change(project, file, resizeBy, retimeBy);
+    if (!bakeOut.empty()) {
+        mkfx::tool::BakeJob job;
+        job.project = project;
+        std::string text;
+        if (project.empty() || file.empty() || !mkcontract::readFile(mkfx::tool::effectFile(project, file), text) ||
+            !mkfx::parse(text, job.effect, nullptr, nullptr, mkfx::tool::baseFiles(project))) {
+            std::printf("BAKE FAIL --project <folder> --file <effect> are needed\n");
+            return 1;
+        }
+        if (packOptions.columns) job.columns = packOptions.columns, job.rows = packOptions.columns;
+        if (bakeRows) job.rows = bakeRows;
+        if (packOptions.cell) job.cell = packOptions.cell;
+        return mkfx::tool::bakeToFile(job, bakeOut);
+    }
     if (golden || !picture.out.empty()) {
         picture.project = project, picture.effect = file;
         if (common.width >= 16 && common.height >= 16) picture.width = static_cast<uint32_t>(std::min(common.width, 4096)), picture.height = static_cast<uint32_t>(std::min(common.height, 4096));

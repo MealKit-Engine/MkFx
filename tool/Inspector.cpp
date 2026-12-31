@@ -284,13 +284,15 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
             const float width = form::label(tr(f.label), tr(f.tooltip));
             if (picture || model) {
                 const float button = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x;
-                ImGui::SetNextItemWidth(std::max(width - (picture ? button : 0.0f), 1.0f));
+                ImGui::SetNextItemWidth(std::max(width - (picture ? button * 2.0f : 0.0f), 1.0f));
                 mkkit::AssetPicker& picker = picture ? m_textures : m_models;
                 picker.project = m_project;
                 changed |= mkkit::assetField("##v", v, picker);
                 if (picture) {
                     ImGui::SameLine();
                     if (mkkit::iconButton(kIconImport, tr("Import pictures"), {.iconFont = iconFont})) browsePictures();
+                    ImGui::SameLine();
+                    changed |= pictureLibrary(e);
                 }
                 break;
             }

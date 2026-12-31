@@ -2,6 +2,9 @@
 #include "Doc.h"
 #include "EditNames.h"
 #include "Images.h"
+#include "Library.h"
+#include "Templates.h"
+#include "Transform.h"
 #include "Model.h"
 #include "ProjectFiles.h"
 #include "Reaction.h"
@@ -1101,6 +1104,90 @@ void editNames() {
     CHECK(editName(two, edited) == "ice  smoke: drag 3 → 4");
 }
 
+void library() { // the pictures MkFx brings along, and the templates that use them
+    for (const mkfx::tool::LibraryPicture& p : mkfx::tool::libraryPictures()) {
+        const mkfx::tool::Image image = mkfx::tool::drawLibraryPicture(p.id);
+        CHECK(image.width == 128 * p.columns && image.height == 128 * p.rows && image.rgba.size() == static_cast<size_t>(image.width) * image.height * 4);
+        size_t covered = 0;
+        bool border = false;
+        for (uint32_t y = 0; y < image.height; ++y)
+            for (uint32_t x = 0; x < image.width; ++x) {
+                const uint8_t alpha = image.rgba[(static_cast<size_t>(y) * image.width + x) * 4 + 3];
+                covered += alpha > 32;
+                border |= alpha > 16 && (x % 128 == 0 || x % 128 == 127 || y % 128 == 0 || y % 128 == 127);
+            }
+        CHECK(covered > 100);
+        CHECK(!border); // nothing is cut off, and cells don't bleed into each other
+        if (covered <= 100 || border) std::printf("  picture %s\n", p.id);
+        CHECK(mkfx::tool::libraryPictureOf(mkfx::tool::libraryFile(p.id)) == &p);
+    }
+    for (const mkfx::tool::TemplateText& t : mkfx::tool::templateTexts()) {
+        mkfx::Effect fx;
+        std::vector<mkfx::Problem> problems, range;
+        CHECK(mkfx::parse(t.text, fx, &problems, &range));
+        CHECK(problems.empty() && range.empty());
+        for (const mkfx::Problem& p : problems) std::printf("  %s line %d: %s\n", t.id, p.line, p.message.c_str());
+        for (const mkfx::Problem& p : range) std::printf("  %s line %d: %s\n", t.id, p.line, p.message.c_str());
+        for (const mkfx::UsedFile& used : mkfx::usedFiles(fx)) CHECK(mkfx::tool::libraryPictureOf(used.file));
+        for (size_t i = 0; i < fx.emitters.size(); ++i) CHECK(!mkfx::sourceMissing(fx, i));
+        const mkfx::Cost cost = mkfx::measureCost(fx);
+        CHECK(cost.particles > 0 && cost.particles < 3000);
+        CHECK(cost.screens < 8.0f);
+        if (cost.screens >= 3.0f) std::printf("  note: %s is %.1f screens\n", t.id, static_cast<double>(cost.screens));
+    }
+    const std::filesystem::path project = std::filesystem::path(MKFX_TEST_SCRATCH) / "library";
+    std::filesystem::remove_all(project);
+    std::filesystem::create_directories(project / "assets");
+    mkfx::Effect fx;
+    fx.emitters[0].texture = mkfx::tool::libraryFile("star");
+    std::vector<std::string> written;
+    std::string error;
+    CHECK(mkfx::tool::addLibraryPictures(project.string(), fx, written, error) && written.size() == 1);
+    CHECK(std::filesystem::exists(project / "assets/textures/mkfx/star.png"));
+    written.clear();
+    CHECK(mkfx::tool::addLibraryPictures(project.string(), fx, written, error) && written.empty()); // there already: left as it is
+}
+
+// Where the particles are after a while
+std::vector<mkfx::Drawn> played(const mkfx::Effect& fx, float seconds, int steps) {
+    mkfx::Simulation sim;
+    sim.play(sim.add(fx), {});
+    for (int i = 0; i < steps; ++i) sim.step(seconds / static_cast<float>(steps));
+    std::vector<mkfx::Drawn> out;
+    sim.draw(out);
+    return out;
+}
+
+void transforms() {
+    mkfx::Effect fx;
+    mkfx::Emitter& e = fx.emitters[0];
+    e.count = 30, e.lifetime = 1.0f, e.speed = 5.0f, e.gravity = 9.0f, e.vortex = 3.0f, e.attract = 2.0f, e.noise = 4.0f, e.radius = 0.3f, e.wind = {1, 0, 0};
+    const std::vector<mkfx::Drawn> before = played(fx, 0.5f, 30);
+    mkfx::Effect big = fx;
+    mkfx::tool::resize(big, 3.0f);
+    const std::vector<mkfx::Drawn> larger = played(big, 0.5f, 30);
+    CHECK(before.size() == larger.size() && !before.empty());
+    float off = 0.0f;
+    for (size_t i = 0; i < std::min(before.size(), larger.size()); ++i)
+        off = std::max({off, std::fabs(larger[i].position.x - 3 * before[i].position.x), std::fabs(larger[i].position.y - 3 * before[i].position.y),
+                        std::fabs(larger[i].size - 3 * before[i].size)});
+    CHECK(off < 0.02f);
+    // Twice as fast: at half the time, in twice the steps' length, everything is where it was. (Swirls drift by the clock, so without them)
+    fx.emitters[0].noise = 0.0f;
+    mkfx::Effect fast = fx;
+    mkfx::tool::retime(fast, 2.0f);
+    const std::vector<mkfx::Drawn> slow = played(fx, 0.5f, 30), quick = played(fast, 0.25f, 30);
+    CHECK(slow.size() == quick.size());
+    off = 0.0f;
+    for (size_t i = 0; i < std::min(slow.size(), quick.size()); ++i)
+        off = std::max({off, std::fabs(slow[i].position.x - quick[i].position.x), std::fabs(slow[i].position.y - quick[i].position.y)});
+    CHECK(off < 0.02f);
+    mkfx::Effect same = fx;
+    mkfx::tool::resize(same, -1.0f);
+    mkfx::tool::retime(same, 0.0f);
+    CHECK(same == fx); // nothing to do with such a factor
+}
+
 int main() {
     editNames();
     oldFiles();
@@ -1132,6 +1219,8 @@ int main() {
     outOfRange();
     renames();
     writes();
+    library();
+    transforms();
     std::printf(g_failed ? "mkfx_tests: %d failed\n" : "mkfx_tests: ok\n", g_failed);
     return g_failed ? 1 : 0;
 }
