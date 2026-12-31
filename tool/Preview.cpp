@@ -288,6 +288,21 @@ void App::drawLegend(ImDrawList& draw, ImVec2 at) const {
     }
 }
 
+// How many particles there were over the last frames, in the corner `corner` is the lower right one of
+void App::drawCounts(ImDrawList& draw, ImVec2 corner) const {
+    const float dpi = form::dpi(), width = 180.0f * dpi, height = 48.0f * dpi;
+    const ImVec2 from(corner.x - width, corner.y - height);
+    const float most = std::max(1.0f, *std::max_element(m_counts.begin(), m_counts.end()));
+    draw.AddRectFilled(from, corner, IM_COL32(0, 0, 0, 120), 4.0f * dpi);
+    std::vector<ImVec2> points;
+    points.reserve(m_counts.size());
+    for (size_t i = 0; i < m_counts.size(); ++i)
+        points.emplace_back(from.x + width * static_cast<float>(i) / static_cast<float>(m_counts.size() - 1), corner.y - (height - ImGui::GetTextLineHeight()) * (m_counts[i] / most));
+    draw.AddPolyline(points.data(), static_cast<int>(points.size()), ImGui::GetColorU32(ImGuiCol_PlotLines), 0, 1.5f * dpi);
+    const std::string text = trf("%d particles, at most %d", static_cast<int>(m_counts.back()), static_cast<int>(most));
+    draw.AddText(ImVec2(from.x + 4.0f * dpi, from.y), IM_COL32(255, 255, 255, 220), text.c_str());
+}
+
 void App::drawPreviewOptions() {
     const auto row = [](const char* name) {
         ImGui::AlignTextToFramePadding();
@@ -315,6 +330,9 @@ void App::drawPreviewOptions() {
         row(tr("Moving speed"));
         if (form::slider("##motion", &m_motionSpeed, 0.1f, 20.0f, "%.1f m/s")) m_states.clear();
     }
+    row(tr("Count graph"));
+    mkkit::checkbox("##counts", &m_countShown);
+    ImGui::SetItemTooltip("%s", tr("A graph of how many particles there are, in the corner of the preview"));
     row(tr("Height"));
     if (form::slider("##height", &m_height, 0.0f, 3.0f, "%.2f m")) m_states.clear();
     ImGui::SetItemTooltip("%s", tr("Above the ground, which particles that collide with the world bounce off"));
@@ -396,6 +414,9 @@ void App::drawPreview(double dt) {
         const float step = static_cast<float>(std::min(dt, 0.1)) * m_timeScale; // the engine clamps a frame to 0.1 s too
         showInPreview(previewed(*d));
         advance(step);
+        constexpr size_t kCounts = 240;
+        if (m_counts.size() >= kCounts) m_counts.erase(m_counts.begin());
+        m_counts.push_back(static_cast<float>(m_sim.particles().size()));
         if (m_loop && m_sinceBurst >= std::max(m_interval, 0.05f) && !(loops(*m_shown) && m_sim.alive(m_handle))) play();
     }
     if (!visible) {
@@ -509,6 +530,7 @@ void App::drawPreview(double dt) {
         const char* what = m_keptA.contains(d->name) ? tr("A: the kept state") : tr("A: the saved file");
         draw->AddText(ImVec2(a.x + pad, a.y + pad), textColor, what);
     }
+    if (m_countShown && m_counts.size() > 1) drawCounts(*draw, ImVec2(b.x - pad, b.y - pad));
     if (game && m_overdraw) drawLegend(*draw, ImVec2(a.x + pad, b.y - pad - ImGui::GetTextLineHeight() * 2.0f - 4.0f * form::dpi()));
     if (game && !m_view.problem().empty())
         draw->AddText(nullptr, 0.0f, ImVec2(a.x + pad, a.y + pad + ImGui::GetTextLineHeightWithSpacing()), ImGui::GetColorU32(mkkit::warning()), m_view.problem().c_str(), nullptr, size.x - 2.0f * pad);

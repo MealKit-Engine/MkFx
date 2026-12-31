@@ -532,3 +532,18 @@ Camera: it turns to the viewer. Flat: it lies across the main direction, on the 
 To the camera = 카메라
 Flat = 눕히기
 its particles lie flat = 파티클이 눕혀져 있어요
+
+# Speed, start angle, count graph
+Start angle = 시작 각도
+How far an upright picture is turned at its birth (degrees) = 바로 선 그림이 태어날 때 돌아가 있는 각도예요 (도)
+Size by speed = 속력별 크기
+Size times this, from standing still (left) to the speed range (right) = 크기에 곱해요. 왼쪽은 멈춰 있을 때, 오른쪽은 속력 범위일 때예요
+Color by speed = 속력별 색
+Color times this, from standing still (left) to the speed range (right) = 색에 곱해요. 왼쪽은 멈춰 있을 때, 오른쪽은 속력 범위일 때예요
+Speed range = 속력 범위
+The speed at which size and color by speed reach their right end (m/s) = 속력별 크기와 색이 오른쪽 끝에 닿는 속력이에요 (m/s)
+it has a start angle = 시작 각도가 있어요
+it changes size or color by speed = 속력에 따라 크기나 색이 바뀌어요
+Count graph = 개수 그래프
+A graph of how many particles there are, in the corner of the preview = 미리보기 구석에 파티클 개수 그래프를 보여 줘요
+%d particles, at most %d = 파티클 %d개, 최대 %d개

@@ -147,6 +147,7 @@ private:
     void beforeEdit() { m_history.push(m_docs); }
     // Preview.cpp
     bool drawGame(ImDrawList& draw, ImVec2 a, ImVec2 size, const View& view);
+    void drawCounts(ImDrawList& draw, ImVec2 corner) const;
     void drawLegend(ImDrawList& draw, ImVec2 at) const;
     void readReactionsOf(const std::string& effect);
     const Reaction* reaction() const; // the one that plays with the effect
@@ -214,6 +215,8 @@ private:
     Handle m_handle;          // the last play
     float m_playTime = 0.0f;  // since its start
     bool m_scrubbed = false;  // the timeline chose the moment that is shown
+    bool m_countShown = false;           // the graph of how many particles there are
+    std::vector<float> m_counts;         // of the last frames, the newest last
     std::map<int, Simulation> m_states; // by scrub step: where scrubbing goes on from
     float m_timeSpan = 1.0f, m_grabbed = 0.0f; // of the timeline: seconds it shows, where a drag began
     enum class Motion { Still, Circle, Line };

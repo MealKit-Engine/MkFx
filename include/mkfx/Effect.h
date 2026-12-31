@@ -192,6 +192,10 @@ struct Emitter {
     float softDepth = 0.0f;
     Curve spin{0.0f};
     YesNo upright = YesNo::No; // starts as its picture is drawn, not turned by chance
+    float angle = 0.0f;        // degrees an upright one is turned by at its birth
+    float speedRange = 10.0f;  // m/s at which the two below are at their end
+    Curve sizeBySpeed{1.0f};   // over the particle's speed (0 to speedRange): its size times this
+    Gradient colorBySpeed{Color{}}; // and its color times this
     Blend blend = Blend::Add;
     Sort sort = Sort::Birth;
     float light = 0.0f; // each particle gives light: strength
