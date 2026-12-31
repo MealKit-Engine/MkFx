@@ -33,11 +33,11 @@ struct View {
     }
 };
 
-inline View makeView(float yaw, float pitch, float distance, ImVec2 a, ImVec2 b) {
+inline View makeView(float yaw, float pitch, float distance, ImVec2 a, ImVec2 b, Vec3 target = kTarget) {
     View v;
     const float cp = std::cos(pitch);
-    v.eye = Vec3{kTarget.x + distance * cp * std::sin(yaw), kTarget.y + distance * std::sin(pitch), kTarget.z + distance * cp * std::cos(yaw)};
-    const Vec3 f{kTarget.x - v.eye.x, kTarget.y - v.eye.y, kTarget.z - v.eye.z};
+    v.eye = Vec3{target.x + distance * cp * std::sin(yaw), target.y + distance * std::sin(pitch), target.z + distance * cp * std::cos(yaw)};
+    const Vec3 f{target.x - v.eye.x, target.y - v.eye.y, target.z - v.eye.z};
     const float fl = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
     v.forward = Vec3{f.x / fl, f.y / fl, f.z / fl};
     const Vec3 r{v.forward.z, 0.0f, -v.forward.x}; // world up x forward: x to the right when z goes away, as in the game

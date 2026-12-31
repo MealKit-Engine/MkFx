@@ -556,6 +556,7 @@ bool GameView::draw(Simulation& particles, const View& view, uint32_t width, uin
     frame.post.exposure = settings.exposure + reaction.exposure;
     frame.post.bloomIntensity += reaction.bloom;
     frame.post.toneMapping = settings.toneMapping;
+    if (settings.bare) frame.post.exposure = frame.post.bloomIntensity = 0.0f;
     frame.tintColor = toRender(reaction.tint), frame.tintAmount = reaction.tintAmount;
     if (settings.overdraw) { // only the particles are counted
         frame.debugView = mkrender::DebugView::Overdraw;

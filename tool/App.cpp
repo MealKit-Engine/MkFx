@@ -1,4 +1,5 @@
 #include "App.h"
+#include "Templates.h"
 #include "EditNames.h"
 #include "ProjectFiles.h"
 #include "mkfx/Presets.h"
@@ -129,6 +130,7 @@ void App::buildCommands() {
          .keysApply = [this] { return m_listFocused; }},
         {.name = trn("Copy emitter"), .chord = ImGuiMod_Ctrl | ImGuiKey_C, .enabled = [this] { return current() && !current()->fx.emitters.empty(); }, .run = [this] { copyEmitter(); }},
         {.name = trn("Paste emitters"), .chord = ImGuiMod_Ctrl | ImGuiKey_V, .enabled = has, .run = [this] { pasteEmitter(); }, .flags = mkkit::kRepeat},
+        {.name = trn("Resize or retime"), .enabled = has, .run = [this] { m_transformOpen = true, m_size = m_speed = 1.0f; }},
         {.name = trn("Save as preset"), .enabled = [this] { return current() && !m_userDir.empty(); }, .run = [this] { askName(NameFor::Preset); }},
         {.name = trn("Search"), .chord = kFind,
          .run = [this] {
@@ -164,6 +166,7 @@ void App::buildCommands() {
         {.name = trn("Play the reaction"), .chord = ImGuiKey_R, .run = [this] { m_reactionOn = !m_reactionOn, m_reacting.clear(), m_sound.stop(); }},
         {.name = trn("Sound"), .chord = ImGuiKey_M, .run = [this] { m_soundOn = !m_soundOn, m_sound.stop(); }},
         {.name = trn("Import pictures"), .enabled = [this] { return current() && !current()->fx.emitters.empty(); }, .run = [this] { browsePictures(); }, .section = trn("File")},
+        {.name = trn("Bake to flipbook"), .enabled = [this] { return current() && !m_project.empty(); }, .run = [this] { askBake(); }, .section = trn("File")},
         {.name = trn("Reset camera"), .chord = ImGuiKey_Home,
          .run = [this] {
              m_yaw = 0.6f;
@@ -375,7 +378,7 @@ void App::askName(NameFor what) {
     m_uses = what == NameFor::Rename && current()->onDisk ? countProjectUses(m_project, current()->name, &m_maybeUses) : 0;
     if (what == NameFor::New) loadPresets();
     m_preset = 0;
-    std::string name = what == NameFor::New ? presets()[0].id : current()->name;
+    std::string name = what == NameFor::New ? builtinPresets()[0].id : current()->name;
     if (what == NameFor::Preset) name = name.substr(name.rfind('/') + 1); // npos + 1: all of it
     else if (what != NameFor::Rename) name = freeName(name);
     m_offered = name;
@@ -427,8 +430,9 @@ void App::applyName(const std::string& name) {
     doc.name = name;
     if (m_nameFor == NameFor::Duplicate && current()) doc.fx = current()->fx, doc.base = current()->base;
     if (m_nameFor == NameFor::New) {
-        const size_t preset = static_cast<size_t>(m_preset), own = preset - std::min(preset, presets().size());
-        doc.fx = preset < presets().size() ? presets()[preset].fx : m_ownPresets[own].second;
+        const size_t preset = static_cast<size_t>(m_preset), own = preset - std::min(preset, builtinPresets().size());
+        doc.fx = preset < builtinPresets().size() ? builtinPresets()[preset].fx : m_ownPresets[own].second;
+        addPictures(doc.fx);
     }
     m_docs.push_back(doc);
     sortDocs();
@@ -545,6 +549,9 @@ void App::shutdown() {
     for (auto& [step, texture] : m_discs) SDL_DestroyTexture(texture);
     m_discs.clear();
     clearPictures();
+    for (auto& [id, texture] : m_libraryThumbs)
+        if (texture) SDL_DestroyTexture(texture);
+    m_libraryThumbs.clear();
     for (SDL_Texture** t : {&m_picture, &m_packedTexture})
         if (*t) SDL_DestroyTexture(std::exchange(*t, nullptr));
     m_sound.stop();
@@ -595,6 +602,8 @@ void App::frame(double dt) {
     drawAssetRename();
     drawDeleteDialog();
     drawImportDialog();
+    drawTransformDialog();
+    drawBakeDialog();
     keepUnsaved(dt);
     drawUnsavedDialog();
     drawToasts();
@@ -637,11 +646,11 @@ void App::drawMenu() {
     if (!ImGui::BeginMainMenuBar()) return;
     mkkit::Commands& c = m_shell.commands;
     if (ImGui::BeginMenu(tr("File"))) {
-        for (const char* name : {"Open project folder", "Save", "Save all", "Reload from disk", "Import pictures", "Quit"}) c.menuItem(name);
+        for (const char* name : {"Open project folder", "Save", "Save all", "Reload from disk", "Import pictures", "Bake to flipbook", "Quit"}) c.menuItem(name);
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Edit"))) {
-        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Rename effect", "Undo asset rename", "Delete effect", "Copy emitter", "Paste emitters", "Save as preset", "Search"}) c.menuItem(name);
+        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Rename effect", "Undo asset rename", "Delete effect", "Copy emitter", "Paste emitters", "Resize or retime", "Save as preset", "Search"}) c.menuItem(name);
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Preview"))) {
@@ -852,16 +861,18 @@ void App::drawEffectRow(int i) {
 void App::drawPresets() {
     ImGui::TextUnformatted(tr("Start from:"));
     const float dpi = form::dpi(), tile = 84.0f * dpi, picture = 60.0f * dpi;
-    ImDrawList& draw = *ImGui::GetWindowDrawList();
-    const int built = static_cast<int>(presets().size());
+    const int built = static_cast<int>(builtinPresets().size());
     int remove = -1;
+    const float rowHeight = picture + ImGui::GetTextLineHeight() + 20.0f * dpi + ImGui::GetStyle().ItemSpacing.y;
+    ImGui::BeginChild("##presets", ImVec2(4.0f * (tile + ImGui::GetStyle().ItemSpacing.x) + ImGui::GetStyle().ScrollbarSize, rowHeight * 3.2f), ImGuiChildFlags_Borders);
+    ImDrawList& draw = *ImGui::GetWindowDrawList();
     for (int i = 0; i < built + static_cast<int>(m_ownPresets.size()); ++i) {
         const bool own = i >= built;
-        const std::string id = own ? m_ownPresets[static_cast<size_t>(i - built)].first : presets()[static_cast<size_t>(i)].id;
-        const Effect& fx = own ? m_ownPresets[static_cast<size_t>(i - built)].second : presets()[static_cast<size_t>(i)].fx;
+        const std::string id = own ? m_ownPresets[static_cast<size_t>(i - built)].first : builtinPresets()[static_cast<size_t>(i)].id;
+        const Effect& fx = own ? m_ownPresets[static_cast<size_t>(i - built)].second : builtinPresets()[static_cast<size_t>(i)].fx;
         if (i % 4) ImGui::SameLine();
         ImGui::PushID(i);
-        const char* name = own ? id.c_str() : tr(presets()[static_cast<size_t>(i)].name);
+        const char* name = own ? id.c_str() : tr(builtinPresets()[static_cast<size_t>(i)].name);
         const ImVec2 min = ImGui::GetCursorScreenPos(), size(tile, picture + ImGui::GetTextLineHeight() + 20.0f * dpi), max(min.x + size.x, min.y + size.y);
         if (ImGui::Selectable("##preset", i == m_preset, ImGuiSelectableFlags_NoAutoClosePopups, size)) {
             m_preset = i;
@@ -880,6 +891,7 @@ void App::drawPresets() {
         }
         ImGui::PopID();
     }
+    ImGui::EndChild();
     if (remove >= 0) {
         std::error_code ec;
         const std::string name = m_ownPresets[static_cast<size_t>(remove)].first;

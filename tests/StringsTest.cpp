@@ -2,6 +2,8 @@
 // their line in every strings/<code>.txt (engine docs/TOOL_DESIGN.md section 4: every visible string goes through tr())
 #include "mkfx/Effect.h"
 #include "mkfx/Presets.h"
+#include "Library.h"
+#include "Templates.h"
 
 #include <mkkit/StringsTest.h>
 
@@ -10,7 +12,8 @@ int main() {
     int missing = 0;
     const auto need = [&](const char* text) { missing += mkkit::checkText(text, "mkfx"); };
     for (const mkfx::Field& f : mkfx::fields()) need(f.label), need(f.tooltip), need(f.group);
-    for (const mkfx::Preset& p : mkfx::presets()) need(p.name);
+    for (const mkfx::Preset& p : mkfx::tool::builtinPresets()) need(p.name);
+    for (const mkfx::tool::LibraryPicture& p : mkfx::tool::libraryPictures()) need(p.name);
     // What the inspector says about an emitter the graphics card can't move
     const auto reason = [&](void (*edit)(mkfx::Effect&)) {
         mkfx::Effect fx;

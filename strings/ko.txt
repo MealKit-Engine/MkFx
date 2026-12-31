@@ -451,3 +451,61 @@ Cannot open the file dialog: %s = 파일 창을 열 수 없어요: %s
 That effect isn't in this project: %s = 이 프로젝트의 이펙트가 아니에요: %s
 Drop pictures, a model or an effect = 그림, 모델, 이펙트를 놓을 수 있어요
 Select an effect first: the pictures go into its emitter = 먼저 이펙트를 선택하세요. 그림은 그 이미터에 들어가요
+
+# Templates
+Muzzle flash = 총구 화염
+Hit impact = 타격
+Fireball = 화염구
+Campfire = 모닥불
+Torch = 횃불
+Smoke column = 연기 기둥
+Steam vent = 증기 분출
+Fountain = 분수
+Rain = 비
+Snow = 눈
+Confetti = 색종이
+Heal = 회복
+Level up = 레벨 업
+Pickup sparkle = 아이템 반짝임
+Portal = 차원문
+Teleport = 순간 이동
+Aura = 오라
+Debris = 파편
+Firework = 불꽃놀이
+
+# Built-in pictures
+Built-in pictures = 기본 그림
+Soft dot = 부드러운 점
+Glow = 빛 번짐
+Disc = 원판
+Ring picture = 고리
+Spark = 불티
+Star = 별
+Flare = 섬광
+Smoke puff = 연기 뭉치
+Flame = 불꽃
+Shard = 조각
+Leaf = 나뭇잎
+Snowflake = 눈송이
+Drop = 물방울
+Square = 네모
+Smoke flipbook = 연기 플립북
+Fire flipbook = 불 플립북
+Added %d picture(s) to assets/textures/mkfx = assets/textures/mkfx에 그림 %d개를 넣었어요
+
+# Resize, retime and bake
+Resize or retime = 크기와 속도 바꾸기
+Changes every emitter of the effect at once. = 이펙트의 모든 방출기를 한 번에 바꿔요.
+Lengths, speeds and forces alike: the effect looks the same, only larger or smaller = 길이, 속도, 힘을 함께 바꿔요. 모양은 그대로이고 크기만 달라져요
+How fast it plays: 0.5 is half as fast and takes twice as long = 재생 속도예요. 0.5면 절반 속도로 두 배 동안 나와요
+Apply = 적용하기
+Bake to flipbook = 플립북으로 굽기
+Draws the effect from the front into one picture with transparency, a cell per moment. = 이펙트를 앞에서 본 모습을 투명한 그림 한 장에 순간마다 한 칸씩 그려요.
+Pixels of one cell, on each side = 한 칸의 가로세로 픽셀 수
+The picture is assets/textures/<name>.png = 그림은 assets/textures/<name>.png로 저장돼요
+Bake = 굽기
+Baking needs the game's renderer: %s = 굽기에는 게임 렌더러가 필요해요: %s
+Cannot bake: %s = 구울 수 없어요: %s
+Saved %s: %d x %d cells over %.2f s, %.2f m wide = %s에 저장했어요: %d x %d칸, %.2f초, 너비 %.2f m
+there is nothing to see in this effect = 이 이펙트에는 보이는 것이 없어요
+the renderer gave no picture = 렌더러가 그림을 주지 않았어요

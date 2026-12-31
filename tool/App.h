@@ -84,6 +84,13 @@ private:
     void drawDeleteDialog();
     void drawPreviewOptions();
     void drawImportDialog(); // Import.cpp
+    // Extras.cpp
+    void addPictures(const Effect& fx);           // the library pictures it names, written into the project
+    bool pictureLibrary(Emitter& emitter);        // the button and its popup beside the picture field; true when one was taken
+    SDL_Texture* libraryThumb(const std::string& id);
+    void drawTransformDialog();
+    void askBake();
+    void drawBakeDialog();
 
     void browse();                                // the folder dialog
     void browsePictures();                        // the one for pictures, then the import dialog. For the selected emitter
@@ -275,6 +282,12 @@ private:
     std::string m_naming;       // "<effect>.<emitter>": whose name m_emitterName holds
     std::map<int, SDL_Texture*> m_discs; // by softness step * 2 + additive
     std::map<std::pair<std::string, bool>, SDL_Texture*> m_files; // pictures of assets, for the simple preview; null: can't be read
+    // Resize or retime, and bake (Extras.cpp)
+    bool m_transformOpen = false, m_bakeOpen = false;
+    float m_size = 1.0f, m_speed = 1.0f;
+    int m_bakeColumns = 4, m_bakeRows = 4, m_bakeCell = 256;
+    char m_bakeName[129] = {};
+    std::map<std::string, SDL_Texture*> m_libraryThumbs;
     // Pictures to import (Import.cpp)
     bool m_importOpen = false, m_importBlack = false;
     std::vector<std::string> m_import;

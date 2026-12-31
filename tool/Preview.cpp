@@ -1,5 +1,6 @@
 // The [Preview] panel: the effect as the game draws it (GameView), or simply through ImGui where that can't be, with the reaction that plays it
 #include "App.h"
+#include "Library.h"
 #include "ProjectFiles.h"
 #include "Strings.h"
 
@@ -53,12 +54,18 @@ void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::str
         t.fx = fx;
         t.drawn.clear();
         Effect few = fx;
-        for (Emitter& e : few.emitters) e.count = std::clamp(e.count, 1u, 64u);
+        const bool looping = loops(few);
+        for (Emitter& e : few.emitters) {
+            e.count = std::clamp(e.count, looping ? 0u : 1u, 64u);
+            if (looping) e.prewarm = 0.0f; // it is played on long enough to fill
+        }
         t.sim = Simulation{};
         Simulation& sim = t.sim;
         sim.meshes = [this](const std::string& file) { return m_shapes.get(file); };
-        sim.spawn(sim.add(few), Vec3{});
-        const float life = std::min(playLength(few) * 0.35f, 10.0f);
+        const uint32_t added = sim.add(few);
+        if (looping) sim.play(added, Vec3{}); // held, or it would stop after a round
+        else sim.spawn(added, Vec3{});
+        const float life = std::min(playLength(few) * (looping ? 0.8f : 0.35f), 10.0f);
         const int steps = std::clamp(static_cast<int>(life * 60.0f), 1, 120);
         for (int i = 0; i < steps; ++i) sim.step(life / static_cast<float>(steps));
         sim.draw(t.drawn);
@@ -145,7 +152,11 @@ SDL_Texture* App::fileTexture(const std::string& file, bool additive) {
     if (!isNew || !renderer) return at->second;
     Image image;
     std::string error;
-    if (!loadImage(mkcontract::joinPath(m_project, "assets/" + file), image, error)) return nullptr;
+    if (!loadImage(mkcontract::joinPath(m_project, "assets/" + file), image, error)) {
+        const LibraryPicture* built = libraryPictureOf(file); // of a preset not made yet: drawn as it will be
+        if (!built) return nullptr;
+        image = drawLibraryPicture(built->id);
+    }
     for (size_t i = 0; i < image.rgba.size(); i += 4) {
         for (size_t c = 0; c < 3; ++c) image.rgba[i + c] = static_cast<uint8_t>(image.rgba[i + c] * image.rgba[i + 3] / 255);
         if (additive) image.rgba[i + 3] = 0;

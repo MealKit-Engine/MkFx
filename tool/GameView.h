@@ -24,6 +24,7 @@ struct ViewSettings {
     bool overdraw = false;   // how often each pixel is drawn, as a heat map
     bool grid = false;       // Behind::Nothing: lines on the ground
     float ground = 0.0f;     // its height
+    bool bare = false;       // nothing added to the particles' own light: no bloom (--bake)
     bool operator==(const ViewSettings&) const = default;
 };
 
