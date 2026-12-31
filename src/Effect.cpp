@@ -231,7 +231,7 @@ constexpr float kNoLimit = std::numeric_limits<float>::infinity();
 constexpr Range kRanges[] = {
     {"count", 0.0f, static_cast<float>(kMaxParticles)}, {"rate", 0.0f, kNoLimit}, {"distance", 0.0f, kNoLimit}, {"duration", 0.01f, kNoLimit},
     {"prewarm", 0.0f, kMaxPrewarm}, {"noiseSize", 0.01f, kNoLimit}, {"bounce", 0.0f, 1.0f}, {"friction", 0.0f, 1.0f}, {"hitLoss", 0.0f, 1.0f}, {"delay", 0.0f, kNoLimit}, {"lifetime", 0.01f, kNoLimit}, {"lifetimeRandom", 0.0f, 1.0f},
-    {"radius", 0.0f, kNoLimit}, {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"size", 0.0f, kNoLimit}, {"softness", 0.0f, 1.0f},
+    {"radius", 0.0f, kNoLimit}, {"arc", 0.0f, 360.0f}, {"shell", 0.0f, 1.0f}, {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"size", 0.0f, kNoLimit}, {"softness", 0.0f, 1.0f},
     {"softDepth", 0.0f, 65.5f}, {"stretch", 0.0f, kNoLimit}, {"beamNoise", 0.0f, kNoLimit}, {"beamParts", 1.0f, 64.0f}, {"columns", 1.0f, 64.0f}, {"rows", 1.0f, 64.0f},
     {"fps", 0.0f, kNoLimit}, {"pictureLength", 0.0f, kNoLimit}, {"distortRing", 0.0f, 1.0f}, {"distortWobble", 0.0f, 1.0f}, {"light", 0.0f, kNoLimit}, {"lightRange", 0.0f, kNoLimit},
     {"sizeStart", 0.0f, kNoLimit}, {"sizeEnd", 0.0f, kNoLimit}, {"sizeKeys", 0.0f, kNoLimit}, // format 1
@@ -391,8 +391,14 @@ const std::vector<Field>& fields() {
         MKFX_FIELD_IF(shapeMesh, Text, "Shape model", "The model whose surface particles start on (a file under assets)", "Emission", 0, 0, false, "shape", "mesh"),
         MKFX_FIELD(direction, Vec3, "Direction", "Main direction", "Emission", -1, 1, false),
         MKFX_FIELD(spread, Float, "Spread", "Spread (0 straight, 1 every way)", "Emission", 0, 1, false),
+        MKFX_FIELD(offset, Vec3, "Offset", "Where this emitter is, from the effect's place (m)", "Emission", -20, 20, false),
+        MKFX_FIELD(arc, Float, "Arc", "Degrees around the main direction that particles start in (sphere, cone, ring)", "Emission", 0, 360, false),
+        MKFX_FIELD(shell, Float, "Shell", "0: anywhere inside the sphere or the cone's disc. 1: only on its surface or rim", "Emission", 0, 1, false),
         MKFX_FIELD(speed, Float, "Speed", "Speed (m/s)", "Motion", 0, 30, false),
         MKFX_FIELD(speedRandom, Float, "Speed random", "Speed random part (0 to 1)", "Motion", 0, 1, false),
+        MKFX_FIELD(speedScale, Curve, "Speed over life", "Share of its velocity that moves a particle: 1 all of it, 0 it stands still", "Motion", 0, 2, false),
+        MKFX_FIELD(orbit, Curve, "Orbit", "Turns per second around the main direction (below 0: the other way)", "Motion", -3, 3, false),
+        MKFX_FIELD(radial, Curve, "Radial speed", "Moves away from the emitter's place (m/s, below 0: toward it)", "Motion", -10, 10, false),
         MKFX_FIELD(gravity, Curve, "Gravity", "Gravity (m/s2, down)", "Motion", -20, 30, false),
         MKFX_FIELD(drag, Curve, "Drag", "Drag (1/s)", "Motion", 0, 10, false),
         MKFX_CHOICE(space, "Space", "World: particles stay where they are when the effect moves. Local: they move and turn with it", "Motion", "world", "local"),
@@ -491,6 +497,9 @@ const char* gpuProblem(const Effect& effect, size_t emitter) {
     if (e.prewarm > 0.0f) return "it has a prewarm";
     if (e.light > 0.0f) return "its particles give light";
     if (e.sort == Sort::Distance) return "it is sorted by distance";
+    const Emitter plain;
+    if (!(e.offset == plain.offset) || e.arc != plain.arc || e.shell != plain.shell) return "it has an offset, an arc or a shell";
+    if (!(e.speedScale == plain.speedScale) || !(e.orbit == plain.orbit) || !(e.radial == plain.radial)) return "it has a speed over life, an orbit or a radial speed";
     return nullptr;
 }
 

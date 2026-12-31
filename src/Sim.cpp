@@ -7,7 +7,7 @@ namespace mkfx {
 namespace {
 
 constexpr float kTwoPi = 6.28318530718f;
-enum Mix : uint32_t { kMixSize = 1, kMixColor, kMixGravity, kMixDrag, kMixSpin, kMixCell, kMixShader, kMixAxis, kMixBeam }; // particleMix's `what`
+enum Mix : uint32_t { kMixSize = 1, kMixColor, kMixGravity, kMixDrag, kMixSpin, kMixCell, kMixShader, kMixAxis, kMixBeam, kMixSpeed = 40, kMixOrbit, kMixRadial }; // particleMix's `what`
 
 Vec3 operator-(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -74,7 +74,24 @@ Vec3 curlNoise(Vec3 p) {
     return {gradient[2].y - gradient[1].z, gradient[0].z - gradient[2].x, gradient[1].x - gradient[0].y};
 }
 
-bool hasRandomTracks(const Emitter& e) { return e.gravity.random() || e.drag.random() || e.size.random() || e.color.random() || e.spin.random(); }
+bool hasRandomTracks(const Emitter& e) {
+    return e.gravity.random() || e.drag.random() || e.size.random() || e.color.random() || e.spin.random() || e.speedScale.random() || e.orbit.random() || e.radial.random();
+}
+
+// An angle of the whole circle brought into the first `arc` degrees of it, evenly. a, b: a point of the circle's plane
+void intoArc(float& a, float& b, float arc) {
+    float angle = std::atan2(b, a);
+    if (angle < 0.0f) angle += kTwoPi;
+    angle *= std::clamp(arc, 0.0f, 360.0f) / 360.0f;
+    const float r = std::sqrt(a * a + b * b);
+    a = r * std::cos(angle), b = r * std::sin(angle);
+}
+
+// Turns v about an axis of length 1
+Vec3 around(Vec3 v, Vec3 axis, float angle) {
+    const float c = std::cos(angle), s = std::sin(angle);
+    return v * c + cross(axis, v) * s + axis * (dot(axis, v) * (1.0f - c));
+}
 
 // A file can hold any number, and one that is out of range has no conversion
 uint32_t times(uint32_t count, float by) {
@@ -453,7 +470,7 @@ void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float la
     const Vec3 dir = directionOf(e);
     const Mesh* mesh = e.shape == Shape::Mesh && meshes ? meshes(e.shapeMesh) : nullptr;
     Vec3 u, w;
-    if (e.shape != Shape::Sphere) across(dir, u, w);
+    if (e.shape != Shape::Sphere || e.arc < 360.0f) across(dir, u, w);
     std::vector<float> areas; // of the mesh's triangles, added up: a big one gets more particles
     if (mesh) {
         const auto at = [&](size_t i) { return mesh->positions[mesh->indices[i]]; };
@@ -469,19 +486,29 @@ void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float la
         do {
             ball = Vec3{m_rng.range(-1, 1), m_rng.range(-1, 1), m_rng.range(-1, 1)};
         } while (dot(ball, ball) > 1.0f);
+        if (e.arc < 360.0f && e.shape == Shape::Sphere) { // the same point, turned about the main direction into the arc
+            float a = dot(ball, u), b = dot(ball, w);
+            const float along = dot(ball, dir);
+            intoArc(a, b, e.arc);
+            ball = u * a + w * b + dir * along;
+        }
         const float bl = length(ball);
         const Vec3 random = bl > 1e-4f ? ball * (1.0f / bl) : dir;
         const float spread = std::clamp(e.spread, 0.0f, 1.0f);
         Vec3 start = ball * e.radius, main = dir;
         switch (e.shape) { // the other shapes take their own random numbers, so a sphere's particles stay what they were in format 1
-        case Shape::Sphere: break;
+        case Shape::Sphere:
+            if (e.shell > 0.0f && bl > 1e-4f) start = ball * ((bl + (1.0f - bl) * std::min(e.shell, 1.0f)) / bl * e.radius);
+            break;
         case Shape::Cone:
         case Shape::Ring: {
             float a = 0.0f, b = 0.0f, r2 = 0.0f;
             do {
                 a = m_rng.range(-1, 1), b = m_rng.range(-1, 1), r2 = a * a + b * b;
             } while (r2 > 1.0f || r2 < 1e-6f);
-            const float scale = e.shape == Shape::Ring ? 1.0f / std::sqrt(r2) : 1.0f;
+            if (e.arc < 360.0f) intoArc(a, b, e.arc);
+            float scale = e.shape == Shape::Ring ? 1.0f / std::sqrt(r2) : 1.0f;
+            if (e.shape == Shape::Cone && e.shell > 0.0f) scale = (std::sqrt(r2) + (1.0f - std::sqrt(r2)) * std::min(e.shell, 1.0f)) / std::sqrt(r2);
             const Vec3 out = u * (a * scale) + w * (b * scale);
             start = out * e.radius;
             // A cone opens: the farther from its middle, the more a particle leans outward
@@ -501,6 +528,7 @@ void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float la
             }
             break;
         }
+        if (!(e.offset == Vec3{})) start = start + e.offset;
         Vec3 v = e.shape == Shape::Cone ? main : lerp(main, random, spread);
         const float vl = length(v);
         v = vl > 1e-4f ? v * (1.0f / vl) : random;
@@ -621,13 +649,14 @@ void Simulation::move(Particle& p, const Emitter& e, const Instance& instance, f
     const float gravity = valueOf(e.gravity, p, life, kMixGravity) * dt;
     if (local && turned(instance.rotation)) p.velocity = p.velocity + rotate(back, Vec3{0.0f, -gravity, 0.0f}); // down is the world's
     else p.velocity.y -= gravity;
-    // Pushes, around the effect's place
+    // Pushes, around the effect's place; vortex, orbit and radial speed around the emitter's
     const Vec3 center = local ? Vec3{} : instance.position;
     const auto turnedBy = [&](Vec3 v) { return local || !turned(instance.rotation) ? v : rotate(instance.rotation, v); };
+    const Vec3 own = center + turnedBy(e.offset);
     if (e.vortex != 0.0f) {
-        const Vec3 around = cross(turnedBy(directionOf(e)), p.position - center);
-        const float len = length(around);
-        if (len > 1e-4f) p.velocity = p.velocity + around * (e.vortex * dt / len);
+        const Vec3 way = cross(turnedBy(directionOf(e)), p.position - own);
+        const float len = length(way);
+        if (len > 1e-4f) p.velocity = p.velocity + way * (e.vortex * dt / len);
     }
     if (e.attract != 0.0f) {
         const Vec3 to = center + turnedBy(e.attractTo) - p.position;
@@ -645,7 +674,18 @@ void Simulation::move(Particle& p, const Emitter& e, const Instance& instance, f
         p.velocity = wind + (p.velocity - wind) * keep;
     }
     const Vec3 from = p.position;
-    p.position = p.position + p.velocity * dt;
+    p.position = p.position + p.velocity * (valueOf(e.speedScale, p, life, kMixSpeed) * dt);
+    if (const float turns = valueOf(e.orbit, p, life, kMixOrbit); turns != 0.0f) { // its velocity turns with it, so that drag and gravity stay right
+        const Vec3 axis = turnedBy(directionOf(e));
+        const float angle = turns * kTwoPi * dt;
+        p.position = own + around(p.position - own, axis, angle);
+        p.velocity = around(p.velocity, axis, angle);
+    }
+    if (const float out = valueOf(e.radial, p, life, kMixRadial); out != 0.0f) {
+        const Vec3 way = p.position - own;
+        const float len = length(way);
+        if (len > 1e-4f) p.position = p.position + way * (std::max(out * dt, -len) / len);
+    }
     p.rotation += valueOf(e.spin, p, life, kMixSpin) * kTwoPi * p.turn * dt;
     if (e.collide != Collide::None) collide(p, e, instance, from);
 }
@@ -821,7 +861,7 @@ uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3
             const Instance& instance = m_instances[p.instance];
             switch (e.draw) {
             case Draw::Stretched: {
-                const Vec3 v = worldVelocity(p);
+                const Vec3 v = worldVelocity(p) * valueOf(e.speedScale, p, life, kMixSpeed);
                 const float speed = length(v);
                 if (speed > 1e-4f) d.axis = v * ((d.size * 0.5f + speed * std::max(e.stretch, 0.0f) * 0.5f) / speed);
                 break;

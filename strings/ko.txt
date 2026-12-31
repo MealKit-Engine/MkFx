@@ -509,3 +509,19 @@ Cannot bake: %s = 구울 수 없어요: %s
 Saved %s: %d x %d cells over %.2f s, %.2f m wide = %s에 저장했어요: %d x %d칸, %.2f초, 너비 %.2f m
 there is nothing to see in this effect = 이 이펙트에는 보이는 것이 없어요
 the renderer gave no picture = 렌더러가 그림을 주지 않았어요
+
+# Offset, arc, shell and motion over life
+Offset = 위치 옮기기
+Where this emitter is, from the effect's place (m) = 이펙트 위치에서 이 방출기가 있는 곳이에요(m)
+Arc = 호 각도
+Degrees around the main direction that particles start in (sphere, cone, ring) = 주 방향 둘레에서 파티클이 생기는 각도예요(구, 원뿔, 고리)
+Shell = 겉면
+0: anywhere inside the sphere or the cone's disc. 1: only on its surface or rim = 0: 구나 원뿔 밑면 안 어디서나, 1: 겉면이나 테두리에서만 생겨요
+Speed over life = 수명에 따른 속도
+Share of its velocity that moves a particle: 1 all of it, 0 it stands still = 파티클 속도 중 움직이는 데 쓰는 비율이에요. 1이면 전부, 0이면 멈춰요
+Orbit = 공전
+Turns per second around the main direction (below 0: the other way) = 주 방향을 축으로 초당 도는 횟수예요(0보다 작으면 반대로)
+Radial speed = 퍼지는 속도
+Moves away from the emitter's place (m/s, below 0: toward it) = 방출기에서 멀어지는 속도예요(m/s, 0보다 작으면 모여요)
+it has an offset, an arc or a shell = 위치 옮기기, 호 각도, 겉면 설정이 있어요
+it has a speed over life, an orbit or a radial speed = 수명에 따른 속도, 공전, 퍼지는 속도 설정이 있어요

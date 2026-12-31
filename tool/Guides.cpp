@@ -26,9 +26,10 @@ std::vector<App::ViewHandle> App::handlesOf(const Emitter& e) const {
     std::vector<ViewHandle> list;
     Vec3 dir, u, v;
     shapeAxes(e, dir, u, v);
-    list.push_back({ViewHandle::Direction, dir, trn("Direction: drag to turn it")});
-    if (e.shape == Shape::Box || e.shape == Shape::Edge) list.push_back({ViewHandle::Size, {e.shapeSize.x * 0.5f, e.shapeSize.y * 0.5f, e.shapeSize.z * 0.5f}, trn("Shape size: drag to change it")});
-    else if (e.shape != Shape::Mesh) list.push_back({ViewHandle::Radius, plus({}, u, e.radius), trn("Radius: drag to change it")});
+    const Vec3 o = e.offset;
+    list.push_back({ViewHandle::Direction, plus(o, dir), trn("Direction: drag to turn it")});
+    if (e.shape == Shape::Box || e.shape == Shape::Edge) list.push_back({ViewHandle::Size, plus(o, {e.shapeSize.x * 0.5f, e.shapeSize.y * 0.5f, e.shapeSize.z * 0.5f}), trn("Shape size: drag to change it")});
+    else if (e.shape != Shape::Mesh) list.push_back({ViewHandle::Radius, plus(o, u, e.radius), trn("Radius: drag to change it")});
     if (e.attract != 0.0f) list.push_back({ViewHandle::Attract, e.attractTo, trn("The point particles are pulled to: drag to move it")});
     if (e.collide == Collide::Floor) list.push_back({ViewHandle::Floor, {1.0f, e.floor, 0.0f}, trn("Floor height: drag to change it")});
     return list;
@@ -36,6 +37,7 @@ std::vector<App::ViewHandle> App::handlesOf(const Emitter& e) const {
 
 bool App::dragHandle(Emitter& e, ViewHandle::What what, Vec3 to) {
     const Emitter before = e;
+    if (what == ViewHandle::Direction || what == ViewHandle::Radius || what == ViewHandle::Size) to = plus(to, e.offset, -1.0f); // these are from the emitter
     switch (what) {
     case ViewHandle::None: break;
     case ViewHandle::Direction:
@@ -69,6 +71,9 @@ void App::drawGuides(ImDrawList& draw, const View& view, const Effect& fx) {
     for (int index = 0; index < static_cast<int>(fx.emitters.size()); ++index) {
         const Emitter& e = fx.emitters[static_cast<size_t>(index)];
         const bool selected = index == m_emitter;
+        const Vec3 o = e.offset;
+        const auto part = [&](Vec3 p, Vec3 q, ImU32 color, float width) { line(plus(o, p), plus(o, q), color, width); };
+        const auto ring = [&](Vec3 center, Vec3 a, Vec3 b, float radius, ImU32 color) { circle(plus(o, center), a, b, radius, color); };
         const int alpha = selected ? 150 : 50;
         const ImU32 shape = faded(kShape, alpha);
         Vec3 dir, u, v;
@@ -78,14 +83,14 @@ void App::drawGuides(ImDrawList& draw, const View& view, const Effect& fx) {
         switch (e.shape) {
         case Shape::Sphere:
         case Shape::Mesh:
-            circle({}, {1, 0, 0}, {0, 1, 0}, r, shape), circle({}, {1, 0, 0}, {0, 0, 1}, r, shape), circle({}, {0, 1, 0}, {0, 0, 1}, r, shape);
+            ring({}, {1, 0, 0}, {0, 1, 0}, r, shape), ring({}, {1, 0, 0}, {0, 0, 1}, r, shape), ring({}, {0, 1, 0}, {0, 0, 1}, r, shape);
             break;
-        case Shape::Ring: circle({}, u, v, r, shape); break;
+        case Shape::Ring: ring({}, u, v, r, shape); break;
         case Shape::Cone: {
-            circle({}, u, v, r, shape);
+            ring({}, u, v, r, shape);
             const float open = r + std::clamp(e.spread, 0.0f, 1.0f) * 1.7f; // as the particles of the rim lean (mkfx/Sim.cpp)
-            circle(dir, u, v, open, shape);
-            for (const Vec3 side : {u, v, Vec3{-u.x, -u.y, -u.z}, Vec3{-v.x, -v.y, -v.z}}) line(plus({}, side, r), plus(dir, side, open), shape, 1.0f);
+            ring(dir, u, v, open, shape);
+            for (const Vec3 side : {u, v, Vec3{-u.x, -u.y, -u.z}, Vec3{-v.x, -v.y, -v.z}}) part(plus({}, side, r), plus(dir, side, open), shape, 1.0f);
             break;
         }
         case Shape::Box:
@@ -95,12 +100,12 @@ void App::drawGuides(ImDrawList& draw, const View& view, const Effect& fx) {
                 const auto at = [&](float s) {
                     return axis == 0 ? Vec3{half.x * s, half.y * a, half.z * b} : axis == 1 ? Vec3{half.x * a, half.y * s, half.z * b} : Vec3{half.x * a, half.y * b, half.z * s};
                 };
-                line(at(-1.0f), at(1.0f), shape, 1.0f);
+                part(at(-1.0f), at(1.0f), shape, 1.0f);
             }
             break;
-        case Shape::Edge: line({-half.x, -half.y, -half.z}, half, shape, 2.0f); break;
+        case Shape::Edge: part({-half.x, -half.y, -half.z}, half, shape, 2.0f); break;
         }
-        line({}, dir, faded(kDirection, alpha + 50), 2.0f);
+        part({}, dir, faded(kDirection, alpha + 50), 2.0f);
         if (!selected) continue;
         if (e.attract != 0.0f) line({}, e.attractTo, faded(kPoint, 70), 1.0f);
         if (e.collide == Collide::Floor)
