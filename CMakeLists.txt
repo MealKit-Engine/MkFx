@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.14.0 LANGUAGES C CXX)
+project(mkfx VERSION 0.15.0 LANGUAGES C CXX)
 
 # The library: the .fx format and the particle update, without the engine and without a window. The engine vendors it (MealKit
 # third_party/mkfx, tools/update_tool.ps1 mkfx) and gets only this; standalone the tool and the tests are built too.

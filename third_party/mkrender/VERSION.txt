@@ -1,1 +1,1 @@
-mkrender v0.35.0 (80e0a9f) from https://github.com/MealKit-Engine/MkRender: CMakeLists.txt, include, src, shaders, cmake
+mkrender v0.44.0+8cc2d6a (8cc2d6a) from https://github.com/MealKit-Engine/MkRender: CMakeLists.txt, include, src, shaders, cmake

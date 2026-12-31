@@ -32,7 +32,7 @@ constexpr std::pair<const char*, const char*> kChoiceLabels[] = {
     {"sphere", trn("Sphere")}, {"cone", trn("Cone")}, {"box", trn("Box")}, {"ring", trn("Ring")}, {"edge", trn("Edge")}, {"mesh", trn("Model surface")},
     {"multiply", trn("Multiply (darken)")}, {"sprite", trn("Facing the camera")}, {"stretched", trn("Stretched")}, {"ribbon", trn("Ribbon")}, {"beam", trn("Beam")},
     {"distortion", trn("Distortion")}, {"distance", trn("Nearer to the camera")}, {"first", trn("The first")}, {"random", trn("By chance")},
-    {"world", trn("World")}, {"local", trn("Local")}, {"none", trn("Nothing")}, {"floor", trn("Floor")},
+    {"world", trn("World")}, {"camera", trn("To the camera")}, {"flat", trn("Flat")}, {"local", trn("Local")}, {"none", trn("Nothing")}, {"floor", trn("Floor")},
 };
 const char* choiceLabel(const char* word, std::string_view field) {
     if (field == "draw" && std::string_view(word) == "mesh") return tr("Model");
@@ -264,7 +264,7 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
     }
     const char* group = nullptr;
     for (const Field& f : fields()) {
-        if (!shown(e, f)) continue;
+        if (!shown(e, f) || (std::string_view(f.key) == "facing" && e.draw != Draw::Sprite)) continue;
         if (!group || std::string_view(group) != f.group) form::section(tr(group = f.group));
         const std::string of = effect + "." + e.name + "." + f.key;
         ImGui::PushID(f.key);

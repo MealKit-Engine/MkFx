@@ -525,3 +525,10 @@ Radial speed = 퍼지는 속도
 Moves away from the emitter's place (m/s, below 0: toward it) = 방출기에서 멀어지는 속도예요(m/s, 0보다 작으면 모여요)
 it has an offset, an arc or a shell = 위치 옮기기, 호 각도, 겉면 설정이 있어요
 it has a speed over life, an orbit or a radial speed = 수명에 따른 속도, 공전, 퍼지는 속도 설정이 있어요
+
+# Flat particles
+Facing = 향하는 쪽
+Camera: it turns to the viewer. Flat: it lies across the main direction, on the ground for one that points up = 카메라: 보는 사람을 향해요. 눕히기: 주 방향에 수직으로 눕고, 방향이 위면 바닥에 깔려요
+To the camera = 카메라
+Flat = 눕히기
+its particles lie flat = 파티클이 눕혀져 있어요

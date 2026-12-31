@@ -382,6 +382,8 @@ emitter ring
   speed 0
   gravity 0
   texture textures/mkfx/ring.png
+  facing flat
+  offset 0 0.03 0
   size 0 0.3, 1 1.8 out
   color 0 #80FFA0B0, 1 #80FFA000
   light 1
@@ -430,6 +432,8 @@ emitter ring
   speed 0
   gravity 0
   texture textures/mkfx/ring.png
+  facing flat
+  offset 0 0.03 0
   size 0 0.2, 1 3 out
   color 0 #FFE070D0, 1 #FFE07000
   light 2

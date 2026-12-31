@@ -92,7 +92,7 @@ bool bake(GameView& view, const BakeJob& job, Baked& out, std::string& error) {
             for (const Drawn& d : drawn) {
                 if (d.color.a() < 8) continue;
                 const float half = std::max(d.size, d.sizeEnd) * 0.6f;
-                const float x = half + std::fabs(d.axis.x), y = half + std::fabs(d.axis.y);
+                const float x = half + (d.flat ? 0.0f : std::fabs(d.axis.x)), y = half + (d.flat ? 0.0f : std::fabs(d.axis.y));
                 lo[0] = std::min(lo[0], d.position.x - x), hi[0] = std::max(hi[0], d.position.x + x);
                 lo[1] = std::min(lo[1], d.position.y - y), hi[1] = std::max(hi[1], d.position.y + y);
             }

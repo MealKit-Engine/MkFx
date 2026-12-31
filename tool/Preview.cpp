@@ -69,6 +69,8 @@ void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::str
         const int steps = std::clamp(static_cast<int>(life * 60.0f), 1, 120);
         for (int i = 0; i < steps; ++i) sim.step(life / static_cast<float>(steps));
         sim.draw(t.drawn);
+        for (Drawn& d : t.drawn) // the picture is seen from the front, where one that lies flat would be a line
+            if (d.flat) d.flat = false, d.axis = {};
         float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
         for (const Drawn& p : t.drawn) {
             const float at[2] = {p.position.x, p.position.y}, half = p.size * (p.look && p.look->draw == Draw::Distortion ? 0.52f : 0.35f); // the soft edge may be cut
@@ -119,9 +121,24 @@ void App::drawParticle(ImDrawList& draw, const Drawn& p, const Place& place) {
     if (p.blend == Blend::Multiply) // black, the more the darker its color is
         color = IM_COL32(0, 0, 0, static_cast<int>(alpha * (255.0f - static_cast<float>(p.color.r() + p.color.g() + p.color.b()) / 3.0f)));
     ImVec2 q[4]; // left bottom, right bottom, right top, left top
+    if (p.flat) { // its corners in the world, as the renderer builds them
+        const Vec3 n = p.axis;
+        Vec3 x = std::fabs(n.y) > 0.99f ? Vec3{n.y, -n.x, 0.0f} : Vec3{n.z, 0.0f, -n.x}; // (0,0,1) or (0,1,0) x n
+        const float len = std::sqrt(x.x * x.x + x.y * x.y + x.z * x.z);
+        if (len < 1e-5f) return;
+        x = {x.x / len, x.y / len, x.z / len};
+        const Vec3 y{n.y * x.z - n.z * x.y, n.z * x.x - n.x * x.z, n.x * x.y - n.y * x.x};
+        const float s = std::sin(p.rotation), co = std::cos(p.rotation), h = p.size * 0.5f;
+        const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+        for (int i = 0; i < 4; ++i) {
+            const float a = (corners[i][0] * co - corners[i][1] * s) * h, b = (corners[i][0] * s + corners[i][1] * co) * h;
+            float pixelsThere;
+            if (!place({p.position.x + x.x * a + y.x * b, p.position.y + x.y * a + y.y * b, p.position.z + x.z * a + y.z * b}, q[i], pixelsThere)) return;
+        }
+    }
     ImVec2 from, to;
     float pixelsFrom, pixelsTo;
-    const bool along = p.axis.x != 0.0f || p.axis.y != 0.0f || p.axis.z != 0.0f;
+    const bool along = !p.flat && (p.axis.x != 0.0f || p.axis.y != 0.0f || p.axis.z != 0.0f);
     if (along) {
         if (!place({p.position.x - p.axis.x, p.position.y - p.axis.y, p.position.z - p.axis.z}, from, pixelsFrom) ||
             !place({p.position.x + p.axis.x, p.position.y + p.axis.y, p.position.z + p.axis.z}, to, pixelsTo))
@@ -133,7 +150,7 @@ void App::drawParticle(ImDrawList& draw, const Drawn& p, const Place& place) {
         const ImVec2 side(-way.y, way.x);
         q[0] = ImVec2(from.x - side.x * a, from.y - side.y * a), q[1] = ImVec2(from.x + side.x * a, from.y + side.y * a);
         q[2] = ImVec2(to.x + side.x * b, to.y + side.y * b), q[3] = ImVec2(to.x - side.x * b, to.y - side.y * b);
-    } else {
+    } else if (!p.flat) {
         const float s = std::sin(p.rotation), co = std::cos(p.rotation);
         const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
         for (int i = 0; i < 4; ++i) {

@@ -1238,6 +1238,19 @@ void shapedMotion() {
     CHECK(mkfx::gpuProblem(fx, 0));
 }
 
+void flatParticles() {
+    mkfx::Effect fx;
+    mkfx::Emitter& e = fx.emitters[0];
+    e.count = 4, e.facing = mkfx::Facing::Flat, e.speed = 0.0f, e.gravity = 0.0f;
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(d.flat && d.look && d.axis.y > 0.999f);
+    mkfx::Effect back;
+    CHECK(mkfx::parse(mkfx::write(fx), back) && back == fx && mkfx::write(fx).find("facing flat") != std::string::npos);
+    e.gpu = mkfx::YesNo::Yes;
+    CHECK(mkfx::gpuProblem(fx, 0));
+    e.gpu = mkfx::YesNo::No, e.draw = mkfx::Draw::Stretched; // only sprites lie flat
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(!d.flat);
+}
+
 int main() {
     editNames();
     oldFiles();
@@ -1272,6 +1285,7 @@ int main() {
     library();
     transforms();
     shapedMotion();
+    flatParticles();
     std::printf(g_failed ? "mkfx_tests: %d failed\n" : "mkfx_tests: ok\n", g_failed);
     return g_failed ? 1 : 0;
 }

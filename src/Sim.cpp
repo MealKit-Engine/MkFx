@@ -878,6 +878,8 @@ uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3
                 break;
             }
             case Draw::Sprite:
+                if (e.facing == Facing::Flat) d.flat = true, d.axis = rotate(instance.rotation, directionOf(e));
+                break;
             case Draw::Distortion: break;
             }
             const uint32_t columns = std::clamp(e.columns, 1u, 64u), cells = columns * std::clamp(e.rows, 1u, 64u);
@@ -1039,7 +1041,7 @@ Cost measureCost(const Effect& effect) {
         sim.draw(drawn);
         float area = 0.0f;
         for (const Drawn& d : drawn) { // the renderer draws the whole square
-            const float along = length(d.axis) * 2.0f;
+            const float along = d.flat ? 0.0f : length(d.axis) * 2.0f;
             area += std::min(along > 0.0f ? along * (d.size + d.sizeEnd) * 0.5f : d.size * d.size, screen);
         }
         area /= part;

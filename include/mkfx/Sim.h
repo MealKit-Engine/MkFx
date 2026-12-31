@@ -74,6 +74,7 @@ struct Drawn {
     Vec3 axis;            // half of the way from its start to its end (stretched, ribbon, beam); 0: it faces the camera
     float sizeEnd = 0.0f; // size and color are at the start then
     Color colorEnd;
+    bool flat = false;    // it lies across `axis` (length 1) instead of facing the camera (Facing::Flat)
     bool segment = false; // a piece of a ribbon or beam, which goes this way at its start and its end
     Vec3 startWay, endWay;
     float cell[4] = {0, 0, 1, 1}, next[4] = {0, 0, 1, 1}; // left, top, right, bottom in the picture; cellMix: how far on to the next one

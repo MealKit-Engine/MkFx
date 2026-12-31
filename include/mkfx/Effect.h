@@ -97,6 +97,8 @@ enum class Blend : uint32_t { Add, Alpha, Multiply };
 // Beam: a line from each particle to a point. Distortion: it bends the picture behind it
 enum class Draw : uint32_t { Sprite, Stretched, Ribbon, Beam, Mesh, Distortion };
 enum class Sort : uint32_t { Birth, Distance };
+// Which way a sprite faces. Flat: it lies across the emitter's `direction`, so with the default on the ground
+enum class Facing : uint32_t { Camera, Flat };
 enum class FrameStart : uint32_t { First, Random };
 enum class YesNo : uint32_t { No, Yes };
 // Where particles start. All but the sphere lie across Emitter::direction: a cone's disc, a ring's circle
@@ -167,6 +169,7 @@ struct Emitter {
     float bounce = 0.4f, friction = 0.2f, hitLoss = 0.0f;
     // Look
     Draw draw = Draw::Sprite;
+    Facing facing = Facing::Camera; // Sprite
     float stretch = 0.05f;    // Stretched: seconds of its way
     Vec3 beamTo{0.0f, 3.0f, 0.0f}; // Beam: from the effect's place, until the game says another (Simulation::aim)
     float beamNoise = 0.0f;   // Beam: how far it strays (m)
