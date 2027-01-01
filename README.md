@@ -1,6 +1,6 @@
 # MkFx
 
-The MealKit particle effect editor (C++20, SDL3 + SDL_Renderer + Dear ImGui, on MkKit). It edits a project's
+The MealKit Engine particle effect editor (C++20, SDL3 + SDL_Renderer + Dear ImGui, on MkKit). It edits a project's
 `assets/effects/*.fx` (`@format effect 2`, described in `include/mkfx/Effect.h`; format 1 is read and becomes 2 when saved) with a live
 preview. The particle update is the `mkfx` library, which the engine uses too, so the preview is what the game shows. Saving writes the file; the editor and a running dev
 build reread it on their own, so a save shows in the game at once.
