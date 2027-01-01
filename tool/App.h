@@ -67,11 +67,13 @@ private:
     void drawMenu();
     void drawList();
     void drawPreview(double dt); // Preview.cpp
+    void frameSelected();         // the camera on the selected emitter
+    void moveEffect(Vec3 by);
     void drawInspector(); // Inspector.cpp
     bool drawEffectFields(Doc& doc);
     bool drawParams(Effect& fx);
     bool drawEmitters(Doc& doc);
-    bool drawFields(Effect& fx, const std::string& effect);
+    bool drawFields(Effect& fx, const Effect* base, const std::string& effect);
     void drawStart();
     void drawToasts();
     void drawStatusBar();
@@ -158,6 +160,7 @@ private:
     void drawParticle(ImDrawList& draw, const Drawn& p, const Place& place);
     void effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx);
     void drawPresets();
+    void livePicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx); // the same, playing
     void drawEffectRow(int index);
     std::string freeName(const std::string& base) const;
 
@@ -266,6 +269,9 @@ private:
     Sound m_sound;
     std::string m_soundError; // told already
     float m_yaw = 0.6f, m_pitch = 0.35f, m_distance = 6.0f;
+    Vec3 m_pan; // what the camera looks at, from kTarget
+    Vec3 m_at;  // where the effect was dragged to
+    Vec3 cameraTarget() const { return {kTarget.x + m_pan.x, kTarget.y + m_pan.y, kTarget.z + m_pan.z}; }
     // Pictures of the effects by name, simulated again when the effect changes
     struct Thumb {
         Effect fx;
@@ -275,10 +281,18 @@ private:
         float center[2] = {}, extent = 1.0f;
     };
     std::map<std::string, Thumb> m_thumbs;
+    void drawThumb(ImDrawList& draw, ImVec2 min, float size, const Thumb& thumb, bool offered);
+    // New effect: what is looked for, and the picture that plays
+    char m_presetSearch[48] = {};
+    int m_presetCategory = 0;
+    Thumb m_playing;
+    std::string m_liveKey;
+    float m_liveTime = 0.0f, m_liveLength = 1.0f;
     // Inspector
     int m_emitter = 0;          // selected emitter of the effect
     std::string m_emitterOf;    // the effect it belongs to
     Picked m_picked;            // the curve point in hand
+    char m_fieldSearch[64] = {}; // of the emitter's settings
     char m_emitterName[65] = {}, m_paramName[65] = {}, m_tags[256] = {};
     std::vector<std::string> m_assetNames; // of the open file list
     std::string m_tagsOf; // the effect and tags m_tags was filled from

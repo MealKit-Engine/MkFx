@@ -172,7 +172,10 @@ void App::buildCommands() {
              m_yaw = 0.6f;
              m_pitch = 0.35f;
              m_distance = 6.0f;
+             m_pan = {};
+             moveEffect({-m_at.x, -m_at.y, -m_at.z});
          }},
+        {.name = trn("Frame selected"), .chord = ImGuiKey_F, .enabled = [this] { return current() && !current()->fx.emitters.empty(); }, .run = [this] { frameSelected(); }},
         {.name = trn("Effects"), .run = [this] { m_shell.dock.show("Effects"); }, .section = trn("View")},
         {.name = trn("Assets"), .run = [this] { m_shell.dock.show("Assets"); }},
         {.name = trn("Preview"), .run = [this] { m_shell.dock.show("Preview"); }},
@@ -378,6 +381,7 @@ void App::askName(NameFor what) {
     m_uses = what == NameFor::Rename && current()->onDisk ? countProjectUses(m_project, current()->name, &m_maybeUses) : 0;
     if (what == NameFor::New) loadPresets();
     m_preset = 0;
+    m_presetSearch[0] = 0, m_presetCategory = 0, m_liveKey.clear();
     std::string name = what == NameFor::New ? builtinPresets()[0].id : current()->name;
     if (what == NameFor::Preset) name = name.substr(name.rfind('/') + 1); // npos + 1: all of it
     else if (what != NameFor::Rename) name = freeName(name);
@@ -672,6 +676,7 @@ void App::drawMenu() {
         c.menuItem("Guides", m_guides);
         c.menuItem("Grid", m_grid);
         c.menuItem("Overdraw", m_overdraw);
+        c.menuItem("Frame selected");
         c.menuItem("Reset camera");
         ImGui::EndMenu();
     }
@@ -859,32 +864,90 @@ void App::drawEffectRow(int i) {
 
 // Starting points, four in a row. Picking one offers its name too, unless a name was typed
 void App::drawPresets() {
-    ImGui::TextUnformatted(tr("Start from:"));
-    const float dpi = form::dpi(), tile = 84.0f * dpi, picture = 60.0f * dpi;
-    const int built = static_cast<int>(builtinPresets().size());
+    // What New effect offers, by kind; what is not listed here is a basic
+    static const char* const kCategories[] = {trn("All"), trn("Basics"), trn("Combat"), trn("Fire and smoke"), trn("Nature and weather"), trn("Magic and rewards"), trn("Yours")};
+    static const std::map<std::string_view, int> kCategoryOf = {
+        {"muzzle", 2}, {"impact", 2}, {"fireball", 2}, {"explosion", 2}, {"shockwave", 2}, {"lightning", 2}, {"debris", 2},
+        {"campfire", 3}, {"torch", 3}, {"column", 3}, {"steam", 3},
+        {"rain", 4}, {"snow", 4}, {"fountain", 4}, {"splash", 4}, {"leaves", 4},
+        {"magic", 5}, {"heal", 5}, {"levelup", 5}, {"pickup", 5}, {"portal", 5}, {"teleport", 5}, {"aura", 5}, {"confetti", 5}, {"firework", 5},
+    };
+    const float dpi = form::dpi(), tile = 108.0f * dpi, picture = 88.0f * dpi;
+    const int built = static_cast<int>(builtinPresets().size()), count = built + static_cast<int>(m_ownPresets.size());
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 screen = ImGui::GetMainViewport()->Size;
+    const int columns = std::clamp(static_cast<int>((screen.x - 120.0f * dpi) / (tile + style.ItemSpacing.x)), 3, 6);
+    const float rowHeight = picture + ImGui::GetTextLineHeight() + 20.0f * dpi + style.ItemSpacing.y;
+    const float width = static_cast<float>(columns) * (tile + style.ItemSpacing.x) + style.ScrollbarSize + style.WindowPadding.x;
+    const float height = std::clamp(screen.y - 330.0f * dpi, rowHeight * 1.5f, rowHeight * 3.2f);
     int remove = -1;
-    const float rowHeight = picture + ImGui::GetTextLineHeight() + 20.0f * dpi + ImGui::GetStyle().ItemSpacing.y;
-    ImGui::BeginChild("##presets", ImVec2(4.0f * (tile + ImGui::GetStyle().ItemSpacing.x) + ImGui::GetStyle().ScrollbarSize, rowHeight * 3.2f), ImGuiChildFlags_Borders);
-    ImDrawList& draw = *ImGui::GetWindowDrawList();
-    for (int i = 0; i < built + static_cast<int>(m_ownPresets.size()); ++i) {
-        const bool own = i >= built;
-        const std::string id = own ? m_ownPresets[static_cast<size_t>(i - built)].first : builtinPresets()[static_cast<size_t>(i)].id;
-        const Effect& fx = own ? m_ownPresets[static_cast<size_t>(i - built)].second : builtinPresets()[static_cast<size_t>(i)].fx;
-        if (i % 4) ImGui::SameLine();
-        ImGui::PushID(i);
-        const char* name = own ? id.c_str() : tr(builtinPresets()[static_cast<size_t>(i)].name);
-        const ImVec2 min = ImGui::GetCursorScreenPos(), size(tile, picture + ImGui::GetTextLineHeight() + 20.0f * dpi), max(min.x + size.x, min.y + size.y);
-        if (ImGui::Selectable("##preset", i == m_preset, ImGuiSelectableFlags_NoAutoClosePopups, size)) {
-            m_preset = i;
-            if (m_offered == m_name) {
-                m_offered = freeName(id);
-                std::snprintf(m_name, sizeof(m_name), "%s", m_offered.c_str());
-            }
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(tr("Start from:"));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(220.0f * dpi);
+    ImGui::InputTextWithHint("##presetsearch", tr("Search"), m_presetSearch, sizeof(m_presetSearch), ImGuiInputTextFlags_EscapeClearsAll);
+    if (m_ownPresets.empty() && m_presetCategory == 6) m_presetCategory = 0;
+    const float left = ImGui::GetCursorPosX();
+    for (int c = 0; c < (m_ownPresets.empty() ? 6 : 7); ++c) {
+        bool on = m_presetCategory == c;
+        if (c) {
+            const float needed = ImGui::CalcTextSize(tr(kCategories[c])).x + ImGui::GetFrameHeight();
+            if (ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + style.ItemSpacing.x + needed <= left + width) ImGui::SameLine();
         }
-        effectPicture(draw, ImVec2(min.x + (tile - picture) * 0.5f, min.y + 8.0f * dpi), picture, std::string(own ? "?own " : "?") + id, fx); // "?": no effect has it
-        const float text = std::min(ImGui::CalcTextSize(name).x, tile);
-        draw.AddText(ImVec2(min.x + (tile - text) * 0.5f, min.y + picture + 12.0f * dpi), ImGui::GetColorU32(i == m_preset ? ImGuiCol_Text : ImGuiCol_TextDisabled), name);
-        if (i == m_preset) draw.AddRect(min, max, ImGui::GetColorU32(form::accent()), ImGui::GetStyle().FrameRounding, 0, 2.0f * dpi);
+        if (form::chip(tr(kCategories[c]), &on)) m_presetCategory = c; // one is on: a click on it keeps it
+    }
+
+    const auto idOf = [&](int i) { return i >= built ? m_ownPresets[static_cast<size_t>(i - built)].first : std::string(builtinPresets()[static_cast<size_t>(i)].id); };
+    const auto nameOf = [&](int i) { return i >= built ? m_ownPresets[static_cast<size_t>(i - built)].first : std::string(tr(builtinPresets()[static_cast<size_t>(i)].name)); };
+    const std::string_view search = m_presetSearch;
+    const auto contains = [](std::string_view text, std::string_view part) {
+        const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+        return std::search(text.begin(), text.end(), part.begin(), part.end(), [&](char a, char b) { return lower(a) == lower(b); }) != text.end();
+    };
+    std::vector<int> listed;
+    for (int i = 0; i < count; ++i) {
+        const auto found = kCategoryOf.find(idOf(i));
+        const int category = i >= built ? 6 : found != kCategoryOf.end() ? found->second : 1;
+        if (m_presetCategory && category != m_presetCategory) continue;
+        if (!search.empty() && !contains(nameOf(i), search) && !contains(idOf(i), search)) continue;
+        listed.push_back(i);
+    }
+    const auto pick = [&](int i) {
+        m_preset = i;
+        if (m_offered == m_name) {
+            m_offered = freeName(idOf(i));
+            std::snprintf(m_name, sizeof(m_name), "%s", m_offered.c_str());
+        }
+    };
+    // Create takes what is marked: never one that the search or the category hides
+    if (!listed.empty() && std::find(listed.begin(), listed.end(), m_preset) == listed.end()) pick(listed[0]);
+
+    ImGui::BeginChild("##presets", ImVec2(width, height), ImGuiChildFlags_Borders);
+    ImDrawList& draw = *ImGui::GetWindowDrawList();
+    if (listed.empty()) ImGui::TextDisabled("%s", tr("Nothing has these words."));
+    for (size_t n = 0; n < listed.size(); ++n) {
+        const int i = listed[n];
+        const bool own = i >= built;
+        const std::string id = idOf(i), name = nameOf(i);
+        const Effect& fx = own ? m_ownPresets[static_cast<size_t>(i - built)].second : builtinPresets()[static_cast<size_t>(i)].fx;
+        if (n % static_cast<size_t>(columns)) ImGui::SameLine();
+        ImGui::PushID(i);
+        const ImVec2 min = ImGui::GetCursorScreenPos(), size(tile, picture + ImGui::GetTextLineHeight() + 20.0f * dpi), max(min.x + size.x, min.y + size.y);
+        if (ImGui::Selectable("##preset", i == m_preset, ImGuiSelectableFlags_NoAutoClosePopups, size)) pick(i);
+        const bool hovered = ImGui::IsItemHovered();
+        const ImVec2 at(min.x + (tile - picture) * 0.5f, min.y + 8.0f * dpi);
+        const std::string key = std::string(own ? "?new own " : "?new ") + id; // "?": no effect has it
+        if (ImGui::IsItemVisible()) {
+            if (hovered) livePicture(draw, at, picture, key, fx); // the one under the mouse plays
+            else effectPicture(draw, at, picture, key, fx);
+        }
+        const float text = std::min(ImGui::CalcTextSize(name.c_str()).x, tile);
+        ImGui::PushStyleColor(ImGuiCol_Text, style.Colors[i == m_preset ? ImGuiCol_Text : ImGuiCol_TextDisabled]);
+        ImGui::RenderTextEllipsis(&draw, ImVec2(min.x + (tile - text) * 0.5f, min.y + picture + 12.0f * dpi), max, max.x, name.c_str(), nullptr, nullptr);
+        ImGui::PopStyleColor();
+        if (hovered && ImGui::CalcTextSize(name.c_str()).x > tile) ImGui::SetTooltip("%s", name.c_str());
+        if (i == m_preset) draw.AddRect(min, max, ImGui::GetColorU32(form::accent()), style.FrameRounding, 0, 2.0f * dpi);
         if (own && ImGui::BeginPopupContextItem("##presetctx")) {
             if (ImGui::MenuItem(tr("Delete preset"))) remove = i - built;
             ImGui::EndPopup();

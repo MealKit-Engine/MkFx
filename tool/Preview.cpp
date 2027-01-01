@@ -47,41 +47,128 @@ void blendLikeTheGame(SDL_Texture* t) {
 } // namespace
 
 // A small picture of the effect: a burst seen from the front, a third into its life, on the preview's dark
+namespace {
+
+// What a picture is made from: few particles, so that many pictures cost little
+Effect small(const Effect& fx) {
+    Effect few = fx;
+    const bool looping = loops(few);
+    for (Emitter& e : few.emitters) {
+        e.count = std::clamp(e.count, looping ? 0u : 1u, 64u);
+        if (looping) e.prewarm = 0.0f; // it is played on long enough to fill
+    }
+    return few;
+}
+
+// The box these are in, seen from the front
+struct Box {
+    float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+    void add(std::vector<Drawn>& drawn) {
+        for (Drawn& d : drawn) {
+            if (d.flat) d.flat = false, d.axis = {}; // seen from the front, one that lies flat would be a line
+            const float at[2] = {d.position.x, d.position.y}, half = d.size * (d.look && d.look->draw == Draw::Distortion ? 0.52f : 0.35f); // the soft edge may be cut
+            const float along[2] = {std::fabs(d.axis.x), std::fabs(d.axis.y)};
+            for (int k = 0; k < 2; ++k) lo[k] = std::min(lo[k], at[k] - half - along[k]), hi[k] = std::max(hi[k], at[k] + half + along[k]);
+        }
+    }
+    void into(float (&center)[2], float& extent) const {
+        const bool empty = lo[0] > hi[0];
+        for (int k = 0; k < 2; ++k) center[k] = empty ? 0.0f : (lo[k] + hi[k]) * 0.5f;
+        extent = empty ? 1.0f : std::max({hi[0] - lo[0], hi[1] - lo[1], 0.05f});
+    }
+};
+
+// How much there is to see: the moment with the most is the picture New effect shows
+float seen(const std::vector<Drawn>& drawn) {
+    float sum = 0.0f;
+    for (const Drawn& d : drawn)
+        sum += static_cast<float>(d.color.a()) * std::sqrt(static_cast<float>(d.color.r()) + d.color.g() + d.color.b() + 40.0f) * d.size * (d.size + std::hypot(d.axis.x, d.axis.y));
+    return sum;
+}
+
+} // namespace
+
 void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx) {
     Thumb& t = m_thumbs[key];
     if (!t.made || !(t.fx == fx)) {
         t.made = true;
         t.fx = fx;
         t.drawn.clear();
-        Effect few = fx;
-        const bool looping = loops(few);
-        for (Emitter& e : few.emitters) {
-            e.count = std::clamp(e.count, looping ? 0u : 1u, 64u);
-            if (looping) e.prewarm = 0.0f; // it is played on long enough to fill
-        }
-        t.sim = Simulation{};
-        Simulation& sim = t.sim;
-        sim.meshes = [this](const std::string& file) { return m_shapes.get(file); };
-        const uint32_t added = sim.add(few);
-        if (looping) sim.play(added, Vec3{}); // held, or it would stop after a round
-        else sim.spawn(added, Vec3{});
-        const float life = std::min(playLength(few) * (looping ? 0.8f : 0.35f), 10.0f);
+        const Effect few = small(fx);
+        const bool looping = loops(few), offered = key.starts_with("?new ");
+        const float life = std::min(playLength(few) * (looping || offered ? 0.8f : 0.35f), 10.0f);
         const int steps = std::clamp(static_cast<int>(life * 60.0f), 1, 120);
-        for (int i = 0; i < steps; ++i) sim.step(life / static_cast<float>(steps));
-        sim.draw(t.drawn);
-        for (Drawn& d : t.drawn) // the picture is seen from the front, where one that lies flat would be a line
-            if (d.flat) d.flat = false, d.axis = {};
-        float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
-        for (const Drawn& p : t.drawn) {
-            const float at[2] = {p.position.x, p.position.y}, half = p.size * (p.look && p.look->draw == Draw::Distortion ? 0.52f : 0.35f); // the soft edge may be cut
-            const float along[2] = {std::fabs(p.axis.x), std::fabs(p.axis.y)};
-            for (int k = 0; k < 2; ++k) lo[k] = std::min(lo[k], at[k] - half - along[k]), hi[k] = std::max(hi[k], at[k] + half + along[k]);
+        const auto start = [&] {
+            t.sim = Simulation{};
+            t.sim.meshes = [this](const std::string& file) { return m_shapes.get(file); };
+            const uint32_t added = t.sim.add(few);
+            if (looping) t.sim.play(added, Vec3{}); // held, or it would stop after a round
+            else t.sim.spawn(added, Vec3{});
+        };
+        start();
+        int until = steps;
+        if (offered) { // find the best moment first, then run to it again
+            float best = -1.0f;
+            std::vector<Drawn> now;
+            for (int i = 0; i < steps; ++i) {
+                t.sim.step(life / static_cast<float>(steps));
+                if (looping && i < steps / 3) continue; // still filling
+                now.clear();
+                t.sim.draw(now);
+                if (const float amount = seen(now); amount > best) best = amount, until = i + 1;
+            }
+            start();
         }
-        t.center[0] = (lo[0] + hi[0]) * 0.5f, t.center[1] = (lo[1] + hi[1]) * 0.5f;
-        t.extent = std::max({hi[0] - lo[0], hi[1] - lo[1], 0.05f});
+        for (int i = 0; i < until; ++i) t.sim.step(life / static_cast<float>(steps));
+        t.sim.draw(t.drawn);
+        Box box;
+        box.add(t.drawn);
+        box.into(t.center, t.extent);
     }
+    drawThumb(draw, min, size, t, key.starts_with("?new "));
+}
+
+void App::livePicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx) {
+    Thumb& t = m_playing;
+    const Effect few = small(fx);
+    const auto start = [&] {
+        t.sim = Simulation{};
+        t.sim.meshes = [this](const std::string& file) { return m_shapes.get(file); };
+        const uint32_t added = t.sim.add(few);
+        if (loops(few)) t.sim.play(added, Vec3{});
+        else t.sim.spawn(added, Vec3{});
+        m_liveTime = 0.0f;
+    };
+    if (m_liveKey != key || !(t.fx == fx)) {
+        m_liveKey = key;
+        t.fx = fx;
+        m_liveLength = std::clamp(playLength(few), 0.3f, 6.0f);
+        // The box of the whole play, so that the picture doesn't zoom while it runs
+        start();
+        Box box;
+        for (int i = 0; i < 60; ++i) {
+            t.sim.step(m_liveLength / 60.0f);
+            t.drawn.clear();
+            t.sim.draw(t.drawn);
+            box.add(t.drawn);
+        }
+        box.into(t.center, t.extent);
+        start();
+    }
+    const float step = std::min(ImGui::GetIO().DeltaTime, 0.05f);
+    if (!loops(few) && m_liveTime >= m_liveLength + 0.3f) start();
+    t.sim.step(step);
+    m_liveTime += step;
+    t.drawn.clear();
+    t.sim.draw(t.drawn);
+    Box flat;
+    flat.add(t.drawn); // lays the flat ones up
+    drawThumb(draw, min, size, t, true);
+}
+
+void App::drawThumb(ImDrawList& draw, ImVec2 min, float size, const Thumb& t, bool offered) {
     const ImVec2 max(min.x + size, min.y + size);
-    draw.AddRectFilled(min, max, IM_COL32(18, 20, 26, 255), size * 0.14f);
+    draw.AddRectFilled(min, max, offered ? IM_COL32(40, 44, 56, 255) : IM_COL32(18, 20, 26, 255), size * 0.14f); // lighter: dark particles show
     draw.PushClipRect(min, max, true);
     const float scale = size * 0.94f / t.extent;
     const Place place = [&](Vec3 p, ImVec2& at, float& pixels) {
@@ -89,7 +176,11 @@ void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::str
         pixels = scale;
         return true;
     };
-    for (const Drawn& p : t.drawn) drawParticle(draw, p, place);
+    for (const Drawn& p : t.drawn) {
+        Drawn d = p;
+        if (offered) d.size = std::max(d.size, t.extent * 0.045f); // a speck in a wide effect still shows
+        drawParticle(draw, d, place);
+    }
     draw.PopClipRect();
 }
 
@@ -253,7 +344,7 @@ bool App::drawGame(ImDrawList& draw, ImVec2 a, ImVec2 size, const View& view) {
     s.overdraw = m_overdraw, s.grid = m_grid, s.ground = -m_height;
     if (!m_picture || !(now == m_pictureOf) || !m_reacting.idle() || m_time - m_pictureTime >= kStillEvery) {
         const bool other = !m_picture || now.width != m_pictureOf.width || now.height != m_pictureOf.height;
-        if (!m_view.draw(m_sim, view, now.width, now.height, s, m_reacting.frame(kTarget), m_pixels)) {
+        if (!m_view.draw(m_sim, view, now.width, now.height, s, m_reacting.frame(cameraTarget()), m_pixels)) {
             if (++m_viewFailed < 30) return m_picture != nullptr;
             m_viewWhy = tr("the graphics card gave no pictures");
             m_view.shutdown();
@@ -479,12 +570,27 @@ void App::drawPreview(double dt) {
         return;
     }
     const ImVec2 b(a.x + size.x, a.y + size.y);
-    ImGui::InvisibleButton("##viewport", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    ImGui::InvisibleButton("##viewport", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
     const bool hovered = ImGui::IsItemHovered();
     if (ImGui::IsItemActive() && m_held.what == ViewHandle::None) {
-        const ImVec2 delta = ImGui::GetIO().MouseDelta;
-        m_yaw -= delta.x * 0.008f;
-        m_pitch = std::clamp(m_pitch + delta.y * 0.008f, -1.45f, 1.45f);
+        // Turns the camera; with the middle button or Shift it slides; with Ctrl it takes the effect along
+        const ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 delta = io.MouseDelta;
+        const bool move = io.KeyCtrl && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        if (move || io.KeyShift || ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
+            const View now = makeView(m_yaw, m_pitch, m_distance, a, b, cameraTarget());
+            float depth = m_distance;
+            if (ImVec2 at; move && !now.project(m_place, at, depth)) depth = m_distance;
+            const float x = delta.x * depth / now.focal, y = -delta.y * depth / now.focal;
+            const Vec3 by{now.right.x * x + now.up.x * y, now.right.y * x + now.up.y * y, now.right.z * x + now.up.z * y};
+            if (delta.x != 0.0f || delta.y != 0.0f) {
+                if (move) moveEffect(by);
+                else m_pan = {m_pan.x - by.x, m_pan.y - by.y, m_pan.z - by.z};
+            }
+        } else {
+            m_yaw -= delta.x * 0.008f;
+            m_pitch = std::clamp(m_pitch + delta.y * 0.008f, -1.45f, 1.45f);
+        }
     }
     if (ImGui::IsItemHovered()) {
         const float wheel = ImGui::GetIO().MouseWheel;
@@ -493,7 +599,7 @@ void App::drawPreview(double dt) {
     ImDrawList* draw = ImGui::GetWindowDrawList();
     draw->PushClipRect(a, b, true);
     const ImU32 backgroundColor[] = {IM_COL32(18, 20, 26, 255), IM_COL32(92, 96, 104, 255), IM_COL32(214, 218, 224, 255)};
-    const View view = makeView(m_yaw, m_pitch, m_distance, a, b);
+    const View view = makeView(m_yaw, m_pitch, m_distance, a, b, cameraTarget());
     if (d) showInPreview(previewed(*d));
     m_sound.update(dt, view.eye, view.forward);
     const bool game = drawGame(*draw, a, size, view);
@@ -532,10 +638,56 @@ void App::drawPreview(double dt) {
     }
     if (m_countShown && m_counts.size() > 1) drawCounts(*draw, ImVec2(b.x - pad, b.y - pad));
     if (game && m_overdraw) drawLegend(*draw, ImVec2(a.x + pad, b.y - pad - ImGui::GetTextLineHeight() * 2.0f - 4.0f * form::dpi()));
+    // Says so in the view itself when this isn't the game's picture, and why
+    if (!game && d && (m_simple || !m_view.ready())) {
+        const std::string text = m_simple || m_viewWhy.empty() ? std::string(tr("Simple preview")) : trf("A simple preview: %s", tr(m_viewWhy.c_str()));
+        const float dpi = form::dpi(), wrap = std::max(size.x * 0.6f, 120.0f * dpi);
+        const ImVec2 ts = ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap), inside(8.0f * dpi, 4.0f * dpi);
+        const ImVec2 from(b.x - pad - ts.x - 2.0f * inside.x, a.y + pad), to(b.x - pad, a.y + pad + ts.y + 2.0f * inside.y);
+        draw->AddRectFilled(from, to, IM_COL32(0, 0, 0, 190), ImGui::GetStyle().FrameRounding);
+        draw->AddText(nullptr, 0.0f, ImVec2(from.x + inside.x, from.y + inside.y), ImGui::GetColorU32(mkkit::warning()), text.c_str(), nullptr, wrap);
+        if (hovered && ImGui::IsMouseHoveringRect(from, to))
+            ImGui::SetTooltip("%s", tr("Not as the game draws it: soft discs and flat pictures, without its lighting, distortion or shaders."));
+    }
     if (game && !m_view.problem().empty())
         draw->AddText(nullptr, 0.0f, ImVec2(a.x + pad, a.y + pad + ImGui::GetTextLineHeightWithSpacing()), ImGui::GetColorU32(mkkit::warning()), m_view.problem().c_str(), nullptr, size.x - 2.0f * pad);
+    if (hovered && d && !(game && m_overdraw)) { // how to get around, while the mouse is there
+        const char* help = tr("Drag: turn. Middle button or Shift drag: slide. Ctrl drag: move the effect. F: frame. Home: reset.");
+        draw->AddText(nullptr, 0.0f, ImVec2(a.x + pad, b.y - pad - ImGui::GetTextLineHeight()), textColor, help, nullptr, size.x - 2.0f * pad);
+    }
     draw->PopClipRect();
     ImGui::End();
+}
+
+void App::frameSelected() {
+    const Doc* d = current();
+    if (!d || m_emitter >= static_cast<int>(d->fx.emitters.size())) return;
+    const Emitter& e = d->fx.emitters[static_cast<size_t>(m_emitter)];
+    // Where its particles get to, played by itself
+    Effect alone;
+    alone.params = d->fx.params;
+    alone.emitters = {e};
+    alone.emitters[0].from.clear();
+    alone.emitters[0].count = std::min(e.count, 256u);
+    Simulation sim;
+    prepare(sim);
+    const Vec3 origin{m_place.x + e.offset.x, m_place.y + e.offset.y, m_place.z + e.offset.z};
+    sim.play(sim.add(alone), m_place, {}, m_strength);
+    float lo[3] = {origin.x, origin.y, origin.z}, hi[3] = {origin.x, origin.y, origin.z};
+    std::vector<Drawn> drawn;
+    for (int i = 0; i < 40; ++i) {
+        sim.step(std::clamp(playLength(alone), 0.4f, 3.0f) / 40.0f);
+        drawn.clear();
+        sim.draw(drawn);
+        for (const Drawn& p : drawn) {
+            const float at[3] = {p.position.x, p.position.y, p.position.z};
+            for (int k = 0; k < 3; ++k) lo[k] = std::min(lo[k], at[k] - p.size * 0.5f), hi[k] = std::max(hi[k], at[k] + p.size * 0.5f);
+        }
+    }
+    const Vec3 center{(lo[0] + hi[0]) * 0.5f, (lo[1] + hi[1]) * 0.5f, (lo[2] + hi[2]) * 0.5f};
+    const float radius = std::max(0.5f * std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2])), 0.3f);
+    m_pan = {center.x - kTarget.x, center.y - kTarget.y, center.z - kTarget.z};
+    m_distance = std::clamp(radius / std::sin(kFov * 0.5f), 0.5f, 60.0f);
 }
 
 } // namespace mkfx::tool

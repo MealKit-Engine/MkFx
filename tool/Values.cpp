@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace mkfx::tool {
 namespace form = mktool::form;
@@ -148,6 +149,47 @@ bool applyEdit(const mkkit::PointEdit& edit, std::vector<Key<V>>& keys, const Ke
     return true;
 }
 
+// Curves to start from, over the life: the share of the peak at each point
+struct Shape {
+    const char* name;
+    std::vector<CurveKey> keys;
+};
+const std::vector<Shape>& shapes() {
+    static const std::vector<Shape> list = {
+        {trn("Fade out"), {{0.0f, 1.0f, Ease::Linear}, {1.0f, 0.0f, Ease::Linear}}},
+        {trn("Fade in"), {{0.0f, 0.0f, Ease::Linear}, {1.0f, 1.0f, Ease::Linear}}},
+        {trn("In and out"), {{0.0f, 0.0f, Ease::Smooth}, {0.5f, 1.0f, Ease::Smooth}, {1.0f, 0.0f, Ease::Linear}}},
+        {trn("Quick in, slow out"), {{0.0f, 0.0f, Ease::Out}, {0.15f, 1.0f, Ease::Smooth}, {1.0f, 0.0f, Ease::Linear}}},
+        {trn("Hold, then out"), {{0.0f, 1.0f, Ease::Linear}, {0.7f, 1.0f, Ease::Smooth}, {1.0f, 0.0f, Ease::Linear}}},
+    };
+    return list;
+}
+
+// The shape with each side's own peak (the value farthest from 0), so the curve keeps its size
+bool shapeMenu(Curve& c, const Field& field) {
+    if (ImGui::Button(tr("Curve shape"))) ImGui::OpenPopup("##shape");
+    ImGui::SetItemTooltip("%s", tr("Start from a common curve, as high as this one is"));
+    bool changed = false;
+    if (ImGui::BeginPopup("##shape")) {
+        for (const Shape& shape : shapes()) {
+            if (!ImGui::MenuItem(tr(shape.name))) continue;
+            for (std::vector<CurveKey>* keys : {&c.keys, &c.to}) {
+                if (keys->empty()) continue;
+                float peak = 0.0f;
+                for (const CurveKey& key : *keys)
+                    if (std::fabs(key.value) > std::fabs(peak)) peak = key.value;
+                if (peak == 0.0f) peak = field.hi * 0.25f;
+                *keys = shape.keys;
+                for (CurveKey& key : *keys) key.value *= peak;
+            }
+            changed = true;
+        }
+        ImGui::EndPopup();
+    }
+    return changed;
+}
+
+// The curve with the values it spans on the left, the share of life below, and buttons for a shape and a larger graph
 bool curveGraph(Curve& c, const Field& field, Picked& picked) {
     std::vector<mkkit::CurvePoint> points[2];
     std::vector<mkkit::CurveLine> lines;
@@ -157,10 +199,54 @@ bool curveGraph(Curve& c, const Field& field, Picked& picked) {
         lines.push_back({points[side], [&keys](float at) { return sample(keys, at); }});
     }
     mkkit::PointPick pick{picked.side, picked.point};
-    const mkkit::PointEdit edit = mkkit::curveEditor("##curve", lines, pick, {.positive = field.lo >= 0.0f, .text = [](const mkkit::CurvePoint& p) {
+    ImGuiStorage& store = *ImGui::GetStateStorage();
+    const ImGuiID largeId = ImGui::GetID("##large");
+    const bool large = store.GetBool(largeId);
+    const auto number = [](float v) {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.3g", static_cast<double>(v));
+        return std::string(text);
+    };
+    const float dpi = form::dpi(), small = ImGui::GetStyle().FontSizeBase * 0.85f;
+    const mkkit::CurveRange about = mkkit::curveRange(lines);
+    ImGui::PushFont(nullptr, small);
+    const float left = std::max(ImGui::CalcTextSize(number(about.hi).c_str()).x, ImGui::CalcTextSize(number(about.lo).c_str()).x) + 4.0f * dpi;
+    ImGui::PopFont();
+    ImGui::Indent(left);
+    const ImVec2 a = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float height = large ? 240.0f : 96.0f;
+    const mkkit::PointEdit edit = mkkit::curveEditor("##curve", lines, pick, {.height = height, .positive = field.lo >= 0.0f, .text = [](const mkkit::CurvePoint& p) {
         return trf("%.0f%% of life: %.3g", static_cast<double>(p.at * 100.0f), static_cast<double>(p.value));
     }});
-    bool changed = false;
+    // The range the editor drew with (it holds still during a drag)
+    const float lo = store.GetFloat(ImGui::GetID("##curvelo"), about.lo), hi = store.GetFloat(ImGui::GetID("##curvehi"), about.hi);
+    ImGui::PushFont(nullptr, small);
+    ImDrawList& draw = *ImGui::GetWindowDrawList();
+    const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const float pad = 8.0f * dpi, inside = height * dpi - 2.0f * pad, line = ImGui::GetTextLineHeight();
+    for (const float share : {0.0f, 0.5f, 1.0f}) {
+        const std::string text = number(lo + (hi - lo) * share);
+        if (share == 0.5f && !large) continue;
+        draw.AddText(ImVec2(a.x - ImGui::CalcTextSize(text.c_str()).x - 3.0f * dpi, a.y + pad + inside * (1.0f - share) - line * 0.5f), dim, text.c_str());
+    }
+    const float y = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().ItemSpacing.y * 0.5f;
+    const std::string middle = tr("50% of life");
+    draw.AddText(ImVec2(a.x + pad, y), dim, "0%");
+    draw.AddText(ImVec2(a.x + (width - ImGui::CalcTextSize(middle.c_str()).x) * 0.5f, y), dim, middle.c_str());
+    draw.AddText(ImVec2(a.x + width - pad - ImGui::CalcTextSize("100%").x, y), dim, "100%");
+    ImGui::Dummy(ImVec2(width, line));
+    ImGui::PopFont();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg)); // framed, like the fields around
+    bool changed = shapeMenu(c, field);
+    ImGui::SameLine();
+    if (ImGui::Button(large ? tr("Smaller") : tr("Larger"))) store.SetBool(largeId, !large);
+    ImGui::PopStyleColor();
+    ImGui::Unindent(left);
+    if (changed) {
+        picked.point = -1;
+        return true; // the points the editor knew are gone
+    }
     if (edit) {
         std::vector<CurveKey>& keys = sideOf(c, edit.line);
         changed = applyEdit(edit, keys, CurveKey{edit.at, edit.value, Ease::Linear}, pick);
