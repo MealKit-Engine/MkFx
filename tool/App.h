@@ -71,7 +71,7 @@ private:
     bool drawEffectFields(Doc& doc);
     bool drawParams(Effect& fx);
     bool drawEmitters(Doc& doc);
-    bool drawFields(Effect& fx, const std::string& effect);
+    bool drawFields(Effect& fx, const Effect* base, const std::string& effect);
     void drawStart();
     void drawToasts();
     void drawStatusBar();
@@ -279,6 +279,7 @@ private:
     int m_emitter = 0;          // selected emitter of the effect
     std::string m_emitterOf;    // the effect it belongs to
     Picked m_picked;            // the curve point in hand
+    char m_fieldSearch[64] = {}; // of the emitter's settings
     char m_emitterName[65] = {}, m_paramName[65] = {}, m_tags[256] = {};
     std::vector<std::string> m_assetNames; // of the open file list
     std::string m_tagsOf; // the effect and tags m_tags was filled from

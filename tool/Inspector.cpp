@@ -42,6 +42,44 @@ const char* choiceLabel(const char* word, std::string_view field) {
     return word;
 }
 
+// A field that differs from where it came from: the base's emitter, else the engine's defaults
+bool differs(const Emitter& e, const Emitter& from, const Field& f) { return formatValue(e, f) != formatValue(from, f); }
+
+void resetField(Emitter& e, const Emitter& from, const Field& f) {
+    const auto take = [&]<class T>(T*) { *static_cast<T*>(at(e, f)) = *static_cast<const T*>(at(from, f)); };
+    switch (f.kind) {
+    case Kind::UInt:
+    case Kind::Choice: take(static_cast<uint32_t*>(nullptr)); break;
+    case Kind::Float: take(static_cast<float*>(nullptr)); break;
+    case Kind::Vec3: take(static_cast<Vec3*>(nullptr)); break;
+    case Kind::Curve: take(static_cast<Curve*>(nullptr)); break;
+    case Kind::Gradient: take(static_cast<Gradient*>(nullptr)); break;
+    case Kind::Text: take(static_cast<std::string*>(nullptr)); break;
+    case Kind::Bursts: take(static_cast<std::vector<Burst>*>(nullptr)); break;
+    }
+    const std::string* param = boundParam(from, f.key);
+    bindParam(e, f.key, param ? std::string_view(*param) : std::string_view());
+}
+
+// The mark of a changed value, in the gutter left of its row. True when clicked
+bool resetMark(float gutter, const std::string& from) {
+    const ImVec2 row = ImGui::GetCursorScreenPos(), size(gutter, ImGui::GetFrameHeight());
+    ImGui::SetCursorScreenPos(ImVec2(row.x - gutter, row.y));
+    const bool clicked = ImGui::InvisibleButton("##reset", size);
+    const bool hovered = ImGui::IsItemHovered();
+    const ImVec2 middle(row.x - gutter * 0.6f, row.y + size.y * 0.5f);
+    ImGui::GetWindowDrawList()->AddCircleFilled(middle, gutter * (hovered ? 0.42f : 0.25f), ImGui::GetColorU32(form::accent()));
+    if (hovered) ImGui::SetTooltip("%s", trf("Changed. Click to set it back: %s", from.c_str()).c_str());
+    ImGui::SetCursorScreenPos(row);
+    return clicked;
+}
+
+// Case doesn't matter (ASCII; other letters as they are)
+bool contains(std::string_view text, std::string_view part) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    return std::search(text.begin(), text.end(), part.begin(), part.end(), [&](char a, char b) { return lower(a) == lower(b); }) != text.end();
+}
+
 } // namespace
 
 // What the whole effect has: where it starts from, tags, and what happens when there is too much of it
@@ -247,7 +285,7 @@ bool App::drawParams(Effect& fx) {
     return changed;
 }
 
-bool App::drawFields(Effect& fx, const std::string& effect) {
+bool App::drawFields(Effect& fx, const Effect* base, const std::string& effect) {
     Emitter& e = fx.emitters[static_cast<size_t>(m_emitter)];
     bool changed = false;
     form::section(e.name.c_str());
@@ -262,12 +300,46 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
         else if (name != e.name) m_notices.warn(tr("An emitter's name has letters, digits, _ and - and is there once."));
         m_naming.clear();
     }
+    // Where its values come from, which a changed one can be set back to
+    const Emitter defaults;
+    const Emitter* from = &defaults;
+    if (base)
+        for (const Emitter& b : base->emitters)
+            if (b.name == e.name) from = &b;
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##find", tr("Search settings"), m_fieldSearch, sizeof(m_fieldSearch), ImGuiInputTextFlags_EscapeClearsAll);
+    const std::string_view search = m_fieldSearch;
+    const auto listed = [&](const Field& f) {
+        return shown(e, f) && !(std::string_view(f.key) == "facing" && e.draw != Draw::Sprite) &&
+               (search.empty() || contains(tr(f.label), search) || contains(f.label, search) || contains(f.key, search));
+    };
+    const float gutter = 14.0f * form::dpi();
     const char* group = nullptr;
+    bool open = false, any = false;
     for (const Field& f : fields()) {
-        if (!shown(e, f) || (std::string_view(f.key) == "facing" && e.draw != Draw::Sprite)) continue;
-        if (!group || std::string_view(group) != f.group) form::section(tr(group = f.group));
+        if (!listed(f)) continue;
+        any = true;
+        if (!group || std::string_view(group) != f.group) {
+            group = f.group;
+            // A search shows what it finds, folded or not
+            if (!search.empty()) form::section(tr(group)), open = true;
+            else {
+                int edited = 0;
+                for (const Field& other : fields())
+                    if (std::string_view(other.group) == group && listed(other) && differs(e, *from, other)) ++edited;
+                open = form::foldSection(tr(group), edited ? trf("%d changed", edited).c_str() : "", true);
+            }
+        }
+        if (!open) continue;
         const std::string of = effect + "." + e.name + "." + f.key;
         ImGui::PushID(f.key);
+        ImGui::Indent(gutter);
+        if (differs(e, *from, f)) {
+            std::string was = formatValue(*from, f);
+            if (was.empty()) was = tr("nothing");
+            else if (was.size() > 60) was = was.substr(0, 57) + "...";
+            if (resetMark(gutter, was)) resetField(e, *from, f), m_picked = {}, changed = true;
+        }
         switch (f.kind) {
         case Kind::UInt:
         case Kind::Float: changed |= numberRow(e, f, fx, iconFont); break;
@@ -334,8 +406,10 @@ bool App::drawFields(Effect& fx, const std::string& effect) {
             break;
         }
         }
+        ImGui::Unindent(gutter);
         ImGui::PopID();
     }
+    if (!any) ImGui::TextDisabled("%s", tr("No setting has these words."));
     return changed;
 }
 
@@ -366,7 +440,7 @@ void App::drawInspector() {
         bool changed = drawEffectFields(*d);
         changed |= drawEmitters(*d);
         changed |= drawParams(d->fx);
-        if (!d->fx.emitters.empty()) changed |= drawFields(d->fx, d->name);
+        if (!d->fx.emitters.empty()) changed |= drawFields(d->fx, d->base ? &*d->base : nullptr, d->name);
         noteEdit(changed, std::move(before));
     }
     ImGui::End();

@@ -547,3 +547,9 @@ it changes size or color by speed = 속력에 따라 크기나 색이 바뀌어�
 Count graph = 개수 그래프
 A graph of how many particles there are, in the corner of the preview = 미리보기 구석에 파티클 개수 그래프를 보여 줘요
 %d particles, at most %d = 파티클 %d개, 최대 %d개
+
+# Inspector
+Search settings = 설정 검색
+%d changed = %d개 바꿈
+Changed. Click to set it back: %s = 바꾼 값이에요. 누르면 되돌려요: %s
+No setting has these words. = 이 단어가 있는 설정이 없어요.
