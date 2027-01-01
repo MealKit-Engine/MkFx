@@ -102,6 +102,8 @@ private:
     void takePick(mkkit::ProjectPick pick);       // from the start screen or the project menu
     void requestProject(const std::string& folder); // asks about unsaved work first
     bool openProject(const std::string& folder);
+    void drawStartHereDialog(); // "this folder has no effects yet"
+    std::string m_startHere;    // an opened folder without assets, being asked about
     void scan();             // reads every .fx of the folder (keeps docs with unsaved edits)
     void pollFiles(double dt); // rereads files changed on disk
     void readDoc(Doc& doc);

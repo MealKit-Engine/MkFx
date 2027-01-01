@@ -208,7 +208,8 @@ bool App::openProject(const std::string& folder) {
     std::error_code ec;
     const fs::path root = mkcontract::pathOf(folder);
     if (!fs::is_directory(root / "assets", ec)) {
-        m_notices.add(trf("%s has no assets folder (not a MealKit project)", folder.c_str()), true);
+        if (fs::is_directory(root, ec)) m_startHere = folder; // a new folder: ask before writing in it
+        else m_notices.add(trf("%s has no assets folder (not a MealKit project)", folder.c_str()), true);
         return false;
     }
     m_project = mkcontract::normalizeDirectory(folder);
@@ -588,6 +589,7 @@ void App::frame(double dt) {
     if (m_project.empty()) {
         drawStart();
         drawUnsavedDialog(); // a quit
+        drawStartHereDialog();
         drawToasts();
         return;
     }
@@ -609,6 +611,7 @@ void App::frame(double dt) {
     drawTransformDialog();
     drawBakeDialog();
     keepUnsaved(dt);
+    drawStartHereDialog();
     drawUnsavedDialog();
     drawToasts();
 }
@@ -1105,6 +1108,30 @@ void App::keepUnsaved(double dt) {
 }
 
 // Before a quit or another project: nothing is saved or dropped without the answer
+// A folder without assets (a new one, or not a MealKit project): offer to start effects in it instead of only refusing
+void App::drawStartHereDialog() {
+    const std::string id = std::string(tr("Start effects here?")) + "###starthere";
+    if (!m_startHere.empty() && !ImGui::IsPopupOpen(id.c_str())) ImGui::OpenPopup(id.c_str());
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal(id.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::Text(tr("This folder has no effects yet: %s"), m_startHere.c_str());
+    ImGui::TextUnformatted(tr("MkFx keeps effects in assets/effects. Make that folder to start."));
+    if (mkkit::actionButton(kIconAdd, tr("Start effects here"), {.primary = true, .iconFont = iconFont})) {
+        const std::string folder = std::exchange(m_startHere, {});
+        std::error_code ec;
+        fs::create_directories(mkcontract::pathOf(folder) / "assets" / "effects", ec);
+        if (ec) m_notices.add(trf("Cannot write %s", "assets/effects"), true);
+        else requestProject(folder);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (mkkit::actionButton(kIconCancel, tr("Cancel"), {.iconFont = iconFont}) || mkkit::cancelPressed()) {
+        m_startHere.clear();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void App::drawUnsavedDialog() {
     if (!m_quitAsked && m_nextProject.empty()) return;
     const auto proceed = [this] {
