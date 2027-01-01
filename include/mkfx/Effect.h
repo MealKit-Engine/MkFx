@@ -11,6 +11,8 @@
 //   emitter sparks                 <- one block per emitter; only fields that differ from the default are written
 //     count 40 * power             <- "* <param>" multiplies a value by a parameter
 //     size 0 0.1, 0.3 0.4 smooth, 1 0      <- a curve over the particle's life: place, value and how it goes on to the next point
+//     rateOverTime 0 0, 0.2 1, 1 0         <- a curve over the emitter's duration that `rate` is multiplied by
+//     bursts 0 8, 0.5 3 every 0.25 x4 50%  <- seconds and count; again every so often (without xN: to the end of the duration), by chance
 //     gravity 4 | 9                <- between two curves (or numbers): each particle takes its own mix
 //     color 0 #FFF0C0, 1 #FF501400
 //   base fire                      <- starts as another effect: the blocks below change its emitters of the same name or add new ones,
@@ -109,10 +111,13 @@ enum class Space : uint32_t { World, Local };
 enum class When : uint32_t { Birth, Death, Collision };
 enum class Collide : uint32_t { None, Floor, World };
 
-// "<seconds> <count>": more particles at a moment of the emitter's duration
+// "<seconds> <count> [every <seconds> [x<times>]] [<percent>%]": more particles at a moment of the emitter's duration, again and again, or by chance
 struct Burst {
     float at = 0.0f;
     uint32_t count = 0;
+    float every = 0.0f;    // 0: once. Else again after this long (kMinBurstEvery or more), as long as that is before the end of the duration
+    uint32_t times = 0;    // with `every`: at most this often in all (0: until the duration is over)
+    float chance = 100.0f; // percent that it happens, thrown each time
     bool operator==(const Burst&) const = default;
 };
 
@@ -131,6 +136,7 @@ struct Emitter {
     float delay = 0.0f;
     float rate = 0.0f;     // per second, for `duration`
     std::vector<Burst> bursts; // in the order of their time, within `duration`
+    Curve rateOverTime{1.0f};  // over `duration` (0..1 of it, not of a particle's life): `rate` times this
     float distance = 0.0f; // per meter the effect moves
     float duration = 1.0f;
     Loop loop = Loop::No;
@@ -264,6 +270,20 @@ bool shown(const Emitter& emitter, const Field& field); // by showIf: an inspect
 bool bindable(const Field& field, bool colorParam); // can this field be multiplied by such a parameter?
 
 inline constexpr uint32_t kMaxCount = 16384; // the most particles alive, of all effects together (render::kMaxParticlesPerFrame)
+inline constexpr float kMinBurstEvery = 0.01f; // seconds
+// How often a burst comes in a duration, chance left out
+uint32_t burstFirings(const Burst& burst, float duration);
+// The rate of an emitter now: `rate` times this, `place` 0..1 of the duration. Constant over each of the slices the duration is cut into (256, and
+// none shorter than a millisecond), so that it comes out the same at every frame rate
+struct RateSlices {
+    double width = 1.0; // seconds of one slice
+    float factor(const Curve& curve, double seconds, float mix) const; // seconds: from the start of the round
+    explicit RateSlices(float duration);
+private:
+    double m_round = 1.0;
+};
+// The mean of the curve over the duration (between two curves: of their middle). For estimates
+float rateMean(const Emitter& emitter);
 inline constexpr uint32_t kMaxGpuCount = 262144; // of one emitter with `gpu yes` (render::kMaxGpuParticles)
 inline constexpr const char* kShaderSuffix = ".particle.hlsl"; // Emitter::shader: assets/shaders/<name> and this
 

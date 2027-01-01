@@ -159,7 +159,7 @@ The moment of the other emitter's particles that plays this one = 다른 이미�
 Rate = 초당 개수
 Particles per second while it runs = 도는 동안 1초에 나오는 파티클 수
 Bursts = 한꺼번에 방출
-More particles at a time: seconds and count, like 0.2 10, 0.5 20 = 정한 때에 파티클을 더 내보내요: 초와 개수, 예: 0.2 10, 0.5 20
+More particles at a time: seconds and count, like 0.2 10, 0.5 20. Again: 0.2 10 every 0.1 x5. By chance: 0.2 10 50% = 정한 때에 파티클을 더 내보내요: 초와 개수, 예: 0.2 10, 0.5 20. 반복: 0.2 10 every 0.1 x5. 확률: 0.2 10 50%
 Per meter = 미터당 개수
 Particles per meter the effect moves = 이펙트가 1 m 움직일 때마다 나오는 파티클 수
 Duration = 지속 시간
@@ -583,3 +583,16 @@ Start effects here? = 여기에서 이펙트를 만들까요?
 This folder has no effects yet: %s = 이 폴더에는 아직 이펙트가 없어요: %s
 MkFx keeps effects in assets/effects. Make that folder to start. = MkFx는 이펙트를 assets/effects에 저장해요. 이 폴더를 만들면 시작할 수 있어요.
 Start effects here = 여기에서 시작하기
+
+# Emission over time
+Rate over time = 방출 곡선
+The rate times this, from the start of the duration to its end (1: as it is) = 지속 시간의 처음부터 끝까지 초당 방출에 곱해요 (1: 그대로)
+Changes over the duration = 지속 시간에 따라 변해요
+Every round takes its own value between the two = 돌 때마다 두 값 사이에서 하나를 가져요
+Over the duration = 지속 시간에 따라
+%.0f%% of the duration: %.3g = 지속 시간의 %.0f%%: %.3g
+50% of the duration = 지속 시간의 50%
+Again every (s), how often in all, and the chance = 다시 내보내는 간격 (초), 모두 몇 번, 확률
+every %.2f s = %.2f초
+once = 한 번
+to the end = 끝까지

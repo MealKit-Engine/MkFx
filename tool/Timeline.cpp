@@ -266,6 +266,12 @@ void App::drawTimeline() {
             }
             ImGui::PopID();
             mkkit::keyMark(*draw, ImVec2(x, (top + low) * 0.5f), 5.0f * dpi, ImGui::GetColorU32(ImGuiCol_Text));
+            // Where it comes again; by chance: fainter
+            const uint32_t firings = std::min(burstFirings(burst, e.duration), 100u);
+            for (uint32_t again = 1; again < firings; ++again) {
+                const float at = xOf(start + burst.at + static_cast<float>(again) * burst.every);
+                mkkit::keyMark(*draw, ImVec2(at, (top + low) * 0.5f), 3.0f * dpi, ImGui::GetColorU32(ImGuiCol_Text, burst.chance < 100.0f ? 0.35f : 0.65f));
+            }
         }
         ImGui::PopID();
     }

@@ -66,9 +66,9 @@ bool pointRows(std::vector<Key<V>>& keys, int point) {
 
 // "..." at the end of a row: over the life or one value, between two, multiplied by a parameter
 template <class V>
-bool trackItems(Track<V>& track, Picked& picked, const V& second) {
+bool trackItems(Track<V>& track, Picked& picked, const V& second, bool overTime = false) {
     bool changed = false;
-    if (ImGui::MenuItem(tr("Changes over its life"), nullptr, curved(track))) {
+    if (ImGui::MenuItem(overTime ? tr("Changes over the duration") : tr("Changes over its life"), nullptr, curved(track))) {
         for (std::vector<Key<V>>* keys : {&track.keys, &track.to}) {
             if (keys->empty()) continue;
             if (curved(track) && keys == &track.keys) { // both sides go flat together
@@ -91,7 +91,7 @@ bool trackItems(Track<V>& track, Picked& picked, const V& second) {
         picked = {};
         changed = true;
     }
-    ImGui::SetItemTooltip("%s", tr("Every particle takes its own value between the two"));
+    ImGui::SetItemTooltip("%s", overTime ? tr("Every round takes its own value between the two") : tr("Every particle takes its own value between the two"));
     return changed;
 }
 
@@ -189,6 +189,9 @@ bool shapeMenu(Curve& c, const Field& field) {
     return changed;
 }
 
+// The rate's curve runs over the emitter's duration, every other one over a particle's life
+bool overDuration(const Field& field) { return std::string_view(field.key) == "rateOverTime"; }
+
 // The curve with the values it spans on the left, the share of life below, and buttons for a shape and a larger graph
 bool curveGraph(Curve& c, const Field& field, Picked& picked) {
     std::vector<mkkit::CurvePoint> points[2];
@@ -216,8 +219,9 @@ bool curveGraph(Curve& c, const Field& field, Picked& picked) {
     const ImVec2 a = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
     const float height = large ? 240.0f : 96.0f;
-    const mkkit::PointEdit edit = mkkit::curveEditor("##curve", lines, pick, {.height = height, .positive = field.lo >= 0.0f, .text = [](const mkkit::CurvePoint& p) {
-        return trf("%.0f%% of life: %.3g", static_cast<double>(p.at * 100.0f), static_cast<double>(p.value));
+    const bool time = overDuration(field);
+    const mkkit::PointEdit edit = mkkit::curveEditor("##curve", lines, pick, {.height = height, .positive = field.lo >= 0.0f, .text = [time](const mkkit::CurvePoint& p) {
+        return trf(time ? "%.0f%% of the duration: %.3g" : "%.0f%% of life: %.3g", static_cast<double>(p.at * 100.0f), static_cast<double>(p.value));
     }});
     // The range the editor drew with (it holds still during a drag)
     const float lo = store.GetFloat(ImGui::GetID("##curvelo"), about.lo), hi = store.GetFloat(ImGui::GetID("##curvehi"), about.hi);
@@ -231,7 +235,7 @@ bool curveGraph(Curve& c, const Field& field, Picked& picked) {
         draw.AddText(ImVec2(a.x - ImGui::CalcTextSize(text.c_str()).x - 3.0f * dpi, a.y + pad + inside * (1.0f - share) - line * 0.5f), dim, text.c_str());
     }
     const float y = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().ItemSpacing.y * 0.5f;
-    const std::string middle = tr("50% of life");
+    const std::string middle = time ? tr("50% of the duration") : tr("50% of life");
     draw.AddText(ImVec2(a.x + pad, y), dim, "0%");
     draw.AddText(ImVec2(a.x + (width - ImGui::CalcTextSize(middle.c_str()).x) * 0.5f, y), dim, middle.c_str());
     draw.AddText(ImVec2(a.x + width - pad - ImGui::CalcTextSize("100%").x, y), dim, "100%");
@@ -291,7 +295,7 @@ bool curveRows(Emitter& emitter, const Field& field, const std::string& of, Pick
     const float width = form::label(tr(field.label), tr(field.tooltip));
     const auto items = [&] {
         const float first = c.keys.front().value;
-        bool changed = trackItems(c, mine, first != 0.0f ? first * 1.5f : field.hi * 0.25f);
+        bool changed = trackItems(c, mine, first != 0.0f ? first * 1.5f : field.hi * 0.25f, overDuration(field));
         changed |= paramItems(emitter, field, effect);
         return changed;
     };
@@ -308,7 +312,7 @@ bool curveRows(Emitter& emitter, const Field& field, const std::string& of, Pick
         changed |= moreButton(iconFont, items);
     } else {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s", c.random() ? tr("Between two curves") : tr("Over its life"));
+        ImGui::TextDisabled("%s", c.random() ? tr("Between two curves") : overDuration(field) ? tr("Over the duration") : tr("Over its life"));
         ImGui::SameLine(0.0f, 0.0f);
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - moreWidth() - ImGui::GetStyle().ItemSpacing.x));
         ImGui::Dummy(ImVec2(0.0f, ImGui::GetFrameHeight()));
@@ -395,6 +399,22 @@ bool burstRows(Emitter& emitter, const Field& field, bool iconFont) {
         if (ImGui::DragInt("##count", &count, 0.5f, 0, static_cast<int>(kMaxCount), "%d", ImGuiSliderFlags_AlwaysClamp)) b.count = static_cast<uint32_t>(count), changed = true;
         ImGui::SameLine();
         if (mkkit::iconButton(kIconRemove, tr("Remove burst"), {.iconFont = iconFont})) remove = i;
+        // Again (0: once), how often with that (0: to the end) and the chance
+        const float third = std::max((width - moreWidth() - gap * 2.0f) / 3.0f, 1.0f);
+        form::label("", tr("Again every (s), how often in all, and the chance"));
+        ImGui::SetNextItemWidth(third);
+        float every = b.every;
+        if (ImGui::DragFloat("##every", &every, 0.01f, 0.0f, 60.0f, every > 0.0f ? tr("every %.2f s") : tr("once"), ImGuiSliderFlags_AlwaysClamp))
+            b.every = every > 0.0f ? std::max(every, kMinBurstEvery) : 0.0f, changed = true;
+        ImGui::SameLine(0.0f, gap);
+        ImGui::SetNextItemWidth(third);
+        ImGui::BeginDisabled(b.every <= 0.0f);
+        int times = static_cast<int>(b.times);
+        if (ImGui::DragInt("##times", &times, 0.2f, 0, 1000, times ? "x%d" : tr("to the end"), ImGuiSliderFlags_AlwaysClamp)) b.times = static_cast<uint32_t>(times), changed = true;
+        ImGui::EndDisabled();
+        ImGui::SameLine(0.0f, gap);
+        ImGui::SetNextItemWidth(third);
+        changed |= ImGui::DragFloat("##chance", &b.chance, 0.5f, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp);
         ImGui::PopID();
     }
     if (remove >= 0) list.erase(list.begin() + remove), changed = true;

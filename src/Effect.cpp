@@ -137,7 +137,21 @@ bool parseBursts(std::string_view text, std::vector<Burst>& out) {
         std::string_view one = trim(text.substr(0, comma));
         if (more) text = text.substr(comma + 1);
         Burst b;
-        if (!parseOne(nextWord(one), b.at) || !(b.at >= 0.0f) || !std::isfinite(b.at) || (!bursts.empty() && b.at <= bursts.back().at) || !parseUInt(one, b.count)) return false;
+        if (!parseOne(nextWord(one), b.at) || !(b.at >= 0.0f) || !std::isfinite(b.at) || (!bursts.empty() && b.at <= bursts.back().at) || !parseUInt(nextWord(one), b.count)) return false;
+        std::string_view word = nextWord(one);
+        if (word == "every") {
+            if (!parseOne(nextWord(one), b.every) || !(b.every >= kMinBurstEvery) || !std::isfinite(b.every)) return false;
+            word = nextWord(one);
+            if (word.size() > 1 && word[0] == 'x') {
+                if (!parseUInt(word.substr(1), b.times) || b.times == 0) return false;
+                word = nextWord(one);
+            }
+        }
+        if (word.size() > 1 && word.back() == '%') {
+            if (!parseOne(word.substr(0, word.size() - 1), b.chance) || !(b.chance >= 0.0f && b.chance <= 100.0f)) return false;
+            word = nextWord(one);
+        }
+        if (!word.empty() || !one.empty()) return false;
         bursts.push_back(b);
     }
     out = std::move(bursts);
@@ -146,7 +160,11 @@ bool parseBursts(std::string_view text, std::vector<Burst>& out) {
 
 std::string burstsText(const std::vector<Burst>& bursts) {
     std::string out;
-    for (const Burst& b : bursts) out += (out.empty() ? "" : ", ") + floatText(b.at) + " " + std::to_string(b.count);
+    for (const Burst& b : bursts) {
+        out += (out.empty() ? "" : ", ") + floatText(b.at) + " " + std::to_string(b.count);
+        if (b.every > 0.0f) out += " every " + floatText(b.every) + (b.times ? " x" + std::to_string(b.times) : std::string());
+        if (b.chance != 100.0f) out += " " + floatText(b.chance) + "%";
+    }
     return out.empty() ? "none" : out;
 }
 
@@ -229,7 +247,7 @@ struct Range {
 };
 constexpr float kNoLimit = std::numeric_limits<float>::infinity();
 constexpr Range kRanges[] = {
-    {"count", 0.0f, static_cast<float>(kMaxParticles)}, {"rate", 0.0f, kNoLimit}, {"distance", 0.0f, kNoLimit}, {"duration", 0.01f, kNoLimit},
+    {"count", 0.0f, static_cast<float>(kMaxParticles)}, {"rate", 0.0f, kNoLimit}, {"rateOverTime", 0.0f, kNoLimit}, {"distance", 0.0f, kNoLimit}, {"duration", 0.01f, kNoLimit},
     {"prewarm", 0.0f, kMaxPrewarm}, {"noiseSize", 0.01f, kNoLimit}, {"bounce", 0.0f, 1.0f}, {"friction", 0.0f, 1.0f}, {"hitLoss", 0.0f, 1.0f}, {"delay", 0.0f, kNoLimit}, {"lifetime", 0.01f, kNoLimit}, {"lifetimeRandom", 0.0f, 1.0f},
     {"radius", 0.0f, kNoLimit}, {"arc", 0.0f, 360.0f}, {"shell", 0.0f, 1.0f}, {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"size", 0.0f, kNoLimit}, {"softness", 0.0f, 1.0f},
     {"speedRange", 0.001f, kNoLimit}, {"sizeBySpeed", 0.0f, kNoLimit},
@@ -379,7 +397,8 @@ const std::vector<Field>& fields() {
         MKFX_FIELD(count, UInt, "Count", "Particles at full strength", "Emission", 0, 512, true),
         MKFX_FIELD(delay, Float, "Delay", "Starts this long after the effect (s)", "Emission", 0, 5, false),
         MKFX_FIELD(rate, Float, "Rate", "Particles per second while it runs", "Emission", 0, 200, false),
-        MKFX_FIELD(bursts, Bursts, "Bursts", "More particles at a time: seconds and count, like 0.2 10, 0.5 20", "Emission", 0, 0, false),
+        MKFX_FIELD_IF(rateOverTime, Curve, "Rate over time", "The rate times this, from the start of the duration to its end (1: as it is)", "Emission", 0, 2, false, "rate"),
+        MKFX_FIELD(bursts, Bursts, "Bursts", "More particles at a time: seconds and count, like 0.2 10, 0.5 20. Again: 0.2 10 every 0.1 x5. By chance: 0.2 10 50%", "Emission", 0, 0, false),
         MKFX_FIELD(distance, Float, "Per meter", "Particles per meter the effect moves", "Emission", 0, 20, false),
         MKFX_FIELD(duration, Float, "Duration", "How long rate, bursts and per meter run (s)", "Emission", 0.05f, 10, false),
         MKFX_CHOICE(loop, "Loop", "Starts again after its duration until the game stops it. An effect the game doesn't hold plays once", "Emission", "no", "yes"),
@@ -465,6 +484,30 @@ bool shown(const Emitter& emitter, const Field& field) {
     const Field* by = findField(field.showIf);
     const std::string value = formatValue(emitter, *by);
     return field.showAs ? value == field.showAs : value != formatValue(defaults, *by);
+}
+
+uint32_t burstFirings(const Burst& burst, float duration) {
+    if (!(burst.at <= duration)) return 0;
+    if (!(burst.every > 0.0f)) return 1;
+    // The first one even at the very end, the later ones only before it (the next round starts there)
+    const double more = std::ceil((static_cast<double>(duration) - 1e-5 - static_cast<double>(burst.at)) / static_cast<double>(burst.every)) - 1.0;
+    const auto count = static_cast<uint32_t>(std::clamp(more, 0.0, 4.0e9)) + 1u;
+    return burst.times ? std::min(count, burst.times) : count;
+}
+
+RateSlices::RateSlices(float duration) : m_round(std::max(static_cast<double>(duration), 0.01)) {
+    width = m_round / std::ceil(m_round / std::max(m_round / 256.0, 0.001) - 1e-9);
+}
+
+float RateSlices::factor(const Curve& curve, double seconds, float mix) const {
+    const double slice = std::floor((seconds + 1e-9) / width);
+    return std::max(sample(curve, static_cast<float>(std::min((slice + 0.5) * width / m_round, 1.0)), mix), 0.0f);
+}
+
+float rateMean(const Emitter& emitter) {
+    float sum = 0.0f;
+    for (int i = 0; i < 64; ++i) sum += std::max(sample(emitter.rateOverTime, (static_cast<float>(i) + 0.5f) / 64.0f, 0.5f), 0.0f);
+    return sum / 64.0f;
 }
 
 int sourceOf(const Effect& effect, size_t emitter) {

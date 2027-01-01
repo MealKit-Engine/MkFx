@@ -756,8 +756,9 @@ std::string App::effectDetail(const Effect& fx) {
     uint32_t count = 0;
     for (const Emitter& raw : fx.emitters) { // of one round
         const Emitter e = resolved(raw, fx.params);
-        count += e.count + static_cast<uint32_t>(std::clamp(e.rate * e.duration, 0.0f, static_cast<float>(kMaxParticles)));
-        for (const Burst& b : e.bursts) count += b.count;
+        count += e.count + static_cast<uint32_t>(std::clamp(e.rate * e.duration * rateMean(e), 0.0f, static_cast<float>(kMaxParticles)));
+        for (const Burst& b : e.bursts) // with every chance taken
+            count += static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(b.count) * burstFirings(b, e.duration), kMaxParticles));
     }
     const std::string text = trf("%d particles, %.2g s", static_cast<int>(std::min(count, kMaxParticles)), static_cast<double>(playLength(fx)));
     return fx.emitters.size() == 1 ? text : trf("%d emitters", static_cast<int>(fx.emitters.size())) + ", " + text;
