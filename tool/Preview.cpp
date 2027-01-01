@@ -253,7 +253,7 @@ bool App::drawGame(ImDrawList& draw, ImVec2 a, ImVec2 size, const View& view) {
     s.overdraw = m_overdraw, s.grid = m_grid, s.ground = -m_height;
     if (!m_picture || !(now == m_pictureOf) || !m_reacting.idle() || m_time - m_pictureTime >= kStillEvery) {
         const bool other = !m_picture || now.width != m_pictureOf.width || now.height != m_pictureOf.height;
-        if (!m_view.draw(m_sim, view, now.width, now.height, s, m_reacting.frame(kTarget), m_pixels)) {
+        if (!m_view.draw(m_sim, view, now.width, now.height, s, m_reacting.frame(cameraTarget()), m_pixels)) {
             if (++m_viewFailed < 30) return m_picture != nullptr;
             m_viewWhy = tr("the graphics card gave no pictures");
             m_view.shutdown();
@@ -479,12 +479,27 @@ void App::drawPreview(double dt) {
         return;
     }
     const ImVec2 b(a.x + size.x, a.y + size.y);
-    ImGui::InvisibleButton("##viewport", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    ImGui::InvisibleButton("##viewport", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
     const bool hovered = ImGui::IsItemHovered();
     if (ImGui::IsItemActive() && m_held.what == ViewHandle::None) {
-        const ImVec2 delta = ImGui::GetIO().MouseDelta;
-        m_yaw -= delta.x * 0.008f;
-        m_pitch = std::clamp(m_pitch + delta.y * 0.008f, -1.45f, 1.45f);
+        // Turns the camera; with the middle button or Shift it slides; with Ctrl it takes the effect along
+        const ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 delta = io.MouseDelta;
+        const bool move = io.KeyCtrl && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        if (move || io.KeyShift || ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
+            const View now = makeView(m_yaw, m_pitch, m_distance, a, b, cameraTarget());
+            float depth = m_distance;
+            if (ImVec2 at; move && !now.project(m_place, at, depth)) depth = m_distance;
+            const float x = delta.x * depth / now.focal, y = -delta.y * depth / now.focal;
+            const Vec3 by{now.right.x * x + now.up.x * y, now.right.y * x + now.up.y * y, now.right.z * x + now.up.z * y};
+            if (delta.x != 0.0f || delta.y != 0.0f) {
+                if (move) moveEffect(by);
+                else m_pan = {m_pan.x - by.x, m_pan.y - by.y, m_pan.z - by.z};
+            }
+        } else {
+            m_yaw -= delta.x * 0.008f;
+            m_pitch = std::clamp(m_pitch + delta.y * 0.008f, -1.45f, 1.45f);
+        }
     }
     if (ImGui::IsItemHovered()) {
         const float wheel = ImGui::GetIO().MouseWheel;
@@ -493,7 +508,7 @@ void App::drawPreview(double dt) {
     ImDrawList* draw = ImGui::GetWindowDrawList();
     draw->PushClipRect(a, b, true);
     const ImU32 backgroundColor[] = {IM_COL32(18, 20, 26, 255), IM_COL32(92, 96, 104, 255), IM_COL32(214, 218, 224, 255)};
-    const View view = makeView(m_yaw, m_pitch, m_distance, a, b);
+    const View view = makeView(m_yaw, m_pitch, m_distance, a, b, cameraTarget());
     if (d) showInPreview(previewed(*d));
     m_sound.update(dt, view.eye, view.forward);
     const bool game = drawGame(*draw, a, size, view);
@@ -534,8 +549,43 @@ void App::drawPreview(double dt) {
     if (game && m_overdraw) drawLegend(*draw, ImVec2(a.x + pad, b.y - pad - ImGui::GetTextLineHeight() * 2.0f - 4.0f * form::dpi()));
     if (game && !m_view.problem().empty())
         draw->AddText(nullptr, 0.0f, ImVec2(a.x + pad, a.y + pad + ImGui::GetTextLineHeightWithSpacing()), ImGui::GetColorU32(mkkit::warning()), m_view.problem().c_str(), nullptr, size.x - 2.0f * pad);
+    if (hovered && d && !(game && m_overdraw)) { // how to get around, while the mouse is there
+        const char* help = tr("Drag: turn. Middle button or Shift drag: slide. Ctrl drag: move the effect. F: frame. Home: reset.");
+        draw->AddText(nullptr, 0.0f, ImVec2(a.x + pad, b.y - pad - ImGui::GetTextLineHeight()), textColor, help, nullptr, size.x - 2.0f * pad);
+    }
     draw->PopClipRect();
     ImGui::End();
+}
+
+void App::frameSelected() {
+    const Doc* d = current();
+    if (!d || m_emitter >= static_cast<int>(d->fx.emitters.size())) return;
+    const Emitter& e = d->fx.emitters[static_cast<size_t>(m_emitter)];
+    // Where its particles get to, played by itself
+    Effect alone;
+    alone.params = d->fx.params;
+    alone.emitters = {e};
+    alone.emitters[0].from.clear();
+    alone.emitters[0].count = std::min(e.count, 256u);
+    Simulation sim;
+    prepare(sim);
+    const Vec3 origin{m_place.x + e.offset.x, m_place.y + e.offset.y, m_place.z + e.offset.z};
+    sim.play(sim.add(alone), m_place, {}, m_strength);
+    float lo[3] = {origin.x, origin.y, origin.z}, hi[3] = {origin.x, origin.y, origin.z};
+    std::vector<Drawn> drawn;
+    for (int i = 0; i < 40; ++i) {
+        sim.step(std::clamp(playLength(alone), 0.4f, 3.0f) / 40.0f);
+        drawn.clear();
+        sim.draw(drawn);
+        for (const Drawn& p : drawn) {
+            const float at[3] = {p.position.x, p.position.y, p.position.z};
+            for (int k = 0; k < 3; ++k) lo[k] = std::min(lo[k], at[k] - p.size * 0.5f), hi[k] = std::max(hi[k], at[k] + p.size * 0.5f);
+        }
+    }
+    const Vec3 center{(lo[0] + hi[0]) * 0.5f, (lo[1] + hi[1]) * 0.5f, (lo[2] + hi[2]) * 0.5f};
+    const float radius = std::max(0.5f * std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2])), 0.3f);
+    m_pan = {center.x - kTarget.x, center.y - kTarget.y, center.z - kTarget.z};
+    m_distance = std::clamp(radius / std::sin(kFov * 0.5f), 0.5f, 60.0f);
 }
 
 } // namespace mkfx::tool

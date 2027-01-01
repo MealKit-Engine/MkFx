@@ -67,6 +67,8 @@ private:
     void drawMenu();
     void drawList();
     void drawPreview(double dt); // Preview.cpp
+    void frameSelected();         // the camera on the selected emitter
+    void moveEffect(Vec3 by);
     void drawInspector(); // Inspector.cpp
     bool drawEffectFields(Doc& doc);
     bool drawParams(Effect& fx);
@@ -266,6 +268,9 @@ private:
     Sound m_sound;
     std::string m_soundError; // told already
     float m_yaw = 0.6f, m_pitch = 0.35f, m_distance = 6.0f;
+    Vec3 m_pan; // what the camera looks at, from kTarget
+    Vec3 m_at;  // where the effect was dragged to
+    Vec3 cameraTarget() const { return {kTarget.x + m_pan.x, kTarget.y + m_pan.y, kTarget.z + m_pan.z}; }
     // Pictures of the effects by name, simulated again when the effect changes
     struct Thumb {
         Effect fx;

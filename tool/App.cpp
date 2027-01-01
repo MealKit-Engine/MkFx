@@ -172,7 +172,10 @@ void App::buildCommands() {
              m_yaw = 0.6f;
              m_pitch = 0.35f;
              m_distance = 6.0f;
+             m_pan = {};
+             moveEffect({-m_at.x, -m_at.y, -m_at.z});
          }},
+        {.name = trn("Frame selected"), .chord = ImGuiKey_F, .enabled = [this] { return current() && !current()->fx.emitters.empty(); }, .run = [this] { frameSelected(); }},
         {.name = trn("Effects"), .run = [this] { m_shell.dock.show("Effects"); }, .section = trn("View")},
         {.name = trn("Assets"), .run = [this] { m_shell.dock.show("Assets"); }},
         {.name = trn("Preview"), .run = [this] { m_shell.dock.show("Preview"); }},
@@ -672,6 +675,7 @@ void App::drawMenu() {
         c.menuItem("Guides", m_guides);
         c.menuItem("Grid", m_grid);
         c.menuItem("Overdraw", m_overdraw);
+        c.menuItem("Frame selected");
         c.menuItem("Reset camera");
         ImGui::EndMenu();
     }

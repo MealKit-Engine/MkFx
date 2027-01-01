@@ -73,12 +73,19 @@ void App::showInPreview(const Effect& fx) {
 
 Vec3 App::motionAt(double time) const {
     const float way = static_cast<float>(time) * m_motionSpeed;
-    if (m_motion == Motion::Circle) return {std::sin(way / kMotionRadius) * kMotionRadius, 0.0f, std::cos(way / kMotionRadius) * kMotionRadius};
+    if (m_motion == Motion::Circle) return {m_at.x + std::sin(way / kMotionRadius) * kMotionRadius, m_at.y, m_at.z + std::cos(way / kMotionRadius) * kMotionRadius};
     if (m_motion == Motion::Line) { // there and back, over 4 m
         const float at = std::fmod(way, 8.0f);
-        return {at < 4.0f ? at - 2.0f : 6.0f - at, 0.0f, 0.0f};
+        return {m_at.x + (at < 4.0f ? at - 2.0f : 6.0f - at), m_at.y, m_at.z};
     }
-    return {};
+    return m_at;
+}
+
+void App::moveEffect(Vec3 by) {
+    m_at = {m_at.x + by.x, m_at.y + by.y, m_at.z + by.z};
+    m_place = motionAt(m_motionTime);
+    m_sim.move(m_handle, m_place); // a trail follows as it would in the game
+    m_states.clear();
 }
 
 void App::clearPreview() {

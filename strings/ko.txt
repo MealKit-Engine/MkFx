@@ -563,3 +563,7 @@ Start from a common curve, as high as this one is = 지금 곡선의 크기 그�
 Larger = 크게
 Smaller = 작게
 50% of life = 수명의 50%
+
+# Preview camera
+Frame selected = 선택한 이미터에 맞추기
+Drag: turn. Middle button or Shift drag: slide. Ctrl drag: move the effect. F: frame. Home: reset. = 끌기: 돌리기. 가운데 버튼이나 Shift 끌기: 옮기기. Ctrl 끌기: 이펙트 옮기기. F: 맞추기. Home: 처음으로.
