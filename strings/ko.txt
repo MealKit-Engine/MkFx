@@ -567,3 +567,5 @@ Smaller = 작게
 # Preview camera
 Frame selected = 선택한 이미터에 맞추기
 Drag: turn. Middle button or Shift drag: slide. Ctrl drag: move the effect. F: frame. Home: reset. = 끌기: 돌리기. 가운데 버튼이나 Shift 끌기: 옮기기. Ctrl 끌기: 이펙트 옮기기. F: 맞추기. Home: 처음으로.
+Simple preview = 간단한 미리보기
+Not as the game draws it: soft discs and flat pictures, without its lighting, distortion or shaders. = 게임이 그리는 모습과 달라요. 부드러운 원과 평평한 그림만 보이고, 조명, 왜곡, 셰이더는 없어요.

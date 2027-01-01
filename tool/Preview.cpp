@@ -547,6 +547,17 @@ void App::drawPreview(double dt) {
     }
     if (m_countShown && m_counts.size() > 1) drawCounts(*draw, ImVec2(b.x - pad, b.y - pad));
     if (game && m_overdraw) drawLegend(*draw, ImVec2(a.x + pad, b.y - pad - ImGui::GetTextLineHeight() * 2.0f - 4.0f * form::dpi()));
+    // Says so in the view itself when this isn't the game's picture, and why
+    if (!game && d && (m_simple || !m_view.ready())) {
+        const std::string text = m_simple || m_viewWhy.empty() ? std::string(tr("Simple preview")) : trf("A simple preview: %s", tr(m_viewWhy.c_str()));
+        const float dpi = form::dpi(), wrap = std::max(size.x * 0.6f, 120.0f * dpi);
+        const ImVec2 ts = ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap), inside(8.0f * dpi, 4.0f * dpi);
+        const ImVec2 from(b.x - pad - ts.x - 2.0f * inside.x, a.y + pad), to(b.x - pad, a.y + pad + ts.y + 2.0f * inside.y);
+        draw->AddRectFilled(from, to, IM_COL32(0, 0, 0, 190), ImGui::GetStyle().FrameRounding);
+        draw->AddText(nullptr, 0.0f, ImVec2(from.x + inside.x, from.y + inside.y), ImGui::GetColorU32(mkkit::warning()), text.c_str(), nullptr, wrap);
+        if (hovered && ImGui::IsMouseHoveringRect(from, to))
+            ImGui::SetTooltip("%s", tr("Not as the game draws it: soft discs and flat pictures, without its lighting, distortion or shaders."));
+    }
     if (game && !m_view.problem().empty())
         draw->AddText(nullptr, 0.0f, ImVec2(a.x + pad, a.y + pad + ImGui::GetTextLineHeightWithSpacing()), ImGui::GetColorU32(mkkit::warning()), m_view.problem().c_str(), nullptr, size.x - 2.0f * pad);
     if (hovered && d && !(game && m_overdraw)) { // how to get around, while the mouse is there
