@@ -94,7 +94,7 @@ void App::buildCommands() {
     const auto has = [this] { return current() != nullptr; };
     const auto open = [this] { return !m_project.empty(); };
     using namespace mkkit::keys;
-    m_shell.help = {.page = "manual/sound.html", .section = "mkfx", .panels = {}, .about = "MkFx " MKFX_VERSION};
+    m_shell.help = {.page = "manual/effects.html", .section = {}, .panels = {}, .about = "MkFx " MKFX_VERSION};
     m_shell.setup(&tr, m_userDir, iconFont, {
         {.name = trn("Open project folder"), .chord = kOpen,
          .run = [this] { browse(); },
@@ -498,8 +498,11 @@ void App::noteEdit(bool changed, std::vector<Doc>&& before) {
 void App::copyEmitter() {
     const Doc* d = current();
     if (!d || m_emitter >= static_cast<int>(d->fx.emitters.size())) return;
-    ImGui::SetClipboardText(copyEmitters(d->fx, {static_cast<size_t>(m_emitter)}).c_str());
-    m_notices.add(trf("Copied %s: paste it into any effect", d->fx.emitters[static_cast<size_t>(m_emitter)].name.c_str()));
+    const std::vector<size_t> picked = selectedEmitters(d->fx);
+    ImGui::SetClipboardText(copyEmitters(d->fx, picked).c_str());
+    std::string names;
+    for (const size_t i : picked) names += (names.empty() ? "" : ", ") + d->fx.emitters[i].name;
+    m_notices.add(trf("Copied %s: paste it into any effect", names.c_str()));
 }
 
 void App::pasteEmitter() {

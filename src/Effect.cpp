@@ -43,6 +43,7 @@ namespace {
 
 #define MKFX_FIELD(key, kind, label, tip, group, lo, hi, log) {#key, Kind::kind, label, tip, group, lo, hi, log, offsetof(Emitter, key), {}}
 #define MKFX_CHOICE(key, label, tip, group, ...) {#key, Kind::Choice, label, tip, group, 0, 0, false, offsetof(Emitter, key), {__VA_ARGS__}}
+#define MKFX_CHOICE_AS(key, label, tip, group, showIf, showAs, ...) {#key, Kind::Choice, label, tip, group, 0, 0, false, offsetof(Emitter, key), {__VA_ARGS__}, showIf, showAs}
 #define MKFX_CHOICE_IF(key, label, tip, group, showIf, ...) {#key, Kind::Choice, label, tip, group, 0, 0, false, offsetof(Emitter, key), {__VA_ARGS__}, showIf}
 #define MKFX_FIELD_IF(key, kind, label, tip, group, lo, hi, log, ...) {#key, Kind::kind, label, tip, group, lo, hi, log, offsetof(Emitter, key), {}, __VA_ARGS__}
 
@@ -114,6 +115,9 @@ bool parseUInt(std::string_view text, uint32_t& out) {
 bool parseBursts(std::string_view text, std::vector<Burst>& out);
 std::string burstsText(const std::vector<Burst>& bursts);
 
+bool parseColliders(std::string_view text, std::vector<Collider>& out);
+std::string collidersText(const std::vector<Collider>& colliders);
+
 bool parseOne(std::string_view text, float& out) { return parseFloats(text, &out, 1); }
 bool parseOne(std::string_view text, Color& out) { return parseColor(text, out); }
 std::string oneText(float v) { return floatText(v); }
@@ -164,6 +168,50 @@ std::string burstsText(const std::vector<Burst>& bursts) {
         out += (out.empty() ? "" : ", ") + floatText(b.at) + " " + std::to_string(b.count);
         if (b.every > 0.0f) out += " every " + floatText(b.every) + (b.times ? " x" + std::to_string(b.times) : std::string());
         if (b.chance != 100.0f) out += " " + floatText(b.chance) + "%";
+    }
+    return out.empty() ? "none" : out;
+}
+
+// "plane <point> <normal> [kill], sphere <middle> <radius> [kill], box <middle> <sides> [kill]", each point, normal and side three numbers;
+// "none": no collider
+bool parseColliders(std::string_view text, std::vector<Collider>& out) {
+    std::vector<Collider> colliders;
+    text = trim(text);
+    for (bool more = text != "none"; more;) {
+        const size_t comma = text.find(',');
+        more = comma != std::string_view::npos;
+        std::string_view one = trim(text.substr(0, comma));
+        if (more) text = text.substr(comma + 1);
+        Collider c;
+        const std::string_view name = nextWord(one);
+        const auto shape = std::find(std::begin(kColliderNames), std::end(kColliderNames), name);
+        if (shape == std::end(kColliderNames)) return false;
+        c.shape = static_cast<Collider::Shape>(shape - std::begin(kColliderNames));
+        const int count = c.shape == Collider::Shape::Sphere ? 4 : 6;
+        float v[6] = {};
+        for (int i = 0; i < count; ++i)
+            if (!parseOne(nextWord(one), v[i]) || !std::isfinite(v[i])) return false;
+        c.at = {v[0], v[1], v[2]};
+        c.size = {v[3], v[4], v[5]};
+        if (c.shape == Collider::Shape::Plane && v[3] == 0.0f && v[4] == 0.0f && v[5] == 0.0f) return false; // no side to stay on
+        if (c.shape != Collider::Shape::Plane && (v[3] < 0.0f || v[4] < 0.0f || v[5] < 0.0f)) return false;
+        std::string_view word = nextWord(one);
+        if (word == "kill") c.kill = true, word = nextWord(one);
+        if (!word.empty() || !one.empty()) return false;
+        colliders.push_back(c);
+    }
+    out = std::move(colliders);
+    return true;
+}
+
+std::string collidersText(const std::vector<Collider>& colliders) {
+    std::string out;
+    for (const Collider& c : colliders) {
+        out += (out.empty() ? "" : ", ") + std::string(kColliderNames[static_cast<size_t>(c.shape)]) + " ";
+        writeFloats(out, &c.at.x, 3);
+        out += " ";
+        writeFloats(out, &c.size.x, c.shape == Collider::Shape::Sphere ? 1 : 3);
+        if (c.kill) out += " kill";
     }
     return out.empty() ? "none" : out;
 }
@@ -249,7 +297,7 @@ constexpr float kNoLimit = std::numeric_limits<float>::infinity();
 constexpr Range kRanges[] = {
     {"count", 0.0f, static_cast<float>(kMaxParticles)}, {"rate", 0.0f, kNoLimit}, {"rateOverTime", 0.0f, kNoLimit}, {"distance", 0.0f, kNoLimit}, {"duration", 0.01f, kNoLimit},
     {"prewarm", 0.0f, kMaxPrewarm}, {"noiseSize", 0.01f, kNoLimit}, {"bounce", 0.0f, 1.0f}, {"friction", 0.0f, 1.0f}, {"hitLoss", 0.0f, 1.0f}, {"delay", 0.0f, kNoLimit}, {"lifetime", 0.01f, kNoLimit}, {"lifetimeRandom", 0.0f, 1.0f},
-    {"radius", 0.0f, kNoLimit}, {"arc", 0.0f, 360.0f}, {"shell", 0.0f, 1.0f}, {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"size", 0.0f, kNoLimit}, {"softness", 0.0f, 1.0f},
+    {"radius", 0.0f, kNoLimit}, {"arc", 0.0f, 360.0f}, {"shell", 0.0f, 1.0f}, {"spread", 0.0f, 1.0f}, {"speedRandom", 0.0f, 1.0f}, {"size", 0.0f, kNoLimit}, {"aspect", 0.0f, kNoLimit}, {"softness", 0.0f, 1.0f},
     {"speedRange", 0.001f, kNoLimit}, {"sizeBySpeed", 0.0f, kNoLimit},
     {"softDepth", 0.0f, 65.5f}, {"stretch", 0.0f, kNoLimit}, {"beamNoise", 0.0f, kNoLimit}, {"beamParts", 1.0f, 64.0f}, {"columns", 1.0f, 64.0f}, {"rows", 1.0f, 64.0f},
     {"fps", 0.0f, kNoLimit}, {"pictureLength", 0.0f, kNoLimit}, {"distortRing", 0.0f, 1.0f}, {"distortWobble", 0.0f, 1.0f}, {"light", 0.0f, kNoLimit}, {"lightRange", 0.0f, kNoLimit},
@@ -292,6 +340,7 @@ std::string rangeProblem(const Emitter& emitter, const Field& field, std::string
     case Kind::Gradient:
     case Kind::Text:
     case Kind::Bursts:
+    case Kind::Colliders:
     case Kind::Choice: return {};
     }
     return rangeProblem(field.key, text, values, field.kind == Kind::UInt);
@@ -435,6 +484,7 @@ const std::vector<Field>& fields() {
         MKFX_FIELD_IF(bounce, Float, "Bounce", "Speed left after a hit (0 to 1)", "Motion", 0, 1, false, "collide"),
         MKFX_FIELD_IF(friction, Float, "Friction", "Speed along the surface lost at a hit (0 to 1)", "Motion", 0, 1, false, "collide"),
         MKFX_FIELD_IF(hitLoss, Float, "Life lost at a hit", "Share of its lifetime a particle loses at a hit (1: it is gone)", "Motion", 0, 1, false, "collide"),
+        MKFX_FIELD(colliders, Colliders, "Colliders", "Planes, spheres and boxes in the way, from the effect's place: particles bounce off them, or are gone where they touch one", "Motion", 0, 0, false),
         MKFX_CHOICE(draw, "Draw as", "Sprite: faces the camera. Stretched: along its way. Ribbon: a band through the particles in the order they were born. Beam: a line to a point. Mesh: a model. Distortion: bends the picture behind it", "Look", "sprite", "stretched", "ribbon", "beam", "mesh", "distortion"),
         MKFX_CHOICE_IF(facing, "Facing", "Camera: it turns to the viewer. Flat: it lies across the main direction, on the ground for one that points up", "Look", nullptr, "camera", "flat"),
         MKFX_FIELD_IF(stretch, Float, "Stretch", "As long as the way of this time (s)", "Look", 0, 0.3f, false, "draw", "stretched"),
@@ -442,6 +492,8 @@ const std::vector<Field>& fields() {
         MKFX_FIELD_IF(beamNoise, Float, "Beam jitter", "How far the beam strays from its line (m)", "Look", 0, 1, false, "draw", "beam"),
         MKFX_FIELD_IF(beamParts, UInt, "Beam parts", "Pieces of the beam: more follow the jitter closer", "Look", 1, 64, false, "draw", "beam"),
         MKFX_FIELD_IF(model, Text, "Model", "The model each particle is (a file under assets). Size 1 is as big as it is", "Look", 0, 0, false, "draw", "mesh"),
+        MKFX_CHOICE_AS(orient, "Orientation", "Tumbling: each turns about an axis of its own. Fixed: as the angle below says. Along its way: the model's up points where it moves", "Look", "draw", "mesh", "tumble", "fixed", "velocity"),
+        MKFX_FIELD_IF(meshAngle, Vec3, "Model angle", "Degrees the model is turned by about X, then Y, then Z", "Look", -180, 180, false, "draw", "mesh"),
         MKFX_FIELD_IF(distort, Float, "Bend", "How far it bends the picture (share of the screen's height, below 0: inward)", "Look", -0.1f, 0.1f, false, "draw", "distortion"),
         MKFX_FIELD_IF(distortRing, Float, "Ring", "0: the whole disc, else a ring this share of its radius wide", "Look", 0, 1, false, "draw", "distortion"),
         MKFX_FIELD_IF(distortWobble, Float, "Wobble", "Ripples instead of an even push, like hot air (0 to 1)", "Look", 0, 1, false, "draw", "distortion"),
@@ -455,6 +507,7 @@ const std::vector<Field>& fields() {
         MKFX_CHOICE(lit, "Lit", "Lit by the sun, the sky and point lights, like smoke; no: it shines by itself", "Look", "no", "yes"),
         MKFX_FIELD(shader, Text, "Shader", "A shader of the project: assets/shaders/<name>.particle.hlsl", "Look", 0, 0, false),
         MKFX_FIELD(size, Curve, "Size", "Size (m)", "Look", 0, 3, false),
+        MKFX_FIELD_IF(aspect, Curve, "Height", "A sprite's height: its size (the width) times this. 1: as high as wide", "Look", 0, 4, false, "draw", "sprite"),
         MKFX_FIELD(color, Gradient, "Color", "Color and opacity", "Look", 0, 1, false),
         MKFX_FIELD(softness, Float, "Softness", "Edge softness (0 to 1)", "Look", 0, 1, false),
         MKFX_FIELD(softDepth, Float, "Soft depth", "Soft depth fade (m, 0: hard where it meets a surface)", "Look", 0, 2, false),
@@ -480,6 +533,8 @@ const Field* findField(std::string_view key) {
 
 bool shown(const Emitter& emitter, const Field& field) {
     if (!field.showIf) return true;
+    // Bounce, friction and the life lost are the colliders' too
+    if (!emitter.colliders.empty() && std::string_view(field.showIf) == "collide" && std::string_view(field.key) != "floor") return true;
     static const Emitter defaults;
     const Field* by = findField(field.showIf);
     const std::string value = formatValue(emitter, *by);
@@ -547,6 +602,8 @@ const char* gpuProblem(const Effect& effect, size_t emitter) {
     if (e.light > 0.0f) return "its particles give light";
     if (e.sort == Sort::Distance) return "it is sorted by distance";
     if (e.facing == Facing::Flat && e.draw == Draw::Sprite) return "its particles lie flat";
+    if (e.draw == Draw::Sprite && hasHeight(e)) return "its sprites have a height of their own";
+    if (!e.colliders.empty()) return "it has colliders";
     const Emitter plain;
     if (e.angle != 0.0f && e.upright == YesNo::Yes) return "it has a start angle";
     if (!(e.sizeBySpeed == plain.sizeBySpeed) || !(e.colorBySpeed == plain.colorBySpeed)) return "it changes size or color by speed";
@@ -555,8 +612,10 @@ const char* gpuProblem(const Effect& effect, size_t emitter) {
     return nullptr;
 }
 
+bool hasHeight(const Emitter& e) { return !e.aspect.keys.empty() && !(e.aspect.constant() && e.aspect.keys[0].value == 1.0f); }
+
 bool hasLook(const Emitter& e) {
-    return e.draw != Draw::Sprite || e.facing == Facing::Flat || !e.texture.empty() || e.lit == YesNo::Yes || !e.shader.empty() || e.blend == Blend::Multiply;
+    return e.draw != Draw::Sprite || hasHeight(e) || e.facing == Facing::Flat || !e.texture.empty() || e.lit == YesNo::Yes || !e.shader.empty() || e.blend == Blend::Multiply;
 }
 
 std::vector<UsedFile> usedFiles(const Effect& effect) {
@@ -659,6 +718,7 @@ Emitter resolved(const Emitter& emitter, const std::vector<Param>& params) {
         case Kind::Vec3:
         case Kind::Text:
         case Kind::Bursts:
+        case Kind::Colliders:
         case Kind::Choice: break;
         }
     }
@@ -676,6 +736,7 @@ std::string formatValue(const Emitter& emitter, const Field& field) {
     case Kind::Gradient: out = trackText(*static_cast<const Gradient*>(p)); break;
     case Kind::Text: out = static_cast<const std::string*>(p)->empty() ? "none" : *static_cast<const std::string*>(p); break;
     case Kind::Bursts: out = burstsText(*static_cast<const std::vector<Burst>*>(p)); break;
+    case Kind::Colliders: out = collidersText(*static_cast<const std::vector<Collider>*>(p)); break;
     case Kind::Choice: out = field.choices[std::min<size_t>(*static_cast<const uint32_t*>(p), field.choices.size() - 1)]; break;
     }
     if (const std::string* param = boundParam(emitter, field.key)) out += " * " + *param;
@@ -708,6 +769,7 @@ bool parseValue(Emitter& emitter, const Field& field, std::string_view text) {
     case Kind::Curve: ok = parseTrack(value, *static_cast<Curve*>(p)); break;
     case Kind::Gradient: ok = parseTrack(value, *static_cast<Gradient*>(p)); break;
     case Kind::Bursts: ok = parseBursts(value, *static_cast<std::vector<Burst>*>(p)); break;
+    case Kind::Colliders: ok = parseColliders(value, *static_cast<std::vector<Collider>*>(p)); break;
     case Kind::Text: break; // above
     case Kind::Choice:
         for (size_t i = 0; i < field.choices.size(); ++i)
@@ -980,7 +1042,8 @@ bool parseAt(std::string_view text, Effect& effect, std::vector<Problem>* proble
         if (!e.from.empty() && (!e.bursts.empty() || e.distance > 0.0f || e.loop == Loop::Yes || e.prewarm > 0.0f))
             outOfRange->push_back({lineOf[i], "emitter " + e.name + " is played by another: bursts, distance, loop and prewarm do nothing"});
         if (!e.from.empty() && e.rate > 0.0f && e.when != When::Birth) outOfRange->push_back({lineOf[i], "emitter " + e.name + ": a rate needs `when birth` (it follows a living particle)"});
-        if (const int source = sourceOf(effect, i); source >= 0 && e.when == When::Collision && effect.emitters[static_cast<size_t>(source)].collide == Collide::None)
+        if (const int source = sourceOf(effect, i); source >= 0 && e.when == When::Collision && effect.emitters[static_cast<size_t>(source)].collide == Collide::None &&
+            effect.emitters[static_cast<size_t>(source)].colliders.empty())
             outOfRange->push_back({lineOf[i], "emitter " + e.name + " waits for a collision, but " + e.from + " doesn't collide"});
     }
     if (effect.emitters.empty()) report(std::max(lineNo, 1), "no emitter: the effect draws nothing");

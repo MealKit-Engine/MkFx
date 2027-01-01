@@ -1321,7 +1321,139 @@ void emissionOverTime() {
     CHECK(sim.particles().size() == 21); // the head and 20
 }
 
+// A sprite's height apart from its width, how a mesh particle is turned, and the shapes in the way
+void heights() {
+    mkfx::Effect fx;
+    mkfx::Emitter& e = fx.emitters[0];
+    e.count = 3, e.speed = 0.0f, e.gravity = 0.0f, e.size = 0.4f, e.radius = 0.0f, e.lifetime = 10.0f, e.lifetimeRandom = 0.0f;
+    CHECK(!mkfx::hasLook(e) && !mkfx::hasHeight(e));
+    e.aspect = 3.0f;
+    CHECK(mkfx::hasLook(e));
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(d.tall && d.look && near(d.size, 0.4f, 1e-4f) && near(d.sizeEnd, 1.2f, 1e-4f));
+    mkfx::Effect back;
+    std::vector<mkfx::Problem> problems, range;
+    CHECK(mkfx::write(fx).find("aspect 3") != std::string::npos && mkfx::parse(mkfx::write(fx), back, &problems, &range) && problems.empty() && range.empty() && back == fx);
+    CHECK(mkfx::parse("@format effect 2\nemitter a\n  aspect -1\n", back, &problems, &range) && !range.empty());
+    e.gpu = mkfx::YesNo::Yes;
+    CHECK(mkfx::gpuProblem(fx, 0));
+    e.gpu = mkfx::YesNo::No, e.draw = mkfx::Draw::Stretched; // only sprites
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(!d.tall);
+}
+
+// Where a turn takes a direction
+mkfx::Vec3 turned(const mkfx::Drawn& d, mkfx::Vec3 v) { return mkfx::rotate(d.turn, v); }
+
+void meshTurns() {
+    mkfx::Effect fx;
+    mkfx::Emitter& e = fx.emitters[0];
+    e.count = 4, e.draw = mkfx::Draw::Mesh, e.model = "rock.glb", e.speed = 2.0f, e.speedRandom = 0.0f, e.gravity = 0.0f, e.drag = 0.0f, e.spread = 0.0f;
+    e.direction = {1.0f, 0.0f, 0.0f};
+    const auto is = [](mkfx::Vec3 a, mkfx::Vec3 b) { return near(a.x, b.x, 1e-3f) && near(a.y, b.y, 1e-3f) && near(a.z, b.z, 1e-3f); };
+    // Along its way: the model's up points where it goes
+    e.orient = mkfx::Orient::Velocity, e.upright = mkfx::YesNo::Yes;
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(is(turned(d, {0, 1, 0}), {1, 0, 0}));
+    e.direction = {0.0f, -1.0f, 0.0f};
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(is(turned(d, {0, 1, 0}), {0, -1, 0}));
+    // Fixed, upright: exactly the model's angle. About x by 90 brings up to z
+    e.orient = mkfx::Orient::Fixed, e.meshAngle = {90.0f, 0.0f, 0.0f};
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(is(turned(d, {0, 1, 0}), {0, 0, 1}));
+    e.meshAngle = {90.0f, 90.0f, 0.0f}; // then about y: z goes to x
+    for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(is(turned(d, {0, 1, 0}), {1, 0, 0}));
+    // Not upright: each is turned about the effect's up by chance, so its up stays up
+    e.upright = mkfx::YesNo::No, e.meshAngle = {};
+    const std::vector<mkfx::Drawn> spun = played(fx, 0.1f, 1);
+    for (const mkfx::Drawn& d : spun) CHECK(is(turned(d, {0, 1, 0}), {0, 1, 0}));
+    CHECK(spun.size() == 4 && !(spun[0].turn == spun[1].turn));
+    mkfx::Effect back;
+    e.meshAngle = {0.0f, 45.0f, 0.0f};
+    CHECK(mkfx::write(fx).find("orient fixed") != std::string::npos && mkfx::parse(mkfx::write(fx), back) && back == fx);
+    // Left as it is: the tumble of before
+    const mkfx::Emitter plain;
+    CHECK(plain.orient == mkfx::Orient::Tumble && plain.meshAngle == mkfx::Vec3{});
+}
+
+void colliders() {
+    mkfx::Effect fx;
+    mkfx::Emitter& e = fx.emitters[0];
+    e.count = 1, e.speed = 4.0f, e.speedRandom = 0.0f, e.gravity = 0.0f, e.drag = 0.0f, e.spread = 0.0f, e.radius = 0.0f, e.direction = {1.0f, 0.0f, 0.0f};
+    e.lifetime = 10.0f, e.lifetimeRandom = 0.0f, e.bounce = 1.0f, e.friction = 0.0f;
+    const auto one = [&](mkfx::Collider::Shape shape, mkfx::Vec3 at, mkfx::Vec3 size, bool kill) { e.colliders = {{shape, at, size, kill}}; };
+    // Without one it is 4 m away after a second; off a wall at 2 m it is back where it started
+    using Shape = mkfx::Collider::Shape;
+    for (const Shape shape : {Shape::Plane, Shape::Sphere, Shape::Box}) {
+        const mkfx::Vec3 at{shape == Shape::Plane ? 2.0f : 2.5f, 0.0f, 0.0f};
+        const mkfx::Vec3 size = shape == Shape::Plane ? mkfx::Vec3{-1, 0, 0} : shape == Shape::Sphere ? mkfx::Vec3{0.5f, 0, 0} : mkfx::Vec3{1, 1, 1};
+        one(shape, at, size, false);
+        const std::vector<mkfx::Drawn> off = played(fx, 1.0f, 60);
+        CHECK(off.size() == 1 && near(off[0].position.x, 0.0f, 0.1f) && near(off[0].position.y, 0.0f, 1e-3f));
+        one(shape, at, size, true);
+        CHECK(played(fx, 0.4f, 24).size() == 1 && played(fx, 0.6f, 36).empty());
+        // A fast one doesn't go through a thin one
+        e.speed = 400.0f;
+        one(shape, at, shape == Shape::Plane ? size : shape == Shape::Sphere ? mkfx::Vec3{0.02f, 0, 0} : mkfx::Vec3{0.02f, 1, 1}, true);
+        CHECK(played(fx, 0.1f, 2).empty());
+        e.speed = 4.0f;
+    }
+    // Born inside: a kill volume takes it at once, a solid one lets it out
+    one(Shape::Box, {0, 0, 0}, {2, 2, 2}, true);
+    CHECK(played(fx, 0.1f, 1).empty());
+    one(Shape::Box, {0, 0, 0}, {2, 2, 2}, false);
+    CHECK(near(played(fx, 1.0f, 60)[0].position.x, 4.0f, 0.01f));
+    // Falling onto a box it comes to rest on top
+    e.direction = {0.0f, -1.0f, 0.0f}, e.speed = 0.0f, e.gravity = 10.0f, e.bounce = 0.0f;
+    one(Shape::Box, {0, -1.0f, 0}, {1, 1, 1}, false);
+    CHECK(near(played(fx, 3.0f, 180)[0].position.y, -0.5f, 0.02f));
+    one(Shape::Sphere, {0, -1.0f, 0}, {0.5f, 0, 0}, false);
+    CHECK(near(played(fx, 3.0f, 180)[0].position.y, -0.5f, 0.02f));
+    // They are from the effect's place and turn with it, for both spaces
+    e.direction = {1.0f, 0.0f, 0.0f}, e.speed = 4.0f, e.gravity = 0.0f;
+    one(Shape::Plane, {2, 0, 0}, {-1, 0, 0}, true);
+    for (const mkfx::Space space : {mkfx::Space::World, mkfx::Space::Local}) {
+        e.space = space;
+        mkfx::Simulation sim;
+        const uint32_t index = sim.add(fx);
+        sim.play(index, {10.0f, 0.0f, 0.0f}, {0.0f, 0.70710678f, 0.0f, 0.70710678f}); // a quarter turn about y: x goes to -z
+        for (int i = 0; i < 24; ++i) sim.step(1.0f / 60.0f);
+        CHECK(sim.particles().size() == 1);
+        for (int i = 0; i < 12; ++i) sim.step(1.0f / 60.0f);
+        CHECK(sim.particles().empty());
+    }
+    e.space = mkfx::Space::World;
+    // The file keeps them, and what is not one is said
+    e.colliders = {{Shape::Plane, {0, -1, 0}, {0, 1, 0}, false}, {Shape::Sphere, {1, 2, 3}, {0.5f, 0, 0}, true}, {Shape::Box, {0, 0, 0}, {1, 2, 3}, false}};
+    const std::string text = mkfx::write(fx);
+    CHECK(text.find("colliders plane 0 -1 0 0 1 0, sphere 1 2 3 0.5 kill, box 0 0 0 1 2 3\n") != std::string::npos);
+    mkfx::Effect back;
+    std::vector<mkfx::Problem> problems;
+    CHECK(mkfx::parse(text, back, &problems) && problems.empty() && back == fx);
+    for (const char* bad : {"plane 0 0 0 0 0 0", "sphere 0 0 0 -1", "box 0 0 0 1 1", "cylinder 0 0 0 1", "sphere 0 0 0 1 dead"}) {
+        problems.clear();
+        CHECK(mkfx::parse("@format effect 2\nemitter a\n  colliders " + std::string(bad) + "\n", back, &problems) && !problems.empty() && back.emitters[0].colliders.empty());
+    }
+    e.gpu = mkfx::YesNo::Yes;
+    CHECK(mkfx::gpuProblem(fx, 0));
+    e.gpu = mkfx::YesNo::No;
+    // Bounce is theirs too; a hit plays what waits for one
+    CHECK(mkfx::shown(e, *mkfx::findField("bounce")) && !mkfx::shown(e, *mkfx::findField("floor")));
+    fx.emitters.resize(2);
+    mkfx::Emitter& first = fx.emitters[0];
+    first.colliders = {{Shape::Plane, {2, 0, 0}, {-1, 0, 0}, true}};
+    mkfx::Emitter& splash = fx.emitters[1];
+    splash.name = "splash", splash.from = "main", splash.when = mkfx::When::Collision, splash.count = 5, splash.speed = 0.0f, splash.lifetime = 10.0f, splash.lifetimeRandom = 0.0f;
+    std::vector<mkfx::Problem> range;
+    CHECK(mkfx::parse(mkfx::write(fx), back, &problems, &range) && range.empty());
+    CHECK(played(fx, 1.0f, 60).size() == 5);
+    // Resize moves and grows them; a plane keeps its direction
+    mkfx::Effect big = fx;
+    big.emitters[0].colliders = {{Shape::Plane, {1, 0, 0}, {0, 1, 0}, false}, {Shape::Sphere, {1, 0, 0}, {0.5f, 0, 0}, false}};
+    mkfx::tool::resize(big, 2.0f);
+    CHECK(big.emitters[0].colliders[0].at.x == 2.0f && big.emitters[0].colliders[0].size.y == 1.0f && big.emitters[0].colliders[1].size.x == 1.0f);
+}
+
 int main() {
+    heights();
+    meshTurns();
+    colliders();
     editNames();
     oldFiles();
     comments();

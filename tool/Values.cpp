@@ -421,6 +421,53 @@ bool burstRows(Emitter& emitter, const Field& field, bool iconFont) {
     return changed;
 }
 
+bool colliderRows(Emitter& emitter, const Field& field, bool iconFont) {
+    std::vector<Collider>& list = *static_cast<std::vector<Collider>*>(at(emitter, field));
+    static constexpr const char* kNames[] = {trn("Plane"), trn("Sphere"), trn("Box")}; // by Collider::Shape
+    bool changed = false;
+    int remove = -1;
+    form::label(tr(field.label), tr(field.tooltip));
+    if (mkkit::iconButton(kIconAdd, tr("Add collider"), {.iconFont = iconFont})) ImGui::OpenPopup("##addcollider");
+    if (ImGui::BeginPopup("##addcollider")) {
+        for (int shape = 0; shape < 3; ++shape) {
+            if (!ImGui::MenuItem(tr(kNames[shape]))) continue;
+            Collider c;
+            c.shape = static_cast<Collider::Shape>(shape);
+            if (c.shape == Collider::Shape::Plane) c.at = {0.0f, -0.5f, 0.0f};
+            else if (c.shape == Collider::Shape::Sphere) c.at = {0.0f, 1.0f, 0.0f}, c.size = {0.5f, 0.0f, 0.0f};
+            else c.at = {0.0f, 1.0f, 0.0f}, c.size = {1.0f, 0.25f, 1.0f};
+            list.push_back(c);
+            changed = true;
+        }
+        ImGui::EndPopup();
+    }
+    for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+        Collider& c = list[static_cast<size_t>(i)];
+        ImGui::PushID(i);
+        const float width = form::label(tr(kNames[static_cast<size_t>(c.shape)]), c.shape == Collider::Shape::Plane ? tr("A point of it, from the effect's place (m)") : tr("Its middle, from the effect's place (m)"));
+        ImGui::SetNextItemWidth(std::max(width - moreWidth(), 1.0f));
+        changed |= ImGui::DragFloat3("##at", &c.at.x, 0.01f, 0.0f, 0.0f, "%.2f");
+        ImGui::SameLine();
+        if (mkkit::iconButton(kIconRemove, tr("Remove collider"), {.iconFont = iconFont})) remove = i;
+        if (c.shape == Collider::Shape::Plane) {
+            form::label("", tr("Toward the side particles stay on"));
+            Vec3 n = c.size;
+            if (ImGui::DragFloat3("##size", &n.x, 0.01f, -1.0f, 1.0f, "%.2f") && (n.x != 0.0f || n.y != 0.0f || n.z != 0.0f)) c.size = n, changed = true;
+        } else if (c.shape == Collider::Shape::Sphere) {
+            form::label("", tr("Radius (m)"));
+            changed |= ImGui::DragFloat("##size", &c.size.x, 0.01f, 0.0f, 1000.0f, "%.2f m", ImGuiSliderFlags_AlwaysClamp);
+        } else {
+            form::label("", tr("Its sides (m)"));
+            changed |= ImGui::DragFloat3("##size", &c.size.x, 0.01f, 0.0f, 1000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        }
+        form::label("", tr("A particle that touches it is gone, instead of bouncing"));
+        changed |= ImGui::Checkbox(tr("Kills"), &c.kill);
+        ImGui::PopID();
+    }
+    if (remove >= 0) list.erase(list.begin() + remove), changed = true;
+    return changed;
+}
+
 bool colorField(const char* id, Color& c) {
     float v[4] = {c.r() / 255.0f, c.g() / 255.0f, c.b() / 255.0f, c.a() / 255.0f};
     if (!mktool::color::edit(id, v, ImGuiColorEditFlags_AlphaBar, false, tr("Outside sRGB: chroma lowered to fit"))) return false;
