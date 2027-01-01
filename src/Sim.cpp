@@ -7,7 +7,7 @@ namespace mkfx {
 namespace {
 
 constexpr float kTwoPi = 6.28318530718f;
-enum Mix : uint32_t { kMixSize = 1, kMixColor, kMixGravity, kMixDrag, kMixSpin, kMixCell, kMixShader, kMixAxis, kMixBeam, kMixSpeed = 40, kMixOrbit, kMixRadial }; // particleMix's `what`
+enum Mix : uint32_t { kMixSize = 1, kMixColor, kMixGravity, kMixDrag, kMixSpin, kMixCell, kMixShader, kMixAxis, kMixBeam, kMixSpeed = 40, kMixOrbit, kMixRadial, kMixRate, kMixChance }; // particleMix's `what`
 
 Vec3 operator-(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -386,25 +386,61 @@ void Simulation::emission(uint32_t index, float dt, bool first) {
             if (count && due(at)) emit(index, i, count, static_cast<float>(to - at), originOf(m_instances[index], along(at)));
         };
         const uint32_t startCount = times(e.count, amount);
+        // Chances and random curves take no numbers from m_rng: each follows from which play, emitter and round it is
+        const uint32_t own = instance.play * 0x9E3779B1u ^ i * 0x85EBCA77u;
         for (double begin = loop ? std::floor(std::max(from, 0.0) / round) * round : 0.0; begin <= to; begin += round) {
             batch(begin, startCount);
-            for (const Burst& burst : e.bursts)
-                if (burst.at <= e.duration) batch(begin + static_cast<double>(burst.at), times(burst.count, amount));
+            const auto turn = static_cast<uint32_t>(static_cast<uint64_t>(std::llround(begin / round)));
+            for (size_t b = 0; b < e.bursts.size(); ++b) {
+                const Burst& burst = e.bursts[b];
+                if (!(burst.at <= e.duration)) continue;
+                const uint32_t count = times(burst.count, amount);
+                if (burst.every <= 0.0f && burst.chance >= 100.0f) {
+                    batch(begin + static_cast<double>(burst.at), count);
+                    continue;
+                }
+                const double first = begin + static_cast<double>(burst.at), every = static_cast<double>(burst.every);
+                uint32_t k = every > 0.0 && from > first ? static_cast<uint32_t>(std::min((from - first) / every, 4.0e9)) : 0u;
+                for (const uint32_t firings = burstFirings(burst, e.duration); k < firings; ++k) {
+                    const double at = first + static_cast<double>(k) * every;
+                    if (at > to) break;
+                    const uint32_t key = own ^ static_cast<uint32_t>(b) * 0xC2B2AE3Du ^ turn * 0x27D4EB2Fu ^ k * 0x165667B1u;
+                    if (burst.chance >= 100.0f || particleMix(key, kMixChance) * 100.0f < burst.chance) batch(at, count);
+                }
+            }
             if (!loop) break;
         }
         const double t0 = std::max(from, 0.0), t1 = std::min(to, end);
         if (t1 <= t0) continue;
         if (e.rate > 0.0f) {
             const double perSecond = static_cast<double>(e.rate) * static_cast<double>(amount);
-            double& debt = m_instances[index].rateDebt[i];
-            const double begin = debt;
-            debt += perSecond * (t1 - t0);
-            const uint32_t count = static_cast<uint32_t>(std::min(debt + 1e-4, static_cast<double>(kMaxParticles)));
-            debt = std::max(debt - count, 0.0);
-            if (debt > 1.0) debt = 0.0; // more than ever fit
-            for (uint32_t k = 0; k < count; ++k) {
-                const double at = std::min(t0 + (static_cast<double>(k) + 1.0 - begin) / perSecond, t1);
-                emit(index, i, 1, static_cast<float>(to - at), originOf(m_instances[index], along(at)));
+            // At one rate from a to b
+            const auto run = [&](double a, double b, double rate) {
+                double& debt = m_instances[index].rateDebt[i];
+                const double begin = debt;
+                debt += rate * (b - a);
+                const uint32_t count = static_cast<uint32_t>(std::min(debt + 1e-4, static_cast<double>(kMaxParticles)));
+                debt = std::max(debt - count, 0.0);
+                if (debt > 1.0) debt = 0.0; // more than ever fit
+                for (uint32_t k = 0; k < count; ++k) {
+                    const double at = std::min(a + (static_cast<double>(k) + 1.0 - begin) / rate, b);
+                    emit(index, i, 1, static_cast<float>(to - at), originOf(m_instances[index], along(at)));
+                }
+            };
+            if (e.rateOverTime == Curve{1.0f}) {
+                run(t0, t1, perSecond);
+            } else {
+                const RateSlices slices(e.duration);
+                for (double a = t0; a < t1;) {
+                    const double begin = loop ? std::floor((a + 1e-9) / round) * round : 0.0;
+                    const double in = std::max(a - begin, 0.0);
+                    const double b = std::min(begin + (std::floor((in + 1e-9) / slices.width) + 1.0) * slices.width, t1);
+                    const uint32_t turn = static_cast<uint32_t>(static_cast<uint64_t>(std::llround(begin / round)));
+                    const float mix = e.rateOverTime.random() ? particleMix(own ^ turn * 0x27D4EB2Fu, kMixRate) : 0.0f;
+                    const double rate = perSecond * static_cast<double>(slices.factor(e.rateOverTime, in, mix));
+                    if (rate > 0.0 && b > a) run(a, b, rate);
+                    a = b > a ? b : a + 1e-6;
+                }
             }
         }
         const float moved = length(m_instances[index].position - m_instances[index].before);
@@ -608,10 +644,33 @@ void Simulation::playBirths(const Particle& p, float before) {
         const double from = std::max(static_cast<double>(before) - static_cast<double>(e.delay), 0.0);
         const double to = std::min(static_cast<double>(std::min(p.age, p.lifetime)) - static_cast<double>(e.delay), static_cast<double>(e.duration));
         if (to <= from || perSecond <= 0.0) continue;
-        const double first = std::floor(from * perSecond + 1e-4), last = std::floor(to * perSecond + 1e-4);
+        // With a curve the particles come where its integral reaches a whole number
+        const bool curved = !(e.rateOverTime == Curve{1.0f});
+        const RateSlices slices(e.duration);
+        const float mix = curved && e.rateOverTime.random() ? particleMix(p.id * 0x9E3779B1u ^ child, kMixRate) : 0.0f;
+        const auto rateAt = [&](double t) { return perSecond * static_cast<double>(slices.factor(e.rateOverTime, t, mix)); };
+        const auto sliceEnd = [&](double t) { return (std::floor((t + 1e-9) / slices.width) + 1.0) * slices.width; };
+        const auto born = [&](double until) {
+            if (!curved) return until * perSecond;
+            double sum = 0.0;
+            for (double a = 0.0; a < until - 1e-9; a = sliceEnd(a)) sum += rateAt(a) * (std::min(sliceEnd(a), until) - a);
+            return sum;
+        };
+        const double bornFrom = born(from), bornTo = born(to);
+        const double first = std::floor(bornFrom + 1e-4), last = std::floor(bornTo + 1e-4);
         const Vec3 at = worldPosition(p), v = worldVelocity(p);
+        double a = from, sum = bornFrom; // the curve walked to here
         for (double k = first + 1.0; k <= last && k - first <= 256.0; k += 1.0) {
-            const float late = static_cast<float>(std::max(to - k / perSecond, 0.0));
+            double when = k / perSecond;
+            if (curved) {
+                while (a < to && sum + rateAt(a) * (std::min(sliceEnd(a), to) - a) < k - 1e-4) {
+                    sum += rateAt(a) * (std::min(sliceEnd(a), to) - a);
+                    a = sliceEnd(a);
+                }
+                const double rate = rateAt(a);
+                when = rate > 0.0 ? std::min(a + (k - sum) / rate, to) : a;
+            }
+            const float late = static_cast<float>(std::max(to - when, 0.0));
             m_events.push_back({p.instance, child, {at - v * late, instance.rotation, v}, -late, 1, p.id});
             ++instance.alive;
         }

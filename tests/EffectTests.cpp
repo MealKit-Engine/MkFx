@@ -1251,6 +1251,76 @@ void flatParticles() {
     for (const mkfx::Drawn& d : played(fx, 0.1f, 1)) CHECK(!d.flat);
 }
 
+// A rate curve and bursts that repeat or come by chance
+void emissionOverTime() {
+    const std::string still = "  lifetime 10\n  lifetimeRandom 0\n  speed 0\n  gravity 0\n  drag 0\n  radius 0\n  count 0\n";
+    for (const int fps : {13, 60, 240}) {
+        const float dt = 1.0f / static_cast<float>(fps);
+        const auto after = [&](const std::string& body, float seconds, bool hold = false) {
+            mkfx::Simulation sim;
+            const uint32_t fx = sim.add(effectOf("emitter a\n" + still + body));
+            if (hold) sim.play(fx, {});
+            else sim.spawn(fx, {});
+            for (int i = 0; i < static_cast<int>(std::lround(seconds / dt)); ++i) sim.step(dt);
+            return static_cast<int>(sim.particles().size());
+        };
+        CHECK(after("  rate 40\n  rateOverTime 0 1 hold, 0.5 0\n", 2.0f) == 20);
+        CHECK(std::abs(after("  rate 40\n  rateOverTime 0 1, 0.5 0\n", 2.0f) - 10) <= 1);
+        CHECK(std::abs(after("  rate 40\n  rateOverTime 0 0, 1 1\n", 2.0f) - 20) <= 1); // half of 40 in all
+        CHECK(after("  rate 40\n  rateOverTime 0.5\n", 2.0f) == 20);
+        CHECK(after("  rate 40\n  rateOverTime 0\n", 2.0f) == 0);
+        CHECK(after("  bursts 0.1 2 every 0.25\n", 2.0f) == 8);      // 0.1, 0.35, 0.6, 0.85
+        CHECK(after("  bursts 0 2 every 0.25\n", 2.0f) == 8);        // not one at the very end
+        CHECK(after("  bursts 0.1 2 every 0.25 x3\n", 2.0f) == 6);
+        CHECK(after("  bursts 0 1 every 0.5\n  loop yes\n", 2.2f, true) == 5); // 0, .5, 1, 1.5, 2
+        CHECK(after("  bursts 0.5 3 0%\n", 2.0f) == 0);
+        CHECK(after("  bursts 0.5 3 100%\n", 2.0f) == 3);
+    }
+    // By chance: about that share, and the same again in another simulation at another frame rate
+    const auto many = [](float dt) {
+        mkfx::Simulation sim;
+        sim.play(sim.add(effectOf("emitter a\n  count 0\n  lifetime 100\n  lifetimeRandom 0\n  loop yes\n  duration 10\n  bursts 0 1 every 0.1 25%\n")), {});
+        for (int i = 0; i < static_cast<int>(std::lround(95.0f / dt)); ++i) sim.step(dt);
+        return static_cast<int>(sim.particles().size());
+    };
+    const int quarter = many(1.0f / 60.0f);
+    CHECK(quarter > 180 && quarter < 300 && std::abs(many(1.0f / 30.0f) - quarter) <= 1);
+    // A chance takes no random number: the other effects' particles stay where they were
+    const auto places = [](const char* extra) {
+        mkfx::Simulation sim;
+        const uint32_t gate = sim.add(effectOf(std::string("emitter a\n  count 0\n") + extra));
+        const uint32_t other = sim.add(effectOf("emitter b\n  count 8\n"));
+        sim.spawn(gate, {});
+        sim.spawn(other, {});
+        sim.step(0.1f);
+        std::vector<float> out;
+        for (const mkfx::Particle& p : sim.particles()) out.push_back(p.position.x);
+        return out;
+    };
+    CHECK(places("") == places("  bursts 0 5 0%\n"));
+
+    // The file keeps them, and refuses what says nothing
+    const mkfx::Effect fx = effectOf("emitter a\n  rate 3\n  rateOverTime 0 0, 1 2\n  bursts 0 5 every 0.5 x3 40%, 0.7 2 every 0.1, 0.9 1 12.5%\n");
+    CHECK(fx.emitters[0].bursts == (std::vector<mkfx::Burst>{{0.0f, 5, 0.5f, 3, 40.0f}, {0.7f, 2, 0.1f}, {0.9f, 1, 0.0f, 0, 12.5f}}));
+    mkfx::Effect back;
+    std::vector<mkfx::Problem> problems;
+    CHECK(mkfx::parse(mkfx::write(fx), back, &problems) && problems.empty() && back == fx);
+    for (const char* bad : {"0 1 every 0", "0 1 every", "0 1 x2", "0 1 every 1 x0", "0 1 101%", "0 1 50% every 1", "0 1 soon"}) {
+        mkfx::Effect none;
+        std::vector<mkfx::Problem> why;
+        mkfx::parse(std::string("@format effect 2\n\nemitter a\n  bursts ") + bad + "\n", none, &why);
+        CHECK(!why.empty() && none.emitters[0].bursts.empty());
+    }
+    CHECK(mkfx::burstFirings({0.0f, 1, 0.25f}, 1.0f) == 4 && mkfx::burstFirings({1.0f, 1, 0.25f}, 1.0f) == 1 && mkfx::burstFirings({2.0f, 1}, 1.0f) == 0);
+
+    // A trail behind a living particle follows the curve too
+    mkfx::Simulation sim;
+    sim.spawn(sim.add(effectOf("emitter head\n" + std::string("  lifetime 2\n  lifetimeRandom 0\n  count 1\n") +
+                               "emitter tail\n  from head\n  when birth\n  lifetime 10\n  lifetimeRandom 0\n  count 0\n  rate 40\n  rateOverTime 0 1 hold, 0.5 0\n")), {});
+    for (int i = 0; i < 90; ++i) sim.step(1.0f / 60.0f);
+    CHECK(sim.particles().size() == 21); // the head and 20
+}
+
 int main() {
     editNames();
     oldFiles();
@@ -1261,6 +1331,7 @@ int main() {
     particles();
     emitters();
     emission();
+    emissionOverTime();
     shapes();
     forces();
     collisions();

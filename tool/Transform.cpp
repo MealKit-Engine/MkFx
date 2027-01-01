@@ -34,7 +34,10 @@ void retime(Effect& effect, float by) {
     const float over = 1.0f / by;
     for (Emitter& e : effect.emitters) {
         scale(e.delay, over), scale(e.duration, over), scale(e.lifetime, over), scale(e.prewarm, over);
-        for (Burst& b : e.bursts) scale(b.at, over);
+        for (Burst& b : e.bursts) {
+            scale(b.at, over), scale(b.every, over);
+            if (b.every > 0.0f) b.every = std::max(b.every, kMinBurstEvery);
+        }
         scale(e.rate, by), scale(e.speed, by), scale(e.wind, by), scale(e.drag, by), scale(e.spin, by), scale(e.fps, by), scale(e.noiseSpeed, by);
         scale(e.orbit, by), scale(e.radial, by), scale(e.speedRange, by);
         scale(e.gravity, by * by), scale(e.vortex, by * by), scale(e.attract, by * by), scale(e.noise, by * by);
