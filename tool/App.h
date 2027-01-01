@@ -160,6 +160,7 @@ private:
     void drawParticle(ImDrawList& draw, const Drawn& p, const Place& place);
     void effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx);
     void drawPresets();
+    void livePicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx); // the same, playing
     void drawEffectRow(int index);
     std::string freeName(const std::string& base) const;
 
@@ -280,6 +281,13 @@ private:
         float center[2] = {}, extent = 1.0f;
     };
     std::map<std::string, Thumb> m_thumbs;
+    void drawThumb(ImDrawList& draw, ImVec2 min, float size, const Thumb& thumb, bool offered);
+    // New effect: what is looked for, and the picture that plays
+    char m_presetSearch[48] = {};
+    int m_presetCategory = 0;
+    Thumb m_playing;
+    std::string m_liveKey;
+    float m_liveTime = 0.0f, m_liveLength = 1.0f;
     // Inspector
     int m_emitter = 0;          // selected emitter of the effect
     std::string m_emitterOf;    // the effect it belongs to

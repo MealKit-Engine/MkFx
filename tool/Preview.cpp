@@ -47,41 +47,128 @@ void blendLikeTheGame(SDL_Texture* t) {
 } // namespace
 
 // A small picture of the effect: a burst seen from the front, a third into its life, on the preview's dark
+namespace {
+
+// What a picture is made from: few particles, so that many pictures cost little
+Effect small(const Effect& fx) {
+    Effect few = fx;
+    const bool looping = loops(few);
+    for (Emitter& e : few.emitters) {
+        e.count = std::clamp(e.count, looping ? 0u : 1u, 64u);
+        if (looping) e.prewarm = 0.0f; // it is played on long enough to fill
+    }
+    return few;
+}
+
+// The box these are in, seen from the front
+struct Box {
+    float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+    void add(std::vector<Drawn>& drawn) {
+        for (Drawn& d : drawn) {
+            if (d.flat) d.flat = false, d.axis = {}; // seen from the front, one that lies flat would be a line
+            const float at[2] = {d.position.x, d.position.y}, half = d.size * (d.look && d.look->draw == Draw::Distortion ? 0.52f : 0.35f); // the soft edge may be cut
+            const float along[2] = {std::fabs(d.axis.x), std::fabs(d.axis.y)};
+            for (int k = 0; k < 2; ++k) lo[k] = std::min(lo[k], at[k] - half - along[k]), hi[k] = std::max(hi[k], at[k] + half + along[k]);
+        }
+    }
+    void into(float (&center)[2], float& extent) const {
+        const bool empty = lo[0] > hi[0];
+        for (int k = 0; k < 2; ++k) center[k] = empty ? 0.0f : (lo[k] + hi[k]) * 0.5f;
+        extent = empty ? 1.0f : std::max({hi[0] - lo[0], hi[1] - lo[1], 0.05f});
+    }
+};
+
+// How much there is to see: the moment with the most is the picture New effect shows
+float seen(const std::vector<Drawn>& drawn) {
+    float sum = 0.0f;
+    for (const Drawn& d : drawn)
+        sum += static_cast<float>(d.color.a()) * std::sqrt(static_cast<float>(d.color.r()) + d.color.g() + d.color.b() + 40.0f) * d.size * (d.size + std::hypot(d.axis.x, d.axis.y));
+    return sum;
+}
+
+} // namespace
+
 void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx) {
     Thumb& t = m_thumbs[key];
     if (!t.made || !(t.fx == fx)) {
         t.made = true;
         t.fx = fx;
         t.drawn.clear();
-        Effect few = fx;
-        const bool looping = loops(few);
-        for (Emitter& e : few.emitters) {
-            e.count = std::clamp(e.count, looping ? 0u : 1u, 64u);
-            if (looping) e.prewarm = 0.0f; // it is played on long enough to fill
-        }
-        t.sim = Simulation{};
-        Simulation& sim = t.sim;
-        sim.meshes = [this](const std::string& file) { return m_shapes.get(file); };
-        const uint32_t added = sim.add(few);
-        if (looping) sim.play(added, Vec3{}); // held, or it would stop after a round
-        else sim.spawn(added, Vec3{});
-        const float life = std::min(playLength(few) * (looping ? 0.8f : 0.35f), 10.0f);
+        const Effect few = small(fx);
+        const bool looping = loops(few), offered = key.starts_with('?');
+        const float life = std::min(playLength(few) * (looping || offered ? 0.8f : 0.35f), 10.0f);
         const int steps = std::clamp(static_cast<int>(life * 60.0f), 1, 120);
-        for (int i = 0; i < steps; ++i) sim.step(life / static_cast<float>(steps));
-        sim.draw(t.drawn);
-        for (Drawn& d : t.drawn) // the picture is seen from the front, where one that lies flat would be a line
-            if (d.flat) d.flat = false, d.axis = {};
-        float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
-        for (const Drawn& p : t.drawn) {
-            const float at[2] = {p.position.x, p.position.y}, half = p.size * (p.look && p.look->draw == Draw::Distortion ? 0.52f : 0.35f); // the soft edge may be cut
-            const float along[2] = {std::fabs(p.axis.x), std::fabs(p.axis.y)};
-            for (int k = 0; k < 2; ++k) lo[k] = std::min(lo[k], at[k] - half - along[k]), hi[k] = std::max(hi[k], at[k] + half + along[k]);
+        const auto start = [&] {
+            t.sim = Simulation{};
+            t.sim.meshes = [this](const std::string& file) { return m_shapes.get(file); };
+            const uint32_t added = t.sim.add(few);
+            if (looping) t.sim.play(added, Vec3{}); // held, or it would stop after a round
+            else t.sim.spawn(added, Vec3{});
+        };
+        start();
+        int until = steps;
+        if (offered) { // find the best moment first, then run to it again
+            float best = -1.0f;
+            std::vector<Drawn> now;
+            for (int i = 0; i < steps; ++i) {
+                t.sim.step(life / static_cast<float>(steps));
+                if (looping && i < steps / 3) continue; // still filling
+                now.clear();
+                t.sim.draw(now);
+                if (const float amount = seen(now); amount > best) best = amount, until = i + 1;
+            }
+            start();
         }
-        t.center[0] = (lo[0] + hi[0]) * 0.5f, t.center[1] = (lo[1] + hi[1]) * 0.5f;
-        t.extent = std::max({hi[0] - lo[0], hi[1] - lo[1], 0.05f});
+        for (int i = 0; i < until; ++i) t.sim.step(life / static_cast<float>(steps));
+        t.sim.draw(t.drawn);
+        Box box;
+        box.add(t.drawn);
+        box.into(t.center, t.extent);
     }
+    drawThumb(draw, min, size, t, key.starts_with('?'));
+}
+
+void App::livePicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx) {
+    Thumb& t = m_playing;
+    const Effect few = small(fx);
+    const auto start = [&] {
+        t.sim = Simulation{};
+        t.sim.meshes = [this](const std::string& file) { return m_shapes.get(file); };
+        const uint32_t added = t.sim.add(few);
+        if (loops(few)) t.sim.play(added, Vec3{});
+        else t.sim.spawn(added, Vec3{});
+        m_liveTime = 0.0f;
+    };
+    if (m_liveKey != key || !(t.fx == fx)) {
+        m_liveKey = key;
+        t.fx = fx;
+        m_liveLength = std::clamp(playLength(few), 0.3f, 6.0f);
+        // The box of the whole play, so that the picture doesn't zoom while it runs
+        start();
+        Box box;
+        for (int i = 0; i < 60; ++i) {
+            t.sim.step(m_liveLength / 60.0f);
+            t.drawn.clear();
+            t.sim.draw(t.drawn);
+            box.add(t.drawn);
+        }
+        box.into(t.center, t.extent);
+        start();
+    }
+    const float step = std::min(ImGui::GetIO().DeltaTime, 0.05f);
+    if (!loops(few) && m_liveTime >= m_liveLength + 0.3f) start();
+    t.sim.step(step);
+    m_liveTime += step;
+    t.drawn.clear();
+    t.sim.draw(t.drawn);
+    Box flat;
+    flat.add(t.drawn); // lays the flat ones up
+    drawThumb(draw, min, size, t, true);
+}
+
+void App::drawThumb(ImDrawList& draw, ImVec2 min, float size, const Thumb& t, bool offered) {
     const ImVec2 max(min.x + size, min.y + size);
-    draw.AddRectFilled(min, max, IM_COL32(18, 20, 26, 255), size * 0.14f);
+    draw.AddRectFilled(min, max, offered ? IM_COL32(40, 44, 56, 255) : IM_COL32(18, 20, 26, 255), size * 0.14f); // lighter: dark particles show
     draw.PushClipRect(min, max, true);
     const float scale = size * 0.94f / t.extent;
     const Place place = [&](Vec3 p, ImVec2& at, float& pixels) {
@@ -89,7 +176,11 @@ void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::str
         pixels = scale;
         return true;
     };
-    for (const Drawn& p : t.drawn) drawParticle(draw, p, place);
+    for (const Drawn& p : t.drawn) {
+        Drawn d = p;
+        if (offered) d.size = std::max(d.size, t.extent * 0.045f); // a speck in a wide effect still shows
+        drawParticle(draw, d, place);
+    }
     draw.PopClipRect();
 }
 
