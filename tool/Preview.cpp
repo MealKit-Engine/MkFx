@@ -95,7 +95,7 @@ void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::str
         t.fx = fx;
         t.drawn.clear();
         const Effect few = small(fx);
-        const bool looping = loops(few), offered = key.starts_with('?');
+        const bool looping = loops(few), offered = key.starts_with("?new ");
         const float life = std::min(playLength(few) * (looping || offered ? 0.8f : 0.35f), 10.0f);
         const int steps = std::clamp(static_cast<int>(life * 60.0f), 1, 120);
         const auto start = [&] {
@@ -125,7 +125,7 @@ void App::effectPicture(ImDrawList& draw, ImVec2 min, float size, const std::str
         box.add(t.drawn);
         box.into(t.center, t.extent);
     }
-    drawThumb(draw, min, size, t, key.starts_with('?'));
+    drawThumb(draw, min, size, t, key.starts_with("?new "));
 }
 
 void App::livePicture(ImDrawList& draw, ImVec2 min, float size, const std::string& key, const Effect& fx) {

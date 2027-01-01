@@ -937,7 +937,7 @@ void App::drawPresets() {
         if (ImGui::Selectable("##preset", i == m_preset, ImGuiSelectableFlags_NoAutoClosePopups, size)) pick(i);
         const bool hovered = ImGui::IsItemHovered();
         const ImVec2 at(min.x + (tile - picture) * 0.5f, min.y + 8.0f * dpi);
-        const std::string key = std::string(own ? "?own " : "?") + id; // "?": no effect has it
+        const std::string key = std::string(own ? "?new own " : "?new ") + id; // "?": no effect has it
         if (ImGui::IsItemVisible()) {
             if (hovered) livePicture(draw, at, picture, key, fx); // the one under the mouse plays
             else effectPicture(draw, at, picture, key, fx);
