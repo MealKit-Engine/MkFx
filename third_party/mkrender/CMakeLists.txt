@@ -19,9 +19,33 @@
 #   MKRENDER_USER_CONFIG       header with the host's own math/mesh/image types (include/mkrender/Config.h), and
 #   MKRENDER_USER_CONFIG_INCLUDE_DIRS  the folders it needs
 cmake_minimum_required(VERSION 3.25)
-project(mkrender VERSION 0.44.0 LANGUAGES C CXX)
+project(mkrender VERSION 0.70.2 LANGUAGES C CXX)
 
-set(MKRHI_BACKEND "DX12" CACHE STRING "mkrhi graphics backend (DX12, Vulkan or WebGPU)")
+# Built on its own with clang or GCC: compiles through ccache and links with lld, where they are installed. A host project sets its own.
+# Objects fit any folder this repository is checked out to (a git worktree, another machine), so paths are hashed relative to it and no
+# precompiled headers are used (SDL's): those hold full paths
+if(PROJECT_IS_TOP_LEVEL AND NOT MSVC AND NOT EMSCRIPTEN)
+    find_program(MK_CCACHE_PROGRAM ccache)
+    if(MK_CCACHE_PROGRAM AND (NOT CMAKE_CXX_COMPILER_LAUNCHER OR CMAKE_CXX_COMPILER_LAUNCHER MATCHES "(^|/)ccache$"))
+        execute_process(COMMAND ${MK_CCACHE_PROGRAM} --version OUTPUT_VARIABLE mk_ccache_version ERROR_QUIET)
+        if(mk_ccache_version MATCHES "version ([0-9]+\\.[0-9]+)" AND CMAKE_MATCH_1 VERSION_GREATER_EQUAL 4.8) # takes settings as arguments
+            set(CMAKE_C_COMPILER_LAUNCHER ${MK_CCACHE_PROGRAM} "base_dir=${CMAKE_SOURCE_DIR}" "hash_dir=false")
+            set(CMAKE_CXX_COMPILER_LAUNCHER ${CMAKE_C_COMPILER_LAUNCHER})
+            set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
+        endif()
+    endif()
+    find_program(MK_LLD_PROGRAM ld.lld)
+    if(MK_LLD_PROGRAM AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        add_link_options(-fuse-ld=lld)
+    endif()
+endif()
+
+if(WIN32)
+    set(mkrhi_default_backend DX12)
+else()
+    set(mkrhi_default_backend Vulkan)
+endif()
+set(MKRHI_BACKEND "${mkrhi_default_backend}" CACHE STRING "mkrhi graphics backend (DX12, Vulkan or WebGPU)")
 set_property(CACHE MKRHI_BACKEND PROPERTY STRINGS DX12 Vulkan WebGPU)
 option(MKRENDER_OBJECT_LIBRARIES "Build OBJECT libraries instead of STATIC" OFF)
 option(MKRENDER_DEBUG_VIEWS "Build the editor-only view modes (DebugView::BaseColor and later: their shader variant and code); OFF for shipping builds" ON)
@@ -62,6 +86,8 @@ set(mkrhi_sources
     src/mkrhi/Log.cpp
     src/mkrhi/Files.h
     src/mkrhi/Files.cpp
+    src/mkrhi/PipelineBatch.h
+    src/mkrhi/WaitTimer.h
     src/mkrhi/PipelineCache.h
     include/mkrhi/BcDecode.h
     src/mkrhi/BcDecode.cpp)
@@ -82,9 +108,11 @@ elseif(MKRHI_BACKEND STREQUAL "WebGPU")
     # Browser (Emscripten): the browser's WebGPU through Emscripten's emdawnwebgpu port (same webgpu_cpp.h API); the native Dawn
     # package is still needed for its Tint (a build-time tool)
     if(NOT EMSCRIPTEN)
-        set(Dawn_DIR ${MKRHI_DAWN_DIR})
-        find_package(Threads REQUIRED)
-        find_package(Dawn REQUIRED)
+        if(NOT TARGET dawn::webgpu_dawn) # a host that brings its own (the engine for the iOS Simulator) sets MKRENDER_TINT too
+            set(Dawn_DIR ${MKRHI_DAWN_DIR})
+            find_package(Threads REQUIRED)
+            find_package(Dawn REQUIRED)
+        endif()
     endif()
     if(NOT MKRENDER_TINT)
         find_program(MKRENDER_TINT NAMES tint HINTS "${MKRHI_DAWN_DIR}/../../../bin" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
@@ -329,9 +357,16 @@ if(MKRENDER_DXC)
 
     # SM 6.6 (minimum spec). One pixel shader per lighting model (LightingModel) + outline, shadow, sky, particle, sprite, post and UI passes
     mkrender_shader(Forward.hlsl VSMain vs_6_6 g_ForwardVS)
-    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardPbrPS LIGHTING_MODEL=0)
-    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardToonPS LIGHTING_MODEL=1)
+    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardPbrPS LIGHTING_MODEL=0 MK_MTOON=0)
+    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardMToonPbrPS LIGHTING_MODEL=0)
+    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardPlainPbrPS LIGHTING_MODEL=0 MK_MTOON=0 MK_PLAIN=1)
+    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardToonPS LIGHTING_MODEL=1 MK_MTOON=0)
+    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardMToonToonPS LIGHTING_MODEL=1)
+    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardPlainToonPS LIGHTING_MODEL=1 MK_MTOON=0 MK_PLAIN=1)
     mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardUnlitPS LIGHTING_MODEL=2)
+    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardBlendPbrPS LIGHTING_MODEL=0 MK_BLEND=1)
+    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardBlendToonPS LIGHTING_MODEL=1 MK_BLEND=1)
+    mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardBlendUnlitPS LIGHTING_MODEL=2 MK_BLEND=1)
     mkrender_shader(Forward.hlsl PSMagic ps_6_6 g_ForwardMagicPS LIGHTING_MODEL=1)
     if(MKRENDER_DEBUG_VIEWS)
         mkrender_shader(Forward.hlsl PSMain ps_6_6 g_ForwardDebugPS LIGHTING_MODEL=0 DEBUG_VIEWS=1)
@@ -349,6 +384,13 @@ if(MKRENDER_DXC)
     mkrender_shader(Ssr.hlsl VSMain vs_6_6 g_SsrVS)
     mkrender_shader(Ssr.hlsl PSMarch ps_6_6 g_SsrMarchPS)
     mkrender_shader(Ssr.hlsl PSComposite ps_6_6 g_SsrCompositePS)
+    mkrender_shader(Ssgi.hlsl VSMain vs_6_6 g_SsgiVS)
+    mkrender_shader(Ssgi.hlsl PSDepth ps_6_6 g_SsgiDepthPS)
+    mkrender_shader(Ssgi.hlsl PSTrace ps_6_6 g_SsgiTracePS)
+    mkrender_shader(Ssgi.hlsl PSGather ps_6_6 g_SsgiGatherPS)
+    mkrender_shader(Ssgi.hlsl PSTemporal ps_6_6 g_SsgiTemporalPS)
+    mkrender_shader(Ssgi.hlsl PSFilter ps_6_6 g_SsgiFilterPS)
+    mkrender_shader(Ssgi.hlsl PSComposite ps_6_6 g_SsgiCompositePS)
     mkrender_shader(Forward.hlsl PSVelocityObj ps_6_6 g_VelocityObjPS)
     mkrender_shader(Forward.hlsl VSSky vs_6_6 g_SkyVS)
     mkrender_shader(Forward.hlsl PSSky ps_6_6 g_SkyPS)
@@ -408,6 +450,15 @@ if(MKRENDER_DXC)
     if(NOT MKRHI_BACKEND STREQUAL "WebGPU") # Renderer::autoExposureSupported
         mkrender_shader(AutoExposure.hlsl CSMain cs_6_6 g_AutoExposureCS)
     endif()
+    # GPU culling of static instances (Renderer::setGpuCulling): the culling pass and the vertex shaders that read its output
+    if(NOT MKRHI_BACKEND STREQUAL "WebGPU") # Renderer::gpuCullingSupported
+        mkrender_shader(GpuCull.hlsl CSMain cs_6_6 g_GpuCullCS)
+        mkrender_shader(GpuCull.hlsl CSPyramid cs_6_6 g_DepthPyramidCS)
+        set(MKRENDER_SHADER_DEPS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/Forward.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/GpuParticles.hlsli)
+        mkrender_shader(Forward.hlsl VSMain vs_6_6 g_ForwardCulledVS MK_GPU_CULLED=1)
+        mkrender_shader(Forward.hlsl VSOutline vs_6_6 g_OutlineCulledVS MK_GPU_CULLED=1)
+        set(MKRENDER_SHADER_DEPS)
+    endif()
     # Compute test shaders (tests/ComputeTest.cpp)
     mkrender_shader(ComputeTest.hlsl CSFill cs_6_6 g_ComputeFillCS)
     mkrender_shader(ComputeTest.hlsl CSAdd cs_6_6 g_ComputeAddCS)
@@ -424,6 +475,7 @@ if(MKRENDER_DXC)
         include/mkrender/Culling.h
         include/mkrender/Renderer.h
         include/mkrender/DrawList.h
+        include/mkrender/Trail.h
         src/mkrender/Renderer.cpp
         src/mkrender/Sky.h
         src/mkrender/Sky.cpp
@@ -492,6 +544,7 @@ if(MKRENDER_BUILD_TESTS)
             target_compile_options(mkrender_golden PRIVATE /W4 /permissive- /utf-8)
         endif()
         add_test(NAME mkrender_golden COMMAND mkrender_golden WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(mkrender_golden PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP mkrender_golden") # no window or GPU: not a pass
     endif()
     # RHI compute (tests/ComputeTest.cpp): compute pipelines, storage buffers/textures, barriers on a hidden window. Skips without a GPU.
     if((WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR EMSCRIPTEN) AND TARGET mkrender)

@@ -68,6 +68,16 @@ void App::drawGuides(ImDrawList& draw, const View& view, const Effect& fx) {
             line(plus(plus(center, u, std::cos(t0) * r), v, std::sin(t0) * r), plus(plus(center, u, std::cos(t1) * r), v, std::sin(t1) * r), color, 1.0f);
         }
     };
+    const auto box = [&](Vec3 middle, Vec3 half, ImU32 color) {
+        for (int i = 0; i < 12; ++i) { // an edge runs along `axis`, at one of the four corners across it
+            const int axis = i / 4;
+            const float a = i & 1 ? 1.0f : -1.0f, b = i & 2 ? 1.0f : -1.0f;
+            const auto at = [&](float s) {
+                return axis == 0 ? Vec3{half.x * s, half.y * a, half.z * b} : axis == 1 ? Vec3{half.x * a, half.y * s, half.z * b} : Vec3{half.x * a, half.y * b, half.z * s};
+            };
+            line(plus(middle, at(-1.0f)), plus(middle, at(1.0f)), color, 1.0f);
+        }
+    };
     for (int index = 0; index < static_cast<int>(fx.emitters.size()); ++index) {
         const Emitter& e = fx.emitters[static_cast<size_t>(index)];
         const bool selected = index == m_emitter;
@@ -93,21 +103,39 @@ void App::drawGuides(ImDrawList& draw, const View& view, const Effect& fx) {
             for (const Vec3 side : {u, v, Vec3{-u.x, -u.y, -u.z}, Vec3{-v.x, -v.y, -v.z}}) part(plus({}, side, r), plus(dir, side, open), shape, 1.0f);
             break;
         }
-        case Shape::Box:
-            for (int i = 0; i < 12; ++i) { // an edge runs along `axis`, at one of the four corners across it
-                const int axis = i / 4;
-                const float a = i & 1 ? 1.0f : -1.0f, b = i & 2 ? 1.0f : -1.0f;
-                const auto at = [&](float s) {
-                    return axis == 0 ? Vec3{half.x * s, half.y * a, half.z * b} : axis == 1 ? Vec3{half.x * a, half.y * s, half.z * b} : Vec3{half.x * a, half.y * b, half.z * s};
-                };
-                part(at(-1.0f), at(1.0f), shape, 1.0f);
-            }
-            break;
+        case Shape::Box: box(o, half, shape); break;
         case Shape::Edge: part({-half.x, -half.y, -half.z}, half, shape, 2.0f); break;
         }
         part({}, dir, faded(kDirection, alpha + 50), 2.0f);
         if (!selected) continue;
         if (e.attract != 0.0f) line({}, e.attractTo, faded(kPoint, 70), 1.0f);
+        for (const Collider& c : e.colliders) { // from the effect's place, not the emitter's
+            const ImU32 color = c.kill ? faded(IM_COL32(255, 110, 110, 0), 150) : faded(kPoint, 110);
+            switch (c.shape) {
+            case Collider::Shape::Plane: {
+                const float len = lengthOf(c.size);
+                if (len < 1e-6f) break;
+                const Vec3 n{c.size.x / len, c.size.y / len, c.size.z / len};
+                Emitter across;
+                across.direction = n;
+                Vec3 d, a, b;
+                shapeAxes(across, d, a, b);
+                for (int i = -2; i <= 2; ++i) {
+                    const float s = static_cast<float>(i) * 0.5f;
+                    line(plus(plus(c.at, a, s), b, -1.0f), plus(plus(c.at, a, s), b, 1.0f), color, 1.0f);
+                    line(plus(plus(c.at, b, s), a, -1.0f), plus(plus(c.at, b, s), a, 1.0f), color, 1.0f);
+                }
+                line(c.at, plus(c.at, n, 0.3f), color, 2.0f);
+                break;
+            }
+            case Collider::Shape::Sphere:
+                circle(c.at, {1, 0, 0}, {0, 1, 0}, c.size.x, color), circle(c.at, {1, 0, 0}, {0, 0, 1}, c.size.x, color), circle(c.at, {0, 1, 0}, {0, 0, 1}, c.size.x, color);
+                break;
+            case Collider::Shape::Box:
+                box(c.at, {c.size.x * 0.5f, c.size.y * 0.5f, c.size.z * 0.5f}, color);
+                break;
+            }
+        }
         if (e.collide == Collide::Floor)
             for (int i = -2; i <= 2; ++i) {
                 const float at = static_cast<float>(i) * 0.5f;

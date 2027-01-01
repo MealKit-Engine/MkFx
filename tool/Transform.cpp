@@ -22,6 +22,10 @@ void resize(Effect& effect, float by) {
         scale(e.vortex, by), scale(e.attract, by), scale(e.attractTo, by);
         scale(e.noise, by), scale(e.noiseSize, by);
         scale(e.floor, by);
+        for (Collider& c : e.colliders) {
+            scale(c.at, by);
+            if (c.shape != Collider::Shape::Plane) scale(c.size, by); // a plane's is a direction
+        }
         scale(e.beamTo, by), scale(e.beamNoise, by);
         scale(e.size, by), scale(e.softDepth, by), scale(e.lightRange, by), scale(e.pictureLength, by);
         scale(e.distance, 1.0f / by); // as many particles along a way that is longer

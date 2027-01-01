@@ -57,7 +57,7 @@ struct GpuInfo {
     u32 waveLaneCountMin = 0;
     u32 waveLaneCountMax = 0;
     bool uma = false; // shares memory with the CPU like integrated graphics
-    bool bcTextures = true; // BC7/BC5 sampled by the GPU. Without it (most phones) the Vulkan backend decodes them to RGBA8 at load (4x the memory)
+    bool bcTextures = true; // BC7/BC5 sampled by the GPU. Without it (most phones) the Vulkan and WebGPU backends decode them to RGBA8 at load (4x the memory)
     std::string unsupported; // min-spec shortfalls found by the backend (Vulkan version/features). Empty if none
 };
 
@@ -177,6 +177,7 @@ struct PipelineDesc {
     bool screenBlend = false;
     bool depthTest = true; // Scene targets only
     bool depthWrite = true; // doesn't write even when depth testing (translucent particles)
+    bool depthEqual = false; // also draws where the depth is the same (a see-through layer modeled right on a surface)
 };
 
 // Linux window for DeviceDesc::window, without Xlib or Wayland headers here. X11: the host's Display* and Window. A native Wayland window
@@ -277,8 +278,11 @@ public:
     void pushConstants(const void* data, u32 bytes); // up to 64 bytes, used by the next draw or dispatch of the current pipeline's kind
     void setVertexBuffer(Buffer buffer, u32 stride);
     void setIndexBuffer(Buffer buffer);
-    void drawIndexed(u32 indexCount, u32 instanceCount);
+    void drawIndexed(u32 indexCount, u32 instanceCount, u32 firstIndex = 0);
     void draw(u32 vertexCount, u32 instanceCount);
+    // drawIndexed with its arguments read from a storage buffer (in the ShaderRead state) at offset (4-byte aligned): five u32, indexCount,
+    // instanceCount, firstIndex, vertexOffset, firstInstance. firstInstance must be 0 (not every device takes another value)
+    void drawIndexedIndirect(Buffer args, u64 offset);
     void textureBarrier(Texture texture, TextureState before, TextureState after);
     // Textures (textureIndex values; kNoTexture-like ~0u and pooled ones are skipped) the next draws and dispatches may read that a
     // WebGPU texture pool doesn't hold: render targets, storage textures, other formats and sizes. WebGPU binds at most two 2D
@@ -365,11 +369,18 @@ public:
     Texture renderTargetTexture(RenderTarget target) const; // color (depth for depth-only targets, initial state ShaderRead)
     Pipeline createPipeline(const PipelineDesc& desc);
     Pipeline createComputePipeline(const ComputePipelineDesc& desc);
+    // Between the two, createPipeline and createComputePipeline only hand out handles; endPipelines builds them all on every core and returns when they are
+    // usable. The shader code must live until then. For the many pipelines of a start-up, outside a frame (WebGPU builds each one at once: the browser does it in the background)
+    void beginPipelines();
+    void endPipelines();
     // Replaces the pipeline of the same handle with a new desc (shader hot reload). Waits for the GPU, so call only outside a frame
     bool recreatePipeline(Pipeline pipeline, const PipelineDesc& desc);
     bool recreatePipeline(Pipeline pipeline, const ComputePipelineDesc& desc);
 
     // Frame: if false, this frame isn't drawn (minimized, swap chain recreated, etc.)
+    // Waits until beginFrame can start right away (the GPU keeps up, the present queue has room). Called before the input is read, what the player does reaches
+    // the screen up to a frame sooner than when beginFrame does the waiting. Optional: beginFrame waits by itself
+    void waitForFrame();
     bool beginFrame();
     CommandList& cmd();
     // Carves from this frame's upload ring (CPU write, GPU read). nullptr if out of space. offset is the byte position in the ring buffer
@@ -384,6 +395,8 @@ public:
     void waitIdle();
 
     const GpuTimes& gpuTimes() const;
+    // Milliseconds the frame functions have spent blocked on the GPU or the screen since the start (0 in browsers). The rest of a frame's time is the processor's
+    f64 waitMs() const;
     GpuMemory gpuMemory() const;
 
     struct Impl;

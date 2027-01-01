@@ -73,6 +73,8 @@ private:
     bool drawEffectFields(Doc& doc);
     bool drawParams(Effect& fx);
     bool drawEmitters(Doc& doc);
+    void pickEmitter(const Effect& fx, int index, bool toggle, bool range); // a click in the list of emitters
+    std::vector<size_t> selectedEmitters(const Effect& fx) const;           // the one in hand and the others, in their order
     bool drawFields(Effect& fx, const Effect* base, const std::string& effect);
     void drawStart();
     void drawToasts();
@@ -293,6 +295,8 @@ private:
     // Inspector
     int m_emitter = 0;          // selected emitter of the effect
     std::string m_emitterOf;    // the effect it belongs to
+    std::set<std::string> m_also; // emitters selected besides that one: a setting changed in the inspector changes in them too
+    std::string m_primary, m_alsoIn; // the one in hand when they were picked
     Picked m_picked;            // the curve point in hand
     char m_fieldSearch[64] = {}; // of the emitter's settings
     char m_emitterName[65] = {}, m_paramName[65] = {}, m_tags[256] = {};

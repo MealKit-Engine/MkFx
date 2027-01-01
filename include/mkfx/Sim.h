@@ -75,6 +75,7 @@ struct Drawn {
     float sizeEnd = 0.0f; // size and color are at the start then
     Color colorEnd;
     bool flat = false;    // it lies across `axis` (length 1) instead of facing the camera (Facing::Flat)
+    bool tall = false;    // a sprite with a height of its own: `size` is its width, `sizeEnd` its height (Emitter::aspect)
     bool segment = false; // a piece of a ribbon or beam, which goes this way at its start and its end
     Vec3 startWay, endWay;
     float cell[4] = {0, 0, 1, 1}, next[4] = {0, 0, 1, 1}; // left, top, right, bottom in the picture; cellMix: how far on to the next one
@@ -224,6 +225,7 @@ private:
     void move(Particle& p, const Emitter& e, const Instance& instance, float dt);
     void drawRun(std::vector<Drawn>& out, size_t from, size_t to, const Emitter& e) const;
     void collide(Particle& p, const Emitter& e, const Instance& instance, Vec3 from);
+    void hitColliders(Particle& p, const Emitter& e, const Instance& instance, Vec3 from);
 
     Pcg32 m_rng;
     std::vector<Slot> m_effects;

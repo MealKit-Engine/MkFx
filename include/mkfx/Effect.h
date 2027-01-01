@@ -127,6 +127,22 @@ struct Binding {
     bool operator==(const Binding&) const = default;
 };
 
+// A shape in the way of an emitter's particles, placed from the effect's place and turning with it. They bounce off it (the emitter's `bounce`,
+// `friction` and `hitLoss`) or, with `kill`, are gone where they touch it
+struct Collider {
+    enum class Shape : uint8_t { Plane, Sphere, Box };
+    Shape shape = Shape::Plane;
+    Vec3 at;                        // Plane: a point of it; Sphere and Box: the middle
+    Vec3 size{0.0f, 1.0f, 0.0f};    // Plane: the normal, toward the side particles stay on; Box: its sides; Sphere: x is the radius
+    bool kill = false;
+    bool operator==(const Collider&) const = default;
+};
+inline constexpr const char* kColliderNames[] = {"plane", "sphere", "box"};
+
+// How a mesh particle is turned. Tumble: about an axis of its own. Fixed: as `meshAngle` says, spinning about the effect's up. Velocity: the
+// model's up points the way it moves
+enum class Orient : uint32_t { Tumble, Fixed, Velocity };
+
 // One source of particles in an effect
 struct Emitter {
     std::string name = "main";
@@ -173,6 +189,7 @@ struct Emitter {
     Collide collide = Collide::None;
     float floor = 0.0f; // Collide::Floor: its height above the effect
     float bounce = 0.4f, friction = 0.2f, hitLoss = 0.0f;
+    std::vector<Collider> colliders; // shapes in the way, besides `collide`
     // Look
     Draw draw = Draw::Sprite;
     Facing facing = Facing::Camera; // Sprite
@@ -181,6 +198,8 @@ struct Emitter {
     float beamNoise = 0.0f;   // Beam: how far it strays (m)
     uint32_t beamParts = 12;
     std::string model;        // Mesh: a model's file; size 1 is the model as it is
+    Orient orient = Orient::Tumble; // Mesh
+    Vec3 meshAngle;           // Mesh: degrees the model is turned by about X, then Y, then Z, before anything else
     float distort = 0.03f;    // Distortion: share of the screen height; below 0 it pulls in
     float distortRing = 0.0f; // Distortion: 0 the whole disc, else a ring this share of its radius wide
     float distortWobble = 0.0f;
@@ -192,7 +211,8 @@ struct Emitter {
     float pictureLength = 0.0f; // Ribbon and Beam: meters of one picture along it (0: one over all of it)
     YesNo lit = YesNo::No;
     std::string shader;       // assets/shaders/<name>.particle.hlsl
-    Curve size{{0.0f, 0.25f}, {1.0f, 0.05f}};
+    Curve size{{0.0f, 0.25f}, {1.0f, 0.05f}}; // a sprite's width (and height, while `aspect` is 1)
+    Curve aspect{1.0f};       // Sprite: its height is `size` times this
     Gradient color{{0.0f, Color::rgb(255, 220, 140)}, {1.0f, Color::rgb(255, 80, 20, 0)}};
     float softness = 0.6f;
     float softDepth = 0.0f;
@@ -243,7 +263,7 @@ Emitter resolved(const Emitter& emitter, const std::vector<Param>& params);
 // One number at the start of the text, with a point whatever the user's language says. Where it ends, or null: there is none, or it is out of range
 const char* readFloat(const char* text, const char* end, float& out);
 
-enum class Kind { UInt, Float, Vec3, Curve, Gradient, Choice, Text, Bursts };
+enum class Kind { UInt, Float, Vec3, Curve, Gradient, Choice, Text, Bursts, Colliders };
 
 // One emitter field: the key in the file, texts (English; a tool shows them through tr()), the inspector group and the slider range
 // (values outside it are still kept: the file is the truth)
@@ -333,6 +353,8 @@ int sourceOf(const Effect& effect, size_t emitter);
 bool sourceMissing(const Effect& effect, size_t emitter);
 // Why the graphics card can't move this emitter's particles, although it says `gpu yes`: the processor does then. Null: it can, or it isn't asked to
 const char* gpuProblem(const Effect& effect, size_t emitter);
+// Are its sprites higher than wide, or lower (`aspect` isn't 1)?
+bool hasHeight(const Emitter& emitter);
 // Does it need more than round quads (render::Particle)? Then its Drawn say more
 bool hasLook(const Emitter& emitter);
 // Files of assets that the effect uses (pictures, models, shaders), each once: what a tool looks for and a build takes along

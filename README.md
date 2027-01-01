@@ -30,7 +30,7 @@ build reread it on their own, so a save shows in the game at once.
 - **Assets** panel: the project's effects, pictures and models with a search. Drag one onto **Picture** or **Model**, to the window of another tool, or from
   the file manager into MkFx. The folder button of these fields picks from the same files.
 - **Settings** (Ctrl+,): language, theme (dark, light, high contrast), size of everything and of text, for the whole suite. **View > Layouts** keeps panel
-  arrangements under a name. **Manual** (Shift+F1) opens the manual at this tool.
+  arrangements under a name. **Manual** (Shift+F1) opens the manual's page about MkFx.
 - **New effect** starts from a preset or a finished **template**: muzzle flash, hit impact, fireball, campfire, torch, smoke column, steam vent, fountain,
   rain, snow, confetti, heal, level up, pickup sparkle, portal, teleport, aura, debris, firework (`tool/Templates.cpp`).
 - **Built-in pictures** (the button beside **Picture**): soft dot, glow, disc, ring, spark, star, flare, smoke, flame, shard, leaf, snowflake, drop,
@@ -39,7 +39,7 @@ build reread it on their own, so a save shows in the game at once.
 - **Bake to flipbook** (File): the effect drawn by the game's renderer from the front into one picture with transparency, a cell per moment, for far away
   or for many at once. A looping effect's flipbook closes on itself.
 - **Effect** inspector: the effect's **emitters** (add, duplicate, remove, order: a later one is drawn in front), its **parameters** (numbers and
-  colors a game may set by name), and the fields of the selected emitter (Emission, Motion, Look). Beside the shapes: an **offset** per emitter, an **arc** and a **shell** of the sphere, cone or ring, and over a particle's life **speed**, **orbit** around the main direction and **radial speed**. A sprite can **face** the camera or lie **flat** (on the ground, for rings and marks). The `...` button of a field makes it change
+  colors a game may set by name), and the fields of the selected emitter (Emission, Motion, Look). Beside the shapes: an **offset** per emitter, an **arc** and a **shell** of the sphere, cone or ring, and over a particle's life **speed**, **orbit** around the main direction and **radial speed**. A sprite can **face** the camera or lie **flat** (on the ground, for rings and marks), and its **height** may differ from its size (the width), also over its life. A mesh particle's **orientation** is tumbling, fixed or along its way, with a **model angle**. **Colliders** (planes, spheres and boxes, from the effect's place) bounce particles off or kill them. Ctrl+click or Shift+click selects **several emitters**: a setting changed then changes in all of them (a number of three only in the parts you moved). The `...` button of a field makes it change
   over the particle's life, take a value between two (each particle its own), or be multiplied by a parameter.
   Emission over time: **Rate over time** is a curve over the emitter's duration that the rate is multiplied by, and each burst can come **again every** so many seconds (a number of times, or to the end) and **by chance** (a percent, thrown each time).
   On a curve or color ramp a
@@ -81,7 +81,7 @@ built there) and module-feedback plays effects with it, so a new field or a chan
 the engine with `-DMEALKIT_MKFX_DIR=<this checkout>`. `tests/data/particles.golden` holds particles the engine recorded before that, with format 1:
 `mkfx_tests` and the engine's `particles_golden` test play it, so old effects keep looking the same.
 
-Preview limits: the ground is all that particles on the processor collide with; GPU particles collide with what the camera sees. Models stand still in their bind
+Preview limits: the ground and the emitter's own colliders are all that particles on the processor collide with; GPU particles collide with what the camera sees. Models stand still in their bind
 pose, with their color, glow and roughness only. A scene shows its boxes, models, sun, sky and fog. A reaction leaves no decals and hits no object. On Linux
 the renderer needs an X11 or Wayland window; on macOS there is only the simple preview.
 

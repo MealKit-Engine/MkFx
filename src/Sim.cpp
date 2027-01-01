@@ -7,7 +7,7 @@ namespace mkfx {
 namespace {
 
 constexpr float kTwoPi = 6.28318530718f;
-enum Mix : uint32_t { kMixSize = 1, kMixColor, kMixGravity, kMixDrag, kMixSpin, kMixCell, kMixShader, kMixAxis, kMixBeam, kMixSpeed = 40, kMixOrbit, kMixRadial, kMixRate, kMixChance }; // particleMix's `what`
+enum Mix : uint32_t { kMixSize = 1, kMixColor, kMixGravity, kMixDrag, kMixSpin, kMixCell, kMixShader, kMixAxis, kMixBeam, kMixSpeed = 40, kMixOrbit, kMixRadial, kMixRate, kMixChance, kMixAspect }; // particleMix's `what`
 
 Vec3 operator-(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -85,7 +85,7 @@ Color times(Color a, Color b) {
 }
 
 bool hasRandomTracks(const Emitter& e) {
-    return e.gravity.random() || e.drag.random() || e.size.random() || e.color.random() || e.spin.random() || e.speedScale.random() || e.orbit.random() || e.radial.random() || e.sizeBySpeed.random() || e.colorBySpeed.random();
+    return e.gravity.random() || e.drag.random() || e.size.random() || e.color.random() || e.spin.random() || e.aspect.random() || e.speedScale.random() || e.orbit.random() || e.radial.random() || e.sizeBySpeed.random() || e.colorBySpeed.random();
 }
 
 // An angle of the whole circle brought into the first `arc` degrees of it, evenly. a, b: a point of the circle's plane
@@ -101,6 +101,101 @@ void intoArc(float& a, float& b, float arc) {
 Vec3 around(Vec3 v, Vec3 axis, float angle) {
     const float c = std::cos(angle), s = std::sin(angle);
     return v * c + cross(axis, v) * s + axis * (dot(axis, v) * (1.0f - c));
+}
+
+Quat operator*(Quat a, Quat b) { // b first, then a
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+Quat axisAngle(Vec3 axis, float angle) { // axis of length 1
+    const float s = std::sin(angle * 0.5f);
+    return {axis.x * s, axis.y * s, axis.z * s, std::cos(angle * 0.5f)};
+}
+// The model's own turn: about X, then Y, then Z (degrees)
+Quat turnedBy(Vec3 degrees) {
+    constexpr float k = kTwoPi / 360.0f;
+    return axisAngle({0, 0, 1}, degrees.z * k) * axisAngle({0, 1, 0}, degrees.y * k) * axisAngle({1, 0, 0}, degrees.x * k);
+}
+// The shortest turn that brings up to a direction of length 1
+Quat upTo(Vec3 to) {
+    if (to.y < -0.9999f) return {1.0f, 0.0f, 0.0f, 0.0f}; // straight down: half a turn about x
+    const Quat q{to.z, 0.0f, -to.x, 1.0f + to.y};
+    const float len = std::sqrt(q.x * q.x + q.z * q.z + q.w * q.w);
+    return {q.x / len, 0.0f, q.z / len, q.w / len};
+}
+
+// Where the way from a to b first meets a collider: the share of the way, and the normal of the side it comes to. inside: a is already in it
+// (behind a plane)
+struct Touch {
+    bool inside = false, hit = false;
+    float t = 0.0f;
+    Vec3 normal;
+};
+Touch touch(const Collider& c, Vec3 a, Vec3 b) {
+    constexpr float kSkin = 2e-3f; // a particle that lies on a surface is not in it
+    Touch out;
+    const Vec3 way = b - a;
+    switch (c.shape) {
+    case Collider::Shape::Plane: {
+        const Vec3 n = normal(c.size);
+        const float from = dot(a - c.at, n), to = dot(b - c.at, n);
+        out.inside = from < -kSkin;
+        out.normal = n;
+        if (!out.inside && to < 0.0f) out.hit = true, out.t = from > to ? std::clamp(from / (from - to), 0.0f, 1.0f) : 0.0f;
+        break;
+    }
+    case Collider::Shape::Sphere: {
+        const float r = c.size.x;
+        const Vec3 m = a - c.at;
+        const float far = length(m);
+        out.inside = far < r - kSkin;
+        if (out.inside) {
+            out.normal = far > 1e-6f ? m * (1.0f / far) : Vec3{0, 1, 0};
+            break;
+        }
+        const float aa = dot(way, way), half = dot(m, way), cc = dot(m, m) - r * r;
+        if (aa <= 0.0f || half >= 0.0f) break; // standing still, or going away
+        const float under = half * half - aa * cc;
+        if (under < 0.0f) break;
+        const float t = (-half - std::sqrt(under)) / aa;
+        if (t > 1.0f) break;
+        out.hit = true, out.t = std::max(t, 0.0f);
+        out.normal = normal(a + way * out.t - c.at);
+        break;
+    }
+    case Collider::Shape::Box: {
+        const float half[3] = {c.size.x * 0.5f, c.size.y * 0.5f, c.size.z * 0.5f};
+        const float from[3] = {a.x - c.at.x, a.y - c.at.y, a.z - c.at.z}, d[3] = {way.x, way.y, way.z};
+        float deep = 1e30f, enter = -1e30f, leave = 1e30f;
+        int nearest = 0, side = 0;
+        for (int i = 0; i < 3; ++i) {
+            const float in = half[i] - std::fabs(from[i]);
+            if (in < deep) deep = in, nearest = i;
+            if (std::fabs(d[i]) < 1e-9f) {
+                if (in < 0.0f) leave = -1e30f; // beside it all the way
+                continue;
+            }
+            const float t0 = (-half[i] - from[i]) / d[i], t1 = (half[i] - from[i]) / d[i];
+            if (std::min(t0, t1) > enter) enter = std::min(t0, t1), side = i;
+            leave = std::min(leave, std::max(t0, t1));
+        }
+        float n[3] = {};
+        out.inside = deep > kSkin;
+        if (out.inside) n[nearest] = from[nearest] < 0.0f ? -1.0f : 1.0f;
+        else {
+            if (enter > leave || enter > 1.0f || leave <= 0.0f) break;
+            if (enter < 0.0f) { // on a side already (within the skin): it hits only when it goes further in
+                if (from[nearest] * d[nearest] >= 0.0f) break;
+                side = nearest, enter = 0.0f;
+            }
+            out.hit = true, out.t = enter;
+            n[side] = d[side] > 0.0f ? -1.0f : 1.0f;
+        }
+        out.normal = {n[0], n[1], n[2]};
+        break;
+    }
+    }
+    return out;
 }
 
 // A file can hold any number, and one that is out of range has no conversion
@@ -757,6 +852,43 @@ void Simulation::move(Particle& p, const Emitter& e, const Instance& instance, f
     }
     p.rotation += valueOf(e.spin, p, life, kMixSpin) * kTwoPi * p.turn * dt;
     if (e.collide != Collide::None) collide(p, e, instance, from);
+    if (!e.colliders.empty() && p.age < p.lifetime) hitColliders(p, e, instance, from);
+}
+
+// Colliders are from the effect's place and turn with it: worked out in the effect's own space
+void Simulation::hitColliders(Particle& p, const Emitter& e, const Instance& instance, Vec3 from) {
+    const bool local = e.space == Space::Local;
+    const Quat back = conjugate(instance.rotation);
+    const auto own = [&](Vec3 at) { return local ? at : rotate(back, at - instance.position); };
+    const Vec3 a = own(from), b = own(p.position);
+    const Collider* first = nullptr;
+    Touch nearest;
+    for (const Collider& c : e.colliders) {
+        Touch t = touch(c, a, b);
+        if (t.inside && c.kill) t.hit = true, t.t = 0.0f; // born in it, or it came over the particle
+        if (t.hit && (!first || t.t < nearest.t || (t.t == nearest.t && c.kill))) first = &c, nearest = t;
+    }
+    if (!first) return;
+    const Vec3 n = nearest.normal;
+    Vec3 v = local ? p.velocity : rotate(back, p.velocity);
+    const Vec3 at = lerp(a, b, nearest.t) + n * 1e-3f;
+    const auto world = [&](Vec3 position) { return instance.position + rotate(instance.rotation, position); };
+    const float into = -dot(v, n);
+    if (first->kill) {
+        p.age = p.lifetime;
+        p.position = local ? at : world(at);
+        play(p, When::Collision, world(at), rotate(instance.rotation, v));
+        return;
+    }
+    const Vec3 along = v + n * into;
+    const bool rests = into < kRestSpeed;
+    if (into > 0.0f) v = along * (1.0f - std::clamp(e.friction, 0.0f, 1.0f)) + n * (rests ? 0.0f : into * std::clamp(e.bounce, 0.0f, 1.0f));
+    if (into > 0.0f && !rests) {
+        p.age += p.lifetime * std::clamp(e.hitLoss, 0.0f, 1.0f);
+        play(p, When::Collision, world(at), rotate(instance.rotation, v));
+    }
+    p.position = local ? at : world(at);
+    p.velocity = local ? v : rotate(instance.rotation, v);
 }
 
 void Simulation::collide(Particle& p, const Emitter& e, const Instance& instance, Vec3 from) {
@@ -949,10 +1081,17 @@ uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3
                 const float z = particleMix(p.seed, kMixAxis) * 2.0f - 1.0f, a = particleMix(p.seed, kMixAxis + 16) * kTwoPi, r = std::sqrt(std::max(1.0f - z * z, 0.0f));
                 const float s = std::sin(p.rotation * 0.5f);
                 d.turn = {r * std::cos(a) * s, r * std::sin(a) * s, z * s, std::cos(p.rotation * 0.5f)};
+                if (e.orient == Orient::Fixed) d.turn = instance.rotation * axisAngle({0, 1, 0}, p.rotation);
+                else if (e.orient == Orient::Velocity) {
+                    const Vec3 way = normal(worldVelocity(p) * valueOf(e.speedScale, p, life, kMixSpeed));
+                    d.turn = (way == Vec3{} ? Quat{} : upTo(way)) * axisAngle({0, 1, 0}, p.rotation);
+                }
+                if (!(e.meshAngle == Vec3{})) d.turn = d.turn * turnedBy(e.meshAngle);
                 break;
             }
             case Draw::Sprite:
                 if (e.facing == Facing::Flat) d.flat = true, d.axis = rotate(instance.rotation, directionOf(e));
+                if (hasHeight(e)) d.tall = true, d.sizeEnd = d.size * std::max(valueOf(e.aspect, p, life, kMixAspect), 0.0f);
                 break;
             case Draw::Distortion: break;
             }
@@ -1116,7 +1255,7 @@ Cost measureCost(const Effect& effect) {
         float area = 0.0f;
         for (const Drawn& d : drawn) { // the renderer draws the whole square
             const float along = d.flat ? 0.0f : length(d.axis) * 2.0f;
-            area += std::min(along > 0.0f ? along * (d.size + d.sizeEnd) * 0.5f : d.size * d.size, screen);
+            area += std::min(along > 0.0f ? along * (d.size + d.sizeEnd) * 0.5f : d.size * (d.tall ? d.sizeEnd : d.size), screen);
         }
         area /= part;
         if (area / screen > cost.screens) cost.screens = area / screen, cost.worstAt = static_cast<float>(i) * kStep;

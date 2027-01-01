@@ -219,10 +219,10 @@ void App::drawParticle(ImDrawList& draw, const Drawn& p, const Place& place) {
         if (len < 1e-5f) return;
         x = {x.x / len, x.y / len, x.z / len};
         const Vec3 y{n.y * x.z - n.z * x.y, n.z * x.x - n.x * x.z, n.x * x.y - n.y * x.x};
-        const float s = std::sin(p.rotation), co = std::cos(p.rotation), h = p.size * 0.5f;
+        const float s = std::sin(p.rotation), co = std::cos(p.rotation), h = p.size * 0.5f, up = p.tall ? p.sizeEnd * 0.5f : h;
         const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
         for (int i = 0; i < 4; ++i) {
-            const float a = (corners[i][0] * co - corners[i][1] * s) * h, b = (corners[i][0] * s + corners[i][1] * co) * h;
+            const float cx = corners[i][0] * h, cy = corners[i][1] * up, a = cx * co - cy * s, b = cx * s + cy * co;
             float pixelsThere;
             if (!place({p.position.x + x.x * a + y.x * b, p.position.y + x.y * a + y.y * b, p.position.z + x.z * a + y.z * b}, q[i], pixelsThere)) return;
         }
@@ -245,7 +245,8 @@ void App::drawParticle(ImDrawList& draw, const Drawn& p, const Place& place) {
         const float s = std::sin(p.rotation), co = std::cos(p.rotation);
         const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
         for (int i = 0; i < 4; ++i) {
-            const float x = corners[i][0] * co - corners[i][1] * s, y = corners[i][0] * s + corners[i][1] * co;
+            const float cx = corners[i][0], cy = corners[i][1] * (p.tall && p.size > 0.0f ? p.sizeEnd / p.size : 1.0f);
+            const float x = cx * co - cy * s, y = cx * s + cy * co;
             q[i] = ImVec2(c.x + x * half, c.y - y * half);
         }
     }

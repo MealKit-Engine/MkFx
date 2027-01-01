@@ -28,6 +28,13 @@ struct SurfaceVertexCode {
     f32 maxOffset = 0.0f; // the file's //@vertex value: culling spheres grow by it
 };
 
+// For MaterialData::features, with kMaterialBlend: lit although it has an emissive color, not the magic look (a shop window with a neon sign).
+// Here and not in Mesh.h: a host with mesh types of its own needs nothing for it
+inline constexpr u32 kMaterialLitBlend = 16384u;
+
+// What of a mesh to draw: see-through materials (kMaterialBlend) go over everything solid, so DrawList::submit draws the two parts at different times
+enum class MeshPart : u8 { All, Solid, SeeThrough };
+
 // Instance data copied to the GPU as is (64 bytes, identical to the HLSL Instance struct).
 // The last 16 bytes are the transform of the previous frame, for the velocity of things that move on their own (TAA, motion blur): leave them out and the
 // instance is taken as standing still (only the camera moves it). setPreviousTransform fills them and sets kInstancePrev.
@@ -45,8 +52,10 @@ static_assert(sizeof(InstanceData) == 64, "InstanceData must match the HLSL layo
 inline constexpr u32 kInstanceChecker = 1u;   // checker pattern for floors
 inline constexpr u32 kInstanceHighlight = 2u; // editor selection highlight
 inline constexpr u32 kInstancePrev = 4u;        // prevPosition / prevRotation hold last frame's transform (setPreviousTransform)
+inline constexpr u32 kInstanceEmissiveShift = 3; // bits 3~7: own light 0..7.75 in steps of 0.25 (instanceEmissive, all opaque materials)
 inline constexpr u32 kInstanceLodShift = 8;    // editor view mode Lod: bits 8~9 = drawn LOD level
-// Per-instance style values (upper 16 bits of flags): changed by view/ from tick events
+// Per-instance style values (upper 22 bits of flags): changed by view/ from tick events
+inline constexpr u32 kInstanceGlowShift = 10;     // bits 10~15: glow 0..1 in 64 steps (instanceGlow, all opaque materials)
 inline constexpr u32 kInstanceFlashShift = 16;    // bits 16~23: flash 0..1 (blended toward white, all materials)
 inline constexpr u32 kInstanceDissolveShift = 24; // bits 24~31: dissolve progress 0..1 (kMaterialDissolve materials only)
 inline constexpr u32 kNoHighlight = 0xFFFFFFFFu;   // FrameParams::highlightMaterial: no material tinted
@@ -69,6 +78,20 @@ inline u32 instanceUnit8(f32 amount) { return static_cast<u32>((amount < 0.0f ? 
 inline u32 instanceFlash(u32 flags, f32 amount) { return (flags & ~(0xFFu << kInstanceFlashShift)) | (instanceUnit8(amount) << kInstanceFlashShift); }
 inline u32 instanceDissolve(u32 flags, f32 progress) {
     return (flags & ~(0xFFu << kInstanceDissolveShift)) | (instanceUnit8(progress) << kInstanceDissolveShift);
+}
+
+// Lights the object up in its own colors: its emissive gets up to four times as bright, and its edges and surface glow (in the rim color of a rim
+// material, else its base color toward white). Bloom spreads it. Not in water and translucent magic
+inline u32 instanceGlow(u32 flags, f32 amount) {
+    return (flags & ~(0x3Fu << kInstanceGlowShift)) | ((instanceUnit8(amount) >> 2) << kInstanceGlowShift);
+}
+
+// Makes one object shine in its own color, however dark its surroundings are: a lit lantern, a window at night, a button that is on. strength = times
+// its base color (1 = as bright as the color itself, above about 1.5 bloom spreads it, at most 7.75). It lights nothing around it: add a point light
+// for that. Not in water and translucent magic. out.add(mesh, {position, color, rotation, scale, instanceEmissive(flags, 2.0f)})
+inline u32 instanceEmissive(u32 flags, f32 strength) {
+    const f32 steps = (strength < 0.0f ? 0.0f : strength > 7.75f ? 7.75f : strength) * 4.0f + 0.5f;
+    return (flags & ~(31u << kInstanceEmissiveShift)) | (static_cast<u32>(steps) << kInstanceEmissiveShift);
 }
 
 // Editor view modes (what's expensive in the scene view, by color). Pipelines exist only in builds with debug UI; shipping builds have only None
@@ -120,7 +143,7 @@ struct ParticleLook {
     Vec3 position;       // center
     f32 size = 0.1f;     // across; along an axis: at its start
     Vec3 axis;           // half of the way from its start to its end; 0: a square that faces the camera. kLookFlat: the normal it lies across
-    f32 sizeEnd = 0.1f;  // across, at its end
+    f32 sizeEnd = 0.1f;  // across, at its end. kLookTall: the height of a square
     u32 color = 0xFFFFFFFFu;    // RGBA8 (sRGB), straight alpha, at its start (the bottom of a square)
     u32 colorEnd = 0xFFFFFFFFu; // at its end
     u32 rotation = 0;    // particleBits(radians); kLookSegment: packDirection of the path at its start
@@ -137,6 +160,8 @@ inline constexpr u32 kLookMultiply = 2u; // darkens what is behind by its color 
 inline constexpr u32 kLookLit = 4u;      // lit by the sun (with its shadow), the sky and the point lights
 inline constexpr u32 kLookSegment = 8u;  // a piece of a ribbon: soft across only, and its ends turn with the path so that pieces meet
 inline constexpr u32 kLookFlat = 16u;    // a square lying across `axis` (0: up, flat on the ground), turned by `rotation` in that plane
+inline constexpr u32 kLookSheet = 32u;   // with kLookSegment: a piece of a sheet that lies in the world (a weapon trail, Trail.h): rotation and frameMix are packDirection of its edges
+inline constexpr u32 kLookTall = 64u;   // a square (axis 0, or kLookFlat) that is a rectangle: size across, sizeEnd high, before it is turned
 inline constexpr u32 kMaxParticleLooksPerFrame = 32768; // beyond this, from the front (upload ring 3 MB)
 
 // GPU particles: one emitter whose particles live in a buffer of the graphics card and are moved there (shaders/GpuParticles.hlsl), for counts the CPU
@@ -360,11 +385,28 @@ struct ShadowSettings {
 inline constexpr u32 kMaxShadowCascades = 4;
 inline constexpr u32 kMaxLocalShadowSlots = 24;
 
+// Virtual sun shadows (Renderer::setVirtualShadows): sharp sun shadows from a large virtual map of which only a few pages exist
+struct VirtualShadowSettings {
+    bool enabled = false;
+    f32 texel = 0.006f; // meters per shadow texel of the finest level; level l has texel × 2^l
+    u32 levels = 4;     // 1..6 clipmap levels: the last reaches ShadowSettings::distance, each one before half as far
+    u32 pages = 64;     // most pages kept, 1..256 (512² each: 1 MB of video memory a page). Pages once made stay until shutdown
+};
+// Of the last view drawn with virtual shadows
+struct VirtualShadowStats {
+    u32 needed = 0;   // pages the view wants
+    u32 drawn = 0;    // of them drawn this frame (the rest came from the cache)
+    u32 missing = 0;  // wanted but the pool was full
+    u32 resident = 0; // pages made so far
+};
+
 // Post-processing (shaders/Post.hlsl): the host fills in its scene environment's values.
 // View values, unrelated to determinism. The scene is drawn in HDR (linear) and one uber pass tone maps it to the back buffer
 struct PostParams {
     bool toneMapping = true; // false: linear values are only clamped to sRGB (reflection probe baking). Bloom/LUT/effects are off too
     bool punchy = true;      // AgX "Punchy" look: more contrast and saturation than the flat base look
+    bool neutral = false;    // with toneMapping: no AgX. Colors up to 1 stay as they are (toon colors as painted), brighter ones keep their hue and
+                             // go to white; exposure, brightness, bloom, LUT, color blindness, FXAA, lens effects and HDR output work as with AgX
     f32 exposure = 0.0f;     // EV (2x = +1)
     u32 lut = 0;             // color grading LUT (createLut index, 0 = none)
     f32 bloomIntensity = 0.25f; // 0 = skip the bloom pass
@@ -460,6 +502,10 @@ struct FrameParams {
     f32 heightFogBase = 0.0f;
     f32 heightFogFalloff = 0.5f;
     f32 heightFogMaxOpacity = 0.92f;
+    // Probe global illumination in this box for the frame, in place of Renderer::setProbeGi's box and strength and on even when that is off (half sizes above 0;
+    // applyGiVolumes picks one of a scene's). The first view's counts. When the box changes, its probes start empty: the light fades in over about half a second
+    Vec3 giCenter{}, giHalfExtent{};
+    f32 giIntensity = 1.0f;
     // Blends the whole screen toward this color (linear) (screen flashes). 0 = none
     Vec3 tintColor{1.0f, 1.0f, 1.0f};
     f32 tintAmount = 0.0f;
@@ -546,6 +592,18 @@ using mkrhi::queryGpu;
 
 // GPU passes: sections that split frame GPU time for measurement (per-pass GPU budgets).
 // Passes not yet present (shadow/post/VFX) start being measured by the renderer when those features arrive (0 until then)
+// One static mesh's instances for Renderer::cullOnGpu (DrawList::submit)
+struct GpuCullMesh {
+    MeshId mesh;
+    const InstanceData* instances;
+    u32 count;
+};
+// What the last GPU culling pass did: instances tested, drawn (inside the frustum and not hidden), meshes drawn indirectly, instances inside
+// the frustum (inside - drawn = hidden behind other things)
+struct GpuCullStats {
+    u32 tested = 0, drawn = 0, meshes = 0, inside = 0;
+};
+
 enum class GpuPass : u8 { Opaque, Shadow, Post, Vfx, Ui, LightCull, Count };
 inline constexpr u32 kGpuPassCount = static_cast<u32>(GpuPass::Count);
 const char* gpuPassName(GpuPass pass); // "opaque", "shadow", ... (reports/logs, English)
@@ -558,6 +616,7 @@ struct RenderStats {
     bool gpuValid = false;
     f32 gpuFrameMs = 0.0f;
     f32 gpuPassMs[kGpuPassCount] = {};
+    f32 waitMs = 0.0f;          // of the time since the last beginFrame, how long the processor stood waiting for the GPU or the screen
     f32 resolutionScale = 1.0f; // main view 3D scale this frame (dynamic resolution)
 };
 
@@ -656,14 +715,37 @@ public:
     BoundingSphere meshBounds(MeshId mesh) const;
     // An alpha mask or dissolve material in the mesh (DrawList::submit draws these buckets last)
     bool meshAlphaClip(MeshId mesh) const;
-    // A kMaterialBlend material in the (static) mesh: DrawList::submit draws these buckets after everything else, back to front
+    // A kMaterialBlend material in the mesh: it has a see-through part, which DrawList::submit draws after everything solid, back to front. Never in a view
+    // mode, which draws all of a mesh as solid. meshBlendDraws: how many draw calls that part takes (a double-sided material two)
     bool meshBlend(MeshId mesh) const;
+    u32 meshBlendDraws(MeshId mesh) const;
+    bool meshSolid(MeshId mesh) const; // the mesh has a solid part too (other materials, or lit see-through ones that are opaque in places)
+    bool meshWater(MeshId mesh) const; // a kMaterialWater material in the (static) mesh
     Vec3 cameraPos() const; // this frame's FrameParams::cameraPos (front-to-back order)
     Vec3 cameraForward() const; // this frame's FrameParams::cameraForward (sprite back-to-front order)
     // Frustum of this frame's viewProj (made by beginFrame). DrawList::submit filters instances with it
     const Frustum& frustum() const;
     const Mat4& viewProj() const; // of the view being drawn (occlusion culling)
     void addCulled(u32 count); // for stats (DrawList::submit)
+
+    // Opt-in (off by default, nothing changes while off): the main view's static instances are culled by compute passes, which write a compacted
+    // instance list and the arguments of one indirect draw per mesh; the picture is the CPU path's. occlusion: instances hidden behind what is
+    // drawn are left out too (two rounds a frame against a depth pyramid, shaders/GpuCull.hlsl), without `occluder` boxes and without popping.
+    // Still drawn the CPU way: skinned, translucent and water meshes, meshes with a surface shader, everything while a view mode is on, the planar
+    // reflection, offscreen views and shadows. Every instance of a GPU culled mesh is uploaded each frame (64 bytes, +12 with point lights or
+    // probes), so more of the upload ring is used; RenderStats::instances counts them all. Pays off with many instances or much hidden; a small
+    // open scene gets slower. Shader hot reload does not rebuild the culled path's pipelines. Not on WebGPU
+    void setGpuCulling(bool enabled, bool occlusion = true);
+    bool gpuOcclusionCulling() const; // on and supported
+    bool gpuCullingSupported() const;
+    // Waits for the GPU and reads the last culling pass's counts back (tests, statistics overlays that accept the stall): outside a frame only
+    GpuCullStats gpuCullStats();
+    // For DrawList::submit: whether the mesh's instances may go to the GPU now, the culling pass itself (before the first draw of the view;
+    // false = didn't run, draw them as usual; meshes in ascending MeshId), then each mesh's draw
+    bool gpuCulls(MeshId mesh) const;
+    bool cullOnGpu(const GpuCullMesh* meshes, u32 count);
+    void drawGpuCulled(MeshId mesh);
+    void finishGpuCulling(); // after the last solid static mesh: the second round of occlusion culling (nothing without it)
 
     // Uploads a sky HDRI environment to the GPU and returns an index (FrameParams::environment). Not deleted: the user (ModelCache) reuses the index for the same HDRI
     u32 createEnvironment(const EnvironmentData& data);
@@ -704,7 +786,7 @@ public:
     // main view, through drawToTarget and the main view's DrawList), and a compute pass projects them onto the six axes (cosine weighted). Surfaces inside the box take their
     // ambient light from the eight probes around them instead of the sky ambient (fading out one probe spacing outside the box and where probes are still empty), so colored
     // walls tint their surroundings and a covered corner is darker; the faces see the volume's earlier values, so light bounces over the frames. Moving objects change it
-    // slowly (blend per update, 0.02..1). Limits: no shadows in the faces (sun light leaks through walls), static box, no occlusion between a probe and a surface. Cost
+    // slowly (blend per update, 0.02..1). Limits: one box at a time, walls thinner than a probe spacing still leak a little. Cost
     // scales with probesPerFrame (about 6 small scene draws each). Needs compute and the scene depth. Off at the Medium and Low quality levels. Call outside a frame
     void setProbeGi(bool enabled, Vec3 center = {}, Vec3 halfExtent = {4.0f, 2.0f, 4.0f}, u32 probesPerFrame = 2, f32 intensity = 1.0f, f32 blend = 0.2f);
     bool probeGiSupported() const;
@@ -736,6 +818,16 @@ public:
     void setScreenSpaceReflections(bool enabled, f32 intensity = 1.0f, f32 maxDistance = 20.0f, f32 maxRoughness = 0.6f);
     bool screenSpaceReflectionsSupported() const; // same condition as softParticlesSupported()
 
+    // Screen space traced global illumination (default off, shaders/Ssgi.hlsl): one bounce of indirect diffuse light per pixel, traced against the depth buffer. This is NOT
+    // hardware ray tracing: only surfaces on screen can bounce light; a ray that leaves the screen or finds nothing takes the ambient light the surface had anyway (the probe
+    // volume of setProbeGi where set, else the sky). The opaque meshes are drawn three more times (normal, albedo, ambient), then raysPerPixel (1-4) marches of 20 steps up to
+    // radius meters, a temporal accumulation and three edge aware blurs, all fullscreen at full resolution. intensity 0..4. Skinned meshes get it too (not the ones with a surface shader). With Toon or
+    // Unlit lighting it does nothing. Surface shaders' own albedo is not seen (the material's is used). Moving lights and objects trail by about ten frames; particles and
+    // transparent surfaces in front of an opaque one get its light too. Main view only; skipped while dynamic resolution scales the scene or a view mode is on. Quality
+    // Medium and Low switch it off. Not on WebGPU. Takes effect from the next frame
+    void setScreenSpaceGi(bool enabled, f32 intensity = 1.0f, f32 radius = 4.0f, u32 raysPerPixel = 2);
+    bool screenSpaceGiSupported() const;
+
     // Shadow cache (default off): the shadow passes skip an atlas (the sun cascades, the local light tiles) when a hash of everything they would draw is the same as the frame
     // that filled it: every instance and bone palette of the draw list, the material table, the wind (only when a wind material exists) and the atlas's light space matrices.
     // The result is the same picture as without it. It helps a still camera or still scene (the sun atlas) and local lights with a moving camera (the tiles don't follow the
@@ -743,6 +835,16 @@ public:
     // instance memory per frame (about 0.1 ms per 10000 instances). A mesh replaced in place under the same id isn't noticed until something else changes
     void setShadowCache(bool enabled);
     u32 shadowCacheHits() const; // atlas draws skipped since the renderer was made
+    // Opt-in (off by default, no cost when off): virtual sun shadows. The sun's map is a clipmap of levels cut into 512² pages in a grid fixed in light space; a page
+    // is made only where the view's frustum (up to ShadowSettings::distance) has something to receive a shadow, and is kept until what is inside it changes: a still
+    // scene draws no pages, a moving camera draws the newly seen ones, a moving caster the pages it touches and left. The sun turning, any material change (and, with
+    // wind or vertex shader materials, every frame) or the camera moving 50 m along the light redraws all. Pages come from the CPU's view of the frustum and the
+    // instances' bounding spheres, not from the visible pixels. The cascades are still drawn and are used where there is no page (volumetric fog and lit
+    // particles read only them), so this costs more than cascades alone when pages change; lower ShadowSettings::size to pay for it. With sunSoftness the
+    // edges are sharp at the contact and widen with the distance to the blocker: up to 12 texels from the pages, wider ones from the cascades (smoothFilter and
+    // cascadeBlend don't apply to the pages). Off while ShadowSettings::enabled is off, at quality level 0 and on WebGPU
+    void setVirtualShadows(const VirtualShadowSettings& settings);
+    VirtualShadowStats virtualShadowStats() const;
     // Opt-in (off by default, no cost when off): depth of field (shaders/Dof.hlsl). Two fullscreen draws at the end of the main view's scene (a circle of confusion from the
     // depth, then a 16 tap disc gather), before bloom, so highlights bloom after being blurred. focusDistance (meters) is sharp; blur grows behind it up to maxBlurPx pixels
     // (at infinity) and in front of it up to the same; sharpZone (0..0.9) widens the sharp zone as a fraction of maxBlurPx. Pixels with no blur around cost two reads.
@@ -809,6 +911,9 @@ public:
     void endReflection();
 
     // If false, this frame isn't drawn (minimized etc.).
+    // Waits until beginFrame can start right away. Called at the top of the frame, before input is read, it shortens the time from a key press to the screen
+    // by the time beginFrame would have waited. Optional
+    void waitForFrame();
     bool beginFrame(const FrameParams& params);
     // Split screen: finishes the view drawn so far and starts another one in the same frame, in its own FrameParams::viewport (views must not overlap;
     // what no view covers is black). Then submit that view's DrawList; the first view's list has to live until the frame ends. UI and other overlays come once,
@@ -816,12 +921,12 @@ public:
     // of that size; GpuTimes of the passes are the first view's. False (go on with the overlay) after kMaxViews and while a photo is taken.
     // Keep the order of the views from frame to frame
     bool nextView(const FrameParams& params);
-    // Draws instances of the same mesh in one draw call.
-    void drawInstances(MeshId mesh, const InstanceData* instances, u32 count);
-    // One skinned mesh (one draw call per character): bones is the palette (joint count, max 64)
+    // Draws instances of the same mesh in one draw call (and one more per see-through material).
+    void drawInstances(MeshId mesh, const InstanceData* instances, u32 count, MeshPart part = MeshPart::All);
+    // One skinned mesh (one draw call per character): bones is the palette (joint count, max kMaxSkinJoints: a vertex names its joints with 8 bits)
     // prevBones: see DrawList::addSkinned. offsets: vertices moved in the bind pose (packVertexOffsets), uploaded once per frame however many passes draw them
     void drawSkinned(MeshId mesh, const InstanceData& instance, const BoneMatrix* bones, u32 boneCount, const BoneMatrix* prevBones = nullptr,
-                     const PackedOffsets* offsets = nullptr);
+                     const PackedOffsets* offsets = nullptr, MeshPart part = MeshPart::All);
     bool meshSkinned(MeshId mesh) const;
     // Particles (DrawList::submit calls it after opaque 3D): one draw call, GPU pass Vfx
     void drawParticles(const Particle* particles, u32 count);

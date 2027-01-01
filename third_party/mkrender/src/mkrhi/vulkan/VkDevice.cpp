@@ -296,10 +296,7 @@ VkImageView createView(VkDevice device, VkImage image, VkFormat format, VkImageA
 }
 
 // The format a texture is created with: BC7/BC5 become RGBA8 on GPUs without BC (decoded at load)
-Format storedFormat(Format f, bool bc) {
-    if (bc || !isBlockCompressed(f)) return f;
-    return f == Format::Bc7Srgb ? Format::Rgba8Srgb : Format::Rgba8Unorm;
-}
+Format storedFormat(Format f, bool bc) { return bc ? f : formatWithoutBc(f); }
 
 VkFormat toVk(Format f) {
     switch (f) {
@@ -534,7 +531,9 @@ VkRenderPass Device::Impl::renderPass(VkFormat color, VkFormat depth, VkAttachme
     dependencies[1].srcSubpass = 0;
     dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
     for (VkSubpassDependency& d : dependencies) {
-        d.srcStageMask = d.dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        // The side inside the pass may name only graphics stages (VUID-VkRenderPassCreateInfo-pDependencies-00837, 00838)
+        d.srcStageMask = d.srcSubpass == VK_SUBPASS_EXTERNAL ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+        d.dstStageMask = d.dstSubpass == VK_SUBPASS_EXTERNAL ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
         d.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         d.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     }
@@ -702,7 +701,7 @@ bool Device::init(const DeviceDesc& desc) {
         return false;
     };
 
-    if (volkInitialize() != VK_SUCCESS) return fail("Vulkan is not available (" MKRHI_VULKAN_LOADER " not found). Update the GPU driver.");
+    if (loadVulkan() != VK_SUCCESS) return fail("Vulkan is not available (" MKRHI_VULKAN_LOADER " not found). Update the GPU driver.");
     if (volkGetInstanceVersion() < VK_API_VERSION_1_1)
         return fail("Vulkan 1.1 is required, but the Vulkan loader is " + versionText(volkGetInstanceVersion()) +
                     ". Update the GPU driver.");
@@ -1159,7 +1158,8 @@ Buffer Device::createStorageBuffer(u64 bytes) {
     entry.bytes = bytes;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = bytes;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     VK(vmaCreateBuffer(m->allocator, &bci, &aci, &entry.buffer, &entry.allocation, nullptr));
@@ -1447,27 +1447,8 @@ Texture Device::renderTargetTexture(RenderTarget target) const { return {target 
 
 Texture Device::createTexture(const TextureInit& given) {
     // No BC on this GPU: every face and mip decoded to RGBA8, packed in the same order (BcDecode.h)
-    TextureInit init = given;
     std::vector<u8> decoded;
-    if (storedFormat(given.format, m->bcTextures) != given.format) {
-        init.format = storedFormat(given.format, false);
-        const u32 faces = given.cube ? 6u : 1u;
-        u64 total = 0;
-        for (u32 face = 0; face < faces; ++face)
-            for (u32 mip = 0; mip < given.mipLevels; ++mip)
-                total += textureMipBytes(init.format, std::max(1u, given.width >> mip), std::max(1u, given.height >> mip));
-        decoded.resize(total);
-        const u8* src = static_cast<const u8*>(given.data);
-        u8* dst = decoded.data();
-        for (u32 face = 0; face < faces; ++face)
-            for (u32 mip = 0; mip < given.mipLevels; ++mip) {
-                const u32 w = std::max(1u, given.width >> mip), h = std::max(1u, given.height >> mip);
-                decodeBcToRgba8(given.format, w, h, src, dst);
-                src += textureMipBytes(given.format, w, h);
-                dst += textureMipBytes(init.format, w, h);
-            }
-        init.data = decoded.data();
-    }
+    const TextureInit init = m->bcTextures ? given : textureWithoutBc(given, decoded);
     Impl::TextureEntry entry;
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -1559,6 +1540,12 @@ void Device::destroyTexture(Texture texture) {
 
 u32 Device::textureIndex(Texture texture) const { return m->textures[texture.id - 1].slot; }
 
+VkRenderPass Device::Impl::pipelinePass(Target target, VkFormat color) {
+    const bool shadow = target == Target::Shadow;
+    return renderPass(shadow ? VK_FORMAT_UNDEFINED : color, target == Target::Scene || shadow ? kDepthFormat : VK_FORMAT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                      VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+}
+
 VkPipeline Device::Impl::buildPipeline(const PipelineDesc& desc, VkFormat colorFormat) {
     Impl* m = this;
     auto module = [&](const ShaderCode& code) {
@@ -1612,7 +1599,7 @@ VkPipeline Device::Impl::buildPipeline(const PipelineDesc& desc, VkFormat colorF
     if ((scene && desc.depthTest) || shadow) {
         depth.depthTestEnable = VK_TRUE;
         depth.depthWriteEnable = desc.depthWrite || shadow ? VK_TRUE : VK_FALSE;
-        depth.depthCompareOp = VK_COMPARE_OP_GREATER; // reversed-Z
+        depth.depthCompareOp = desc.depthEqual ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER; // reversed-Z
     }
     VkPipelineColorBlendAttachmentState blend{};
     blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -1649,8 +1636,7 @@ VkPipeline Device::Impl::buildPipeline(const PipelineDesc& desc, VkFormat colorF
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dynamics;
     // Any render pass with the same attachment formats is compatible (load/store operations don't matter)
-    const VkRenderPass pass = m->renderPass(shadow ? VK_FORMAT_UNDEFINED : colorFormat, scene || shadow ? kDepthFormat : VK_FORMAT_UNDEFINED,
-                                            VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+    const VkRenderPass pass = m->pipelinePass(desc.target, colorFormat);
 
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     ci.renderPass = pass;
@@ -1676,10 +1662,13 @@ VkPipeline Device::Impl::buildPipeline(const PipelineDesc& desc, VkFormat colorF
     return pipeline;
 }
 
+VkFormat Device::Impl::colorFormat(Target target) const {
+    return target == Target::Overlay ? swapchainFormat : target == Target::Present ? presentFormat : kHdrFormat;
+}
+
 Pipeline Device::createPipeline(const PipelineDesc& desc) {
-    m->pipelines.push_back(m->buildPipeline(desc, desc.target == Target::Overlay ? m->swapchainFormat
-                                                  : desc.target == Target::Present ? m->presentFormat
-                                                                                   : kHdrFormat));
+    if (m->batch.open) m->batch.items.push_back({m->pipelines.size(), false, desc, {}});
+    m->pipelines.push_back(m->batch.open ? VK_NULL_HANDLE : m->buildPipeline(desc, m->colorFormat(desc.target)));
     m->pipelineIsCompute.push_back(0);
     std::unique_ptr<Impl::OverlayPipeline> overlay;
     if (desc.target == Target::Overlay) {
@@ -1691,22 +1680,42 @@ Pipeline Device::createPipeline(const PipelineDesc& desc) {
     return {static_cast<u32>(m->pipelines.size())};
 }
 
-Pipeline Device::createComputePipeline(const ComputePipelineDesc& desc) {
+VkPipeline Device::Impl::buildComputePipeline(const ComputePipelineDesc& desc) {
     VkShaderModuleCreateInfo mci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mci.codeSize = desc.cs.size;
     mci.pCode = static_cast<const u32*>(desc.cs.data);
     VkShaderModule mod = VK_NULL_HANDLE;
-    VK(vkCreateShaderModule(m->device, &mci, nullptr, &mod));
+    VK(vkCreateShaderModule(device, &mci, nullptr, &mod));
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "CSMain"};
-    ci.layout = m->pipelineLayout;
+    ci.layout = pipelineLayout;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VK(vkCreateComputePipelines(m->device, m->pipelineCache, 1, &ci, nullptr, &pipeline));
-    vkDestroyShaderModule(m->device, mod, nullptr);
-    m->pipelines.push_back(pipeline);
+    VK(vkCreateComputePipelines(device, pipelineCache, 1, &ci, nullptr, &pipeline));
+    vkDestroyShaderModule(device, mod, nullptr);
+    return pipeline;
+}
+
+Pipeline Device::createComputePipeline(const ComputePipelineDesc& desc) {
+    if (m->batch.open) m->batch.items.push_back({m->pipelines.size(), true, {}, desc});
+    m->pipelines.push_back(m->batch.open ? VK_NULL_HANDLE : m->buildComputePipeline(desc));
     m->pipelineIsCompute.push_back(1);
     m->overlayPipelines.push_back(nullptr);
     return {static_cast<u32>(m->pipelines.size())};
+}
+
+void Device::beginPipelines() {
+    if (m) m->batch.open = true;
+}
+
+void Device::endPipelines() {
+    if (!m || !m->batch.open) return;
+    m->batch.open = false;
+    const std::vector<detail::PipelineBatch::Item> items = std::exchange(m->batch.items, {});
+    for (const auto& item : items) // the render passes are made here, so the threads only look them up
+        if (!item.compute) m->pipelinePass(item.graphics.target, m->colorFormat(item.graphics.target));
+    detail::PipelineBatch::run(items, [this](const detail::PipelineBatch::Item& item) {
+        m->pipelines[item.slot] = item.compute ? m->buildComputePipeline(item.cs) : m->buildPipeline(item.graphics, m->colorFormat(item.graphics.target));
+    });
 }
 
 bool Device::recreatePipeline(Pipeline pipeline, const ComputePipelineDesc& desc) {
@@ -1755,6 +1764,14 @@ bool waitFence(VkDevice device, VkFence fence, const char* what) {
 }
 } // namespace
 
+void Device::waitForFrame() {
+    if (!m || m->inFrame || !m->swapchain || m->swapchainDirty) return;
+    const detail::WaitTimer timer(m->waitMs);
+    waitFence(m->device, m->frames[m->frameIndex].fence, "waitForFrame");
+}
+
+f64 Device::waitMs() const { return m ? m->waitMs : 0.0; }
+
 bool Device::beginFrame() {
     if (!m || m->width == 0 || m->height == 0) return false;
     if (m->swapchainDirty || !m->swapchain) {
@@ -1764,9 +1781,12 @@ bool Device::beginFrame() {
         if (!made) return false;
     }
     Impl::Frame& frame = m->frames[m->frameIndex];
-    if (!waitFence(m->device, frame.fence, "beginFrame")) return false;
-    const VkResult acquired =
-        vkAcquireNextImageKHR(m->device, m->swapchain, 1'000'000'000ull, frame.imageAcquired, VK_NULL_HANDLE, &m->imageIndex);
+    VkResult acquired = VK_NOT_READY;
+    {
+        const detail::WaitTimer timer(m->waitMs);
+        if (!waitFence(m->device, frame.fence, "beginFrame")) return false;
+        acquired = vkAcquireNextImageKHR(m->device, m->swapchain, 1'000'000'000ull, frame.imageAcquired, VK_NULL_HANDLE, &m->imageIndex);
+    }
     if (acquired == VK_TIMEOUT || acquired == VK_NOT_READY) { // no image in 1 s: drop this frame and rebuild the swap chain
         MKRHI_WARN("[Vulkan] vkAcquireNextImageKHR timed out, recreating the swap chain");
         m->swapchainDirty = true;
@@ -1915,7 +1935,11 @@ void Device::endFrame(bool vsync, Capture* capture, PixelRead* reads, u32 readCo
     present.swapchainCount = 1;
     present.pSwapchains = &m->swapchain;
     present.pImageIndices = &m->imageIndex;
-    const VkResult presented = vkQueuePresentKHR(m->queue, &present);
+    VkResult presented = VK_SUCCESS;
+    {
+        const detail::WaitTimer timer(m->waitMs); // blocks on some drivers while the screen is behind
+        presented = vkQueuePresentKHR(m->queue, &present);
+    }
 #if defined(__ANDROID__)
     // Android says suboptimal whenever the swap chain isn't pre-rotated to the screen (preTransform != currentTransform): that's
     // the compositor rotating it, not a reason to rebuild
@@ -2181,8 +2205,13 @@ void CommandList::setIndexBuffer(Buffer buffer) {
                          b.usage == BufferUsage::Index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
 }
 
-void CommandList::drawIndexed(u32 indexCount, u32 instanceCount) {
-    vkCmdDrawIndexed(m_device->impl()->current(), indexCount, instanceCount, 0, 0, 0);
+void CommandList::drawIndexed(u32 indexCount, u32 instanceCount, u32 firstIndex) {
+    vkCmdDrawIndexed(m_device->impl()->current(), indexCount, instanceCount, firstIndex, 0, 0);
+}
+
+void CommandList::drawIndexedIndirect(Buffer args, u64 offset) {
+    Device::Impl* m = m_device->impl();
+    vkCmdDrawIndexedIndirect(m->current(), m->buffers[args.id - 1].buffer, offset, 1, sizeof(VkDrawIndexedIndirectCommand));
 }
 
 void CommandList::draw(u32 vertexCount, u32 instanceCount) {
@@ -2247,7 +2276,7 @@ void CommandList::copyToTexture(Texture texture, u32 x, u32 y, u32 width, u32 he
 std::string gpuMinimumError(const GpuInfo& info) { return info.unsupported; }
 
 bool queryGpu(GpuInfo& out, std::string* error) {
-    if (volkInitialize() != VK_SUCCESS) {
+    if (loadVulkan() != VK_SUCCESS) {
         if (error) *error = "Vulkan is not available (" MKRHI_VULKAN_LOADER " not found)";
         return false;
     }
