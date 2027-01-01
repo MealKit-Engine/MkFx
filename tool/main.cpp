@@ -207,7 +207,67 @@ int change(const std::string& project, const std::string& name, float size, floa
 
 } // namespace
 
+namespace {
+
+// --help. Windows: these are programs without a console, and SDL_Log reaches the one they were started from
+const char* const kHelp = R"HELP(Usage: MkFx [options]
+
+Window:
+  --project <folder>      open this MealKit project
+  --file <effect or .fx>  open it;  --emitter <name>
+  --import <picture>...   open with the import of these pictures
+  --lang <code>           language of this run (en, ko, ...)
+  --theme <name>          dark, light, contrast or system
+  --ui-scale <percent>    size of text and controls;  --text-size <percent>
+  --size <w>x<h>          window size
+  --command <name>        run a command once the window is up (may repeat)
+  --palette <text>        open the command palette with this text
+  --frames <n>            quit after n frames;  --capture <png> saves the last one
+  --click <x>,<y>, --press <key>   with --frames: input for screen checks
+  --version               print the version
+  --help, -h              print this
+
+Without a window, in every tool:
+  --uses <asset> --project <folder>                 where the project names it
+  --rename-asset <asset> --to <new path> --project <folder> [--dry-run] [--anyway]
+  --undo-rename --project <folder> [--dry-run]      takes the last rename back
+
+Without a window:
+  --check <file.fx>...    problems and values out of range
+  --convert <file.fx>...  write each file in the newest format
+  --write <effects/<name>.fx> --from <text file> --project <folder> [--base <text file>] [--dry-run]
+                          the whole new text of a file, checked first
+  --undo-write <effects/<name>.fx> --project <folder> [--dry-run]
+  --check-files --project <folder>    the same check of every file, writing nothing
+  --check-file <effects/<name>.fx> --project <folder>
+  --rename <effect> <new name> --project <folder>
+  --cost --project <folder> [--file <name>] [--max-screens <n>]
+  --resize <factor> [--retime <factor>] --project <folder> --file <name>
+  --pack <out.png> [--columns <n>] [--cell <pixels>] [--black-is-clear] <picture>...
+  --bake <out.png> --project <folder> --file <name> [--columns <n>] [--rows <n>] [--cell <pixels>]
+  --library [<name> --project <folder>]   the built-in pictures
+  --picture <out.png> --project <folder> --file <effect> [--at <s>] [--size <w>x<h>]
+            [--behind floor|<scene or model>] [--fog <density>] [--overdraw]
+  --golden --project <folder> [--file <effect>] [--update]
+)HELP";
+
+bool printedHelp(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--help") != 0 && std::strcmp(argv[i], "-h") != 0) continue;
+#ifdef _WIN32
+        SDL_Log("%s", kHelp);
+#else
+        std::fputs(kHelp, stdout);
+#endif
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
+    if (printedHelp(argc, argv)) return 0;
     if (const int code = mkcontract::runReferences(argc, argv); code >= 0) return code; // --uses, --rename-asset, --undo-rename: no window
     std::string project, file, emitter, renameFrom, renameTo;
     std::vector<std::string> checks, imports;
