@@ -668,11 +668,11 @@ emitter dust
     node 1 step 52 0
     node 2 axis 0 0
     set 2 center 0 0 0
-    node 3 position 0 13
-    node 4 split 12 13
+    node 3 position 0 17
+    node 4 split 12 17
     node 5 formula 27 0
     set 5 text a * 5 + b * ((0.25 + 0.35 * d) - c) * 5 + vec(0, 1.3, 0)
-    node 6 note 27 15
+    node 6 note 27 18
     set 6 text a: around the axis\nb: back to the funnel's width, which grows with the height d\nvec: upward
     link 2.around 5.a
     link 2.outward 5.b
@@ -701,7 +701,7 @@ emitter bits
     set 2 center 0 0 0
     node 3 formula 16 0
     set 3 text a * 7 + b * (1.1 - c) * 3 + vec(0, 1.1, 0)
-    node 4 swirl 16 13
+    node 4 swirl 16 17
     set 4 size 0.8
     set 4 strength 2
     node 5 add 31 0
@@ -729,20 +729,20 @@ emitter energy
   size 0 0.08, 0.3 0.26, 1 0.06
   color 0 #40C0FF00, 0.2 #40C0FF, 0.7 #FFFFFF, 1 #8060FF00
   graph
-    node 1 step 45 0
-    node 2 pull 27 0
+    node 1 step 48 0
+    node 2 pull 14 0
     set 2 to 0 1 0
-    node 3 curve 12 4
+    node 3 curve 0 0
     set 3 curve 0 9, 0.5 14 hold, 0.51 -45, 0.6 0
-    node 4 axis 0 13
+    node 4 axis 14 13
     set 4 center 0 1 0
-    node 5 formula 16 13
+    node 5 formula 30 0
     set 5 text a + b * 3
-    node 6 look 45 13
-    node 7 settings 16 22
-    node 8 random 0 27
-    node 9 age 0 34
-    node 10 formula 30 22
+    node 6 look 48 30
+    node 7 settings 14 30
+    node 8 random 0 30
+    node 9 age 0 44
+    node 10 formula 30 30
     set 10 text a * (0.7 + 0.3 * sin(b * 12 + c * 40))
     link 3.value 2.strength
     link 2.force 5.a
