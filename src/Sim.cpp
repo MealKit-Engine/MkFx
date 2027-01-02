@@ -339,6 +339,8 @@ uint32_t Simulation::open(uint32_t effect, Vec3 position, Quat rotation, float s
     if (m_free.empty()) m_instances.emplace_back();
     else index = m_free.back(), m_free.pop_back();
     Instance& instance = m_instances[index];
+    // A slot used again keeps its buffers, so that a spawn allocates nothing once effects have come and gone
+    std::vector<double> rateDebt = std::move(instance.rateDebt), distanceDebt = std::move(instance.distanceDebt);
     instance = {};
     instance.effect = effect;
     instance.position = instance.before = position;
@@ -347,8 +349,10 @@ uint32_t Simulation::open(uint32_t effect, Vec3 position, Quat rotation, float s
     instance.play = m_plays++;
     instance.used = instance.emitting = true;
     instance.held = held;
-    instance.rateDebt.resize(m_effects[effect].emitters.size());
-    instance.distanceDebt.resize(m_effects[effect].emitters.size());
+    rateDebt.assign(m_effects[effect].emitters.size(), 0.0);
+    distanceDebt.assign(m_effects[effect].emitters.size(), 0.0);
+    instance.rateDebt = std::move(rateDebt);
+    instance.distanceDebt = std::move(distanceDebt);
     ++m_live;
     emission(index, 0.0f, true);
     runEvents(0.0f);
@@ -482,7 +486,7 @@ void Simulation::emission(uint32_t index, float dt, bool first) {
     bool waiting = false;
     for (uint32_t i = 0; i < emitters; ++i) {
         if (!m_effects[m_instances[index].effect].played[i]) continue;
-        const Emitter e = emittersOf(m_instances[index])[i]; // a copy: emit may add instances' particles, never emitters, but keeps this simple
+        const Emitter& e = emittersOf(m_instances[index])[i]; // stays: emit adds particles and events, never instances or emitters
         const Instance& instance = m_instances[index];
         const float amount = share(instance);
         // The emitter's own clock. A prewarmed one is ahead, and its first call catches up
@@ -541,7 +545,8 @@ void Simulation::emission(uint32_t index, float dt, bool first) {
                     emit(index, i, 1, static_cast<float>(to - at), originOf(m_instances[index], along(at)));
                 }
             };
-            if (e.rateOverTime == Curve{1.0f}) {
+            static const Curve kSteady{1.0f}; // built once: a Curve holds its keys on the heap
+            if (e.rateOverTime == kSteady) {
                 run(t0, t1, perSecond);
             } else {
                 const RateSlices slices(e.duration);
