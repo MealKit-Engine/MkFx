@@ -88,6 +88,8 @@ void App::drawTransformDialog() {
     form::slider("##size", &m_size, 0.1f, 10.0f, "x %.2f", ImGuiSliderFlags_Logarithmic);
     form::label(tr("Speed"), tr("How fast it plays: 0.5 is half as fast and takes twice as long"));
     form::slider("##speed", &m_speed, 0.1f, 10.0f, "x %.2f", ImGuiSliderFlags_Logarithmic);
+    if (d && std::any_of(d->fx.emitters.begin(), d->fx.emitters.end(), [](const Emitter& e) { return !e.graph.nodes.empty(); }))
+        ImGui::TextDisabled("%s", tr("Numbers in node graphs stay as they are: change those by hand."));
     const bool apply = mkkit::actionButton(kIconApply, tr("Apply"), {.primary = true, .iconFont = iconFont}) || mkkit::confirmPressed();
     ImGui::SameLine();
     const bool cancel = mkkit::actionButton(kIconCancel, tr("Cancel"), {.iconFont = iconFont}) || mkkit::cancelPressed();

@@ -3,6 +3,7 @@
 // The particle update of the engine (module-feedback) and of MkFx's preview: random numbers (PCG32 with the feedback seed), spawn shape,
 // integration and look over life. View side only: never part of a game's simulation.
 #include "mkfx/Effect.h"
+#include "mkfx/Graph.h"
 
 #include <cstdint>
 #include <functional>
@@ -61,6 +62,9 @@ struct Particle {
     uint32_t instance = 0, emitter = 0;
     uint32_t id = 0, link = 0;          // link: the id of the particle that played its emitter (a ribbon joins those of one link)
     uint64_t order = 0; // which play and which of its emitters: the drawing order
+    // Only for an emitter with a graph
+    uint32_t number = 0; // born as the how manieth of its emitter and play
+    float memory[4] = {};
 };
 
 // What the renderer gets per particle (render::Particle without the packing)
@@ -100,6 +104,8 @@ struct GpuEmitter {
     float dt = 0.0f, time = 0.0f;
     uint32_t births = 0, firstBirth = 0; // born before these
     uint32_t capacity = 0; // room for all that live at once
+    std::vector<uint32_t> graph; // its graph as the graphics card reads it (Graph.h packed()), empty: none
+    bool graphLook = false;      // that one says what its particles look like
 };
 
 // All live particles of a set of effects. Effects are added once and played by number; setting one again (hot reload, an edit in MkFx)
@@ -163,6 +169,7 @@ private:
         std::vector<std::vector<uint32_t>> children[3]; // [When][emitter]: the emitters its particles play
         std::vector<char> played;      // by the effect itself
         std::vector<char> gpu;         // could be moved by the graphics card
+        std::vector<Program> graphs;   // of each emitter, empty for one without
         uint32_t alive = 0;            // particles of all its plays
     };
     struct Gpu {
@@ -185,6 +192,7 @@ private:
         std::vector<Emitter> emitters; // for its own params
         std::vector<double> rateDebt, distanceDebt; // the part of a particle that is due, per emitter
         std::vector<Gpu> gpu;          // per emitter, empty: none was needed
+        std::vector<uint32_t> born;    // per emitter, for GraphInput::Number. Empty: no graph
         Vec3 target;                   // aim
         bool aimed = false;
     };
@@ -222,7 +230,23 @@ private:
     void sortParticles();
     Vec3 worldPosition(const Particle& p) const;
     Vec3 worldVelocity(const Particle& p) const;
-    void move(Particle& p, const Emitter& e, const Instance& instance, float dt);
+    struct Push { // what a graph gives a particle for a step, in the space the particle moves in
+        uint32_t has = 0; // bits by GraphOutput
+        Vec3 force, velocity, position;
+    };
+    template <bool kPushed>
+    void move(Particle& p, const Emitter& e, const Instance& instance, float dt, const Push& push); // not pushed: an emitter without a graph has nothing to ask
+    const Program* graphOf(const Instance& instance, uint32_t emitter, GraphPhase phase) const; // null: nothing to do at that moment
+    std::vector<Vec4> graphConstants(const Program& program, const Instance& instance) const;
+    void fillGraph(Machine& machine, const Program::Part& part, const Particle* particles, uint32_t count, const Emitter& e, const Instance& instance, float dt) const;
+    void pushes(Machine& machine, const Program& program, Particle* particles, uint32_t count, const Emitter& e, const Instance& instance, float dt, Push* out) const;
+    struct GraphLook {
+        float size, alpha, angle; // angle: radians
+        Vec3 color;
+    };
+    Color fieldLook(const Particle& p, const Emitter& e, float& size) const; // by the emitter's fields
+    static void applyLook(const GraphLook& look, uint32_t has, float& size, Color& color);
+    void graphLooks(const Program& program, size_t from, size_t to, const Emitter& e, const Instance& instance, std::vector<GraphLook>& out) const;
     void drawRun(std::vector<Drawn>& out, size_t from, size_t to, const Emitter& e) const;
     void collide(Particle& p, const Emitter& e, const Instance& instance, Vec3 from);
     void hitColliders(Particle& p, const Emitter& e, const Instance& instance, Vec3 from);

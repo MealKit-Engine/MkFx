@@ -21,6 +21,11 @@
 //   emitter puffs
 //     from sparks                  <- played by the particles of another emitter, here where each one hits something
 //     when collision
+//     graph                        <- a node graph: its particles' own behavior (mkfx/Graph.h has the nodes and what they do)
+//       node 1 step 400 0          <- number, kind, and its place on the canvas
+//       node 2 swirl 100 0
+//       set 2 scale 0.5            <- a number typed on a pin, or the node's own value, curve, gradient or text
+//       link 2.vector 1.force      <- from an output to an input
 //
 // Format 1 (one emitter, its fields without a block) is still read and becomes one emitter named "main" that gives the same particles.
 #include <cstddef>
@@ -143,6 +148,30 @@ inline constexpr const char* kColliderNames[] = {"plane", "sphere", "box"};
 // model's up points the way it moves
 enum class Orient : uint32_t { Tumble, Fixed, Velocity };
 
+// A node graph of an emitter: what its particles do beyond the fields below. Only the data; mkfx/Graph.h has the kinds of nodes and turns a
+// graph into the program that the simulation and the graphics card run
+struct GraphNode {
+    int id = 0; // above 0
+    std::string kind;
+    float x = 0.0f, y = 0.0f;   // on the canvas
+    std::vector<Vec3> in;       // one per input pin: the numbers typed there, used while nothing is connected
+    Vec3 value;                 // of a number, a vector or a color (0..1, sRGB)
+    std::string text;           // a parameter's name, a formula, a note
+    Curve curve;
+    Gradient gradient;
+    bool operator==(const GraphNode&) const = default;
+};
+struct GraphLink {
+    int from = 0, out = 0, to = 0, in = 0; // node and pin
+    bool operator==(const GraphLink&) const = default;
+};
+struct Graph {
+    std::vector<GraphNode> nodes; // by number
+    std::vector<GraphLink> links; // by the input they go to
+    bool empty() const { return nodes.empty(); }
+    bool operator==(const Graph&) const = default;
+};
+
 // One source of particles in an effect
 struct Emitter {
     std::string name = "main";
@@ -190,6 +219,7 @@ struct Emitter {
     float floor = 0.0f; // Collide::Floor: its height above the effect
     float bounce = 0.4f, friction = 0.2f, hitLoss = 0.0f;
     std::vector<Collider> colliders; // shapes in the way, besides `collide`
+    Graph graph; // what a pin of its results isn't connected to stays as the fields here say
     // Look
     Draw draw = Draw::Sprite;
     Facing facing = Facing::Camera; // Sprite
@@ -257,13 +287,13 @@ struct Effect {
 const Param* findParam(const Effect& effect, std::string_view name);
 const std::string* boundParam(const Emitter& emitter, std::string_view field); // null: the field has no parameter
 void bindParam(Emitter& emitter, std::string_view field, std::string_view param); // param "": none
-// The emitter with its parameters multiplied in, as the simulation uses it. params: the values to use (an effect's own when they are its)
+// The emitter with its parameters multiplied in, as the simulation uses it (without its graph: that one is compiled). params: the values to use (an effect's own when they are its)
 Emitter resolved(const Emitter& emitter, const std::vector<Param>& params);
 
 // One number at the start of the text, with a point whatever the user's language says. Where it ends, or null: there is none, or it is out of range
 const char* readFloat(const char* text, const char* end, float& out);
 
-enum class Kind { UInt, Float, Vec3, Curve, Gradient, Choice, Text, Bursts, Colliders };
+enum class Kind { UInt, Float, Vec3, Curve, Gradient, Choice, Text, Bursts, Colliders, Graph };
 
 // One emitter field: the key in the file, texts (English; a tool shows them through tr()), the inspector group and the slider range
 // (values outside it are still kept: the file is the truth)
@@ -339,9 +369,14 @@ std::string write(const Effect& effect, const Effect* base = nullptr);
 std::string copyEmitters(const Effect& effect, const std::vector<size_t>& emitters);
 int pasteEmitters(Effect& effect, std::string_view text, size_t before);
 
-// Text of one value with its "* <param>": shortest floats that read back, colors #RRGGBB or #RRGGBBAA
+// Text of one value with its "* <param>": shortest floats that read back, colors #RRGGBB or #RRGGBBAA. A graph: its lines
 std::string formatValue(const Emitter& emitter, const Field& field);
 bool parseValue(Emitter& emitter, const Field& field, std::string_view text);
+
+std::string formatCurve(const Curve& curve);
+std::string formatGradient(const Gradient& gradient);
+bool parseCurve(std::string_view text, Curve& curve);
+bool parseGradient(std::string_view text, Gradient& gradient);
 
 // The name of an effect, an emitter or a parameter: letters, digits, _ and -
 bool validName(std::string_view name);

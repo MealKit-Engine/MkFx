@@ -2,6 +2,8 @@
 // their line in every strings/<code>.txt (engine docs/TOOL_DESIGN.md section 4: every visible string goes through tr())
 #include "mkfx/Effect.h"
 #include "mkfx/Presets.h"
+#include "mkfx/Graph.h"
+#include "GraphStarts.h"
 #include "Library.h"
 #include "Templates.h"
 
@@ -14,6 +16,8 @@ int main() {
     for (const mkfx::Field& f : mkfx::fields()) need(f.label), need(f.tooltip), need(f.group);
     for (const mkfx::Preset& p : mkfx::tool::builtinPresets()) need(p.name);
     for (const mkfx::tool::LibraryPicture& p : mkfx::tool::libraryPictures()) need(p.name);
+    for (const mkfx::GraphKind& k : mkfx::graphKinds()) need(k.label), need(k.tooltip), need(k.group);
+    for (const mkfx::tool::GraphStart& s : mkfx::tool::graphStarts()) need(s.name), need(s.tooltip);
     // What the inspector says about an emitter the graphics card can't move
     const auto reason = [&](void (*edit)(mkfx::Effect&)) {
         mkfx::Effect fx;

@@ -646,6 +646,126 @@ emitter burst
   color 0 #FFFFFF, 0.2 #FF60A0, 1 #8020FF00 | 0 #FFFFFF, 0.2 #40E0FF, 1 #2040FF00
   light 0.3
 )"},
+        {"tornado", trn("Tornado"), R"(@format effect 2
+emitter dust
+  rate 80
+  loop yes
+  duration 2
+  count 0
+  lifetime 3
+  lifetimeRandom 0.2
+  shape ring
+  radius 0.5
+  speed 0
+  gravity 0
+  texture textures/mkfx/smoke.png
+  blend alpha
+  size 0 0.2, 1 0.9 | 0 0.3, 1 1.2
+  color 0 #A8977800, 0.15 #A8977890, 0.7 #8C7C6470, 1 #8C7C6400
+  spin 1
+  sort distance
+  graph
+    node 1 step 52 0
+    node 2 axis 0 0
+    set 2 center 0 0 0
+    node 3 position 0 13
+    node 4 split 12 13
+    node 5 formula 27 0
+    set 5 text a * 5 + b * ((0.25 + 0.35 * d) - c) * 5 + vec(0, 1.3, 0)
+    node 6 note 27 15
+    set 6 text a: around the axis\nb: back to the funnel's width, which grows with the height d\nvec: upward
+    link 2.around 5.a
+    link 2.outward 5.b
+    link 2.distance 5.c
+    link 3.position 4.vector
+    link 4.y 5.d
+    link 5.result 1.velocity
+emitter bits
+  rate 25
+  loop yes
+  duration 2
+  count 0
+  lifetime 2.5
+  shape ring
+  radius 0.9
+  speed 0
+  gravity 0
+  texture textures/mkfx/leaf.png
+  blend alpha
+  size 0.08 | 0.14
+  spin 6
+  color 0 #6B5A3CFF, 0.85 #6B5A3CFF, 1 #6B5A3C00
+  graph
+    node 1 step 42 0
+    node 2 axis 0 0
+    set 2 center 0 0 0
+    node 3 formula 16 0
+    set 3 text a * 7 + b * (1.1 - c) * 3 + vec(0, 1.1, 0)
+    node 4 swirl 16 13
+    set 4 size 0.8
+    set 4 strength 2
+    node 5 add 31 0
+    link 2.around 3.a
+    link 2.outward 3.b
+    link 2.distance 3.c
+    link 3.result 5.a
+    link 4.vector 5.b
+    link 5.result 1.velocity
+)"},
+        {"charge", trn("Energy charge"), R"(@format effect 2
+emitter energy
+  count 0
+  rate 220
+  duration 1
+  lifetime 1.6
+  lifetimeRandom 0
+  shape sphere
+  radius 1.3
+  offset 0 1 0
+  speed 0
+  gravity 0
+  drag 1.5
+  texture textures/mkfx/glow.png
+  size 0 0.08, 0.3 0.26, 1 0.06
+  color 0 #40C0FF00, 0.2 #40C0FF, 0.7 #FFFFFF, 1 #8060FF00
+  graph
+    node 1 step 45 0
+    node 2 pull 27 0
+    set 2 to 0 1 0
+    node 3 curve 12 4
+    set 3 curve 0 9, 0.5 14 hold, 0.51 -45, 0.6 0
+    node 4 axis 0 13
+    set 4 center 0 1 0
+    node 5 formula 16 13
+    set 5 text a + b * 3
+    node 6 look 45 13
+    node 7 settings 16 22
+    node 8 random 0 27
+    node 9 age 0 34
+    node 10 formula 30 22
+    set 10 text a * (0.7 + 0.3 * sin(b * 12 + c * 40))
+    link 3.value 2.strength
+    link 2.force 5.a
+    link 4.around 5.b
+    link 5.result 1.force
+    link 7.alpha 10.a
+    link 9.seconds 10.b
+    link 8.value 10.c
+    link 10.result 6.alpha
+emitter core
+  count 1
+  lifetime 1.8
+  lifetimeRandom 0
+  radius 0
+  offset 0 1 0
+  speed 0
+  gravity 0
+  texture textures/mkfx/flare.png
+  size 0 0, 0.5 0.9 smooth, 0.55 1.8, 1 0
+  color 0 #40C0FF40, 0.5 #C0F0FF, 1 #8060FF00
+  light 1.5
+  lightRange 5
+)"},
     };
     return list;
 }

@@ -128,8 +128,17 @@ void App::buildCommands() {
              m_deleteOpen = true;
          },
          .keysApply = [this] { return m_listFocused; }},
-        {.name = trn("Copy emitter"), .chord = ImGuiMod_Ctrl | ImGuiKey_C, .enabled = [this] { return current() && !current()->fx.emitters.empty(); }, .run = [this] { copyEmitter(); }},
-        {.name = trn("Paste emitters"), .chord = ImGuiMod_Ctrl | ImGuiKey_V, .enabled = has, .run = [this] { pasteEmitter(); }, .flags = mkkit::kRepeat},
+        {.name = trn("Copy emitter"), .chord = ImGuiMod_Ctrl | ImGuiKey_C, .enabled = [this] { return current() && !current()->fx.emitters.empty(); }, .run = [this] { copyEmitter(); },
+         .keysApply = [this] { return !m_graphFocused; }},
+        {.name = trn("Paste emitters"), .chord = ImGuiMod_Ctrl | ImGuiKey_V, .enabled = has, .run = [this] { pasteEmitter(); }, .flags = mkkit::kRepeat,
+         .keysApply = [this] { return !m_graphFocused; }},
+        {.name = trn("Copy nodes"), .chord = ImGuiMod_Ctrl | ImGuiKey_C, .enabled = [this] { return !m_graph.selected().empty(); }, .run = [this] { copyGraphNodes(); },
+         .keysApply = [this] { return m_graphFocused; }},
+        {.name = trn("Paste nodes"), .chord = ImGuiMod_Ctrl | ImGuiKey_V, .enabled = [this] { return current() && !current()->fx.emitters.empty(); },
+         .run = [this] {
+             if (const char* text = ImGui::GetClipboardText()) pasteGraphNodes(text);
+         },
+         .flags = mkkit::kRepeat, .keysApply = [this] { return m_graphFocused; }},
         {.name = trn("Resize or retime"), .enabled = has, .run = [this] { m_transformOpen = true, m_size = m_speed = 1.0f; }},
         {.name = trn("Save as preset"), .enabled = [this] { return current() && !m_userDir.empty(); }, .run = [this] { askName(NameFor::Preset); }},
         {.name = trn("Search"), .chord = kFind,
@@ -181,6 +190,7 @@ void App::buildCommands() {
         {.name = trn("Preview"), .run = [this] { m_shell.dock.show("Preview"); }},
         {.name = trn("Effect"), .run = [this] { m_shell.dock.show("Effect"); }},
         {.name = trn("Timeline"), .run = [this] { m_shell.dock.show("Timeline"); }},
+        {.name = trn("Graph"), .run = [this] { showGraph(); }},
         {.name = trn("History"), .run = [this] { m_shell.dock.show("History"); }},
         {.name = trn("Reset layout"), .run = [this] { m_resetLayout = true; }},
     });
@@ -602,6 +612,7 @@ void App::frame(double dt) {
     drawList();
     drawPreview(dt);
     drawTimeline();
+    drawGraph();
     drawInspector();
     drawHistory();
     drawAssets();
@@ -644,6 +655,7 @@ void App::layoutDocks(unsigned dockspace) {
     const ImGuiID below = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Down, 0.24f, nullptr, &rest);
     ImGui::DockBuilderDockWindow("###Preview", rest);
     ImGui::DockBuilderDockWindow("###Timeline", below);
+    ImGui::DockBuilderDockWindow("###Graph", below);
     ImGui::DockBuilderDockWindow("###Effect", right);
     ImGui::DockBuilderFinish(dockspace);
 }
@@ -660,7 +672,7 @@ void App::drawMenu() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Edit"))) {
-        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Rename effect", "Undo asset rename", "Delete effect", "Copy emitter", "Paste emitters", "Resize or retime", "Save as preset", "Search"}) c.menuItem(name);
+        for (const char* name : {"Undo", "Redo", "New effect", "Duplicate effect", "Rename effect", "Undo asset rename", "Delete effect", "Copy emitter", "Paste emitters", "Copy nodes", "Paste nodes", "Resize or retime", "Save as preset", "Search"}) c.menuItem(name);
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(tr("Preview"))) {
@@ -690,7 +702,7 @@ void App::drawMenu() {
         c.menuItem("Command Palette");
         c.menuItem("Keyboard Shortcuts");
         ImGui::Separator();
-        m_shell.panelItems({"Effects", "Assets", "Preview", "Timeline", "Effect", "History"});
+        m_shell.panelItems({"Effects", "Assets", "Preview", "Timeline", "Graph", "Effect", "History"});
         ImGui::Separator();
         c.menuItem("Maximize Panel", m_shell.dock.maximized());
         c.menuItem("Reset layout");
@@ -876,8 +888,8 @@ void App::drawPresets() {
     static const std::map<std::string_view, int> kCategoryOf = {
         {"muzzle", 2}, {"impact", 2}, {"fireball", 2}, {"explosion", 2}, {"shockwave", 2}, {"lightning", 2}, {"debris", 2},
         {"campfire", 3}, {"torch", 3}, {"column", 3}, {"steam", 3},
-        {"rain", 4}, {"snow", 4}, {"fountain", 4}, {"splash", 4}, {"leaves", 4},
-        {"magic", 5}, {"heal", 5}, {"levelup", 5}, {"pickup", 5}, {"portal", 5}, {"teleport", 5}, {"aura", 5}, {"confetti", 5}, {"firework", 5},
+        {"rain", 4}, {"snow", 4}, {"fountain", 4}, {"splash", 4}, {"leaves", 4}, {"tornado", 4},
+        {"magic", 5}, {"heal", 5}, {"levelup", 5}, {"pickup", 5}, {"portal", 5}, {"teleport", 5}, {"aura", 5}, {"confetti", 5}, {"firework", 5}, {"charge", 5},
     };
     const float dpi = form::dpi(), tile = 108.0f * dpi, picture = 88.0f * dpi;
     const int built = static_cast<int>(builtinPresets().size()), count = built + static_cast<int>(m_ownPresets.size());

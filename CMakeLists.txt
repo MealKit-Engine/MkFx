@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.19.1 LANGUAGES C CXX)
+project(mkfx VERSION 0.20.0 LANGUAGES C CXX)
 
 # Built on its own with clang or GCC: compiles through ccache and links with lld, where they are installed. A host project sets its own.
 # Objects fit any folder this repository is checked out to (a git worktree, another machine), so paths are hashed relative to it and no
@@ -27,7 +27,7 @@ endif()
 # The library: the .fx format and the particle update, without the engine and without a window. The engine vendors it (MealKit
 # third_party/mkfx, tools/update_tool.ps1 mkfx) and gets only this; standalone the tool and the tests are built too.
 option(MKFX_BUILD_TOOL "Build MkFx (SDL3 + Dear ImGui) and the tests" ${PROJECT_IS_TOP_LEVEL})
-add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Presets.h include/mkfx/Render.h include/mkfx/Sim.h src/Effect.cpp src/Presets.cpp src/Sim.cpp)
+add_library(mkfx STATIC include/mkfx/Effect.h include/mkfx/Graph.h include/mkfx/Presets.h include/mkfx/Render.h include/mkfx/Sim.h src/Effect.cpp src/Graph.cpp src/Presets.cpp src/Sim.cpp)
 target_include_directories(mkfx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(mkfx PUBLIC cxx_std_20)
 if(MSVC)
@@ -98,7 +98,7 @@ set(MKAUDIO_BUILD_TESTS OFF)
 set(MKAUDIO_BUILD_TOOL OFF)
 add_subdirectory(third_party/mkaudio EXCLUDE_FROM_ALL)
 
-add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Guides.cpp tool/Timeline.cpp tool/View.h tool/Values.h tool/Values.cpp tool/Inspector.cpp tool/Preview.cpp tool/Import.cpp tool/Strings.h
+add_executable(MkFx WIN32 tool/main.cpp tool/Doc.h tool/ProjectFiles.h tool/ProjectFiles.cpp tool/App.h tool/App.cpp tool/Guides.cpp tool/Timeline.cpp tool/View.h tool/Values.h tool/Values.cpp tool/Inspector.cpp tool/GraphPanel.cpp tool/GraphStarts.h tool/GraphStarts.cpp tool/Preview.cpp tool/Import.cpp tool/Strings.h
     tool/Images.h tool/Images.cpp tool/Model.h tool/Model.cpp tool/Reaction.h tool/Reaction.cpp tool/Sound.h tool/Sound.cpp tool/GameView.h tool/GameView.cpp
     tool/Pictures.h tool/Pictures.cpp tool/Library.h tool/Library.cpp tool/Templates.h tool/Templates.cpp tool/Transform.h tool/Transform.cpp
     tool/Bake.h tool/Bake.cpp tool/Extras.cpp)
@@ -154,7 +154,7 @@ mkkit_app_strings(MkFx strings)
 
 # Every tr() text of the app has its line in every strings/<code>.txt (engine docs/TOOL_DESIGN.md section 4)
 enable_testing()
-add_executable(mkfx_strings_test tests/StringsTest.cpp tool/Library.cpp tool/Templates.cpp tool/Images.cpp)
+add_executable(mkfx_strings_test tests/StringsTest.cpp tool/GraphStarts.cpp tool/Library.cpp tool/Templates.cpp tool/Images.cpp)
 target_include_directories(mkfx_strings_test PRIVATE tool)
 target_include_directories(mkfx_strings_test SYSTEM PRIVATE third_party/stb third_party/cgltf)
 target_link_libraries(mkfx_strings_test PRIVATE mkkit_strings mkfx mkcontract)
@@ -169,6 +169,20 @@ target_include_directories(mkfx_tests PRIVATE tool) # Doc.h
 target_compile_definitions(mkfx_tests PRIVATE MKFX_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
     MKFX_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden" MKFX_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/test_project")
 add_test(NAME mkfx_tests COMMAND mkfx_tests)
+
+# Node graphs: their text, every node, what they do to particles. --bench: what they cost
+add_executable(mkfx_graph_tests tests/GraphTests.cpp tool/GraphStarts.cpp)
+target_include_directories(mkfx_graph_tests PRIVATE tool)
+target_link_libraries(mkfx_graph_tests PRIVATE mkfx)
+target_compile_definitions(mkfx_graph_tests PRIVATE MKFX_GRAPH_SHADER="${MKFX_MKRENDER_DIR}/shaders/GpuGraph.hlsli")
+add_test(NAME mkfx_graph_tests COMMAND mkfx_graph_tests)
+# The same graphs on the graphics card against the processor. Without one (or a screen) it says SKIP and passes
+if(TARGET mkrender)
+    add_executable(mkfx_gpu_graph_test tests/GpuGraphTest.cpp)
+    target_link_libraries(mkfx_gpu_graph_test PRIVATE mkfx mkrender SDL3::SDL3-static)
+    target_include_directories(mkfx_gpu_graph_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/mkrender/shaders)
+    add_test(NAME mkfx_gpu_graph_test COMMAND mkfx_gpu_graph_test)
+endif()
 
 # Broken files (mkcontract/Fuzz.h, MealKit-Contract docs/CONTRACT.md "Fuzzing")
 add_executable(mkfx_fuzz tests/FuzzTests.cpp tool/Images.cpp tool/Model.cpp tool/Reaction.cpp tool/ProjectFiles.cpp)
@@ -190,7 +204,11 @@ if(COMMAND mkkit_golden_test AND NOT CMAKE_CROSSCOMPILING) # RunGolden starts th
     mkkit_golden_test(mkfx_window_settings MkFx tests/window/settings.png ARGS --project ../golden --file torch --frames 40 --size 1200x760 --theme contrast --text-size 125 --command Settings)
 endif()
 
-foreach(target MkFx mkfx_strings_test mkfx_tests mkfx_fuzz)
+set(mkfx_targets MkFx mkfx_strings_test mkfx_tests mkfx_graph_tests mkfx_fuzz)
+if(TARGET mkfx_gpu_graph_test)
+    list(APPEND mkfx_targets mkfx_gpu_graph_test)
+endif()
+foreach(target ${mkfx_targets})
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
         target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)

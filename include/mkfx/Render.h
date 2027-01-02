@@ -70,7 +70,7 @@ inline mkrender::GpuParticles toGpu(const GpuEmitter& g) {
     p.state = (local ? mkrender::kGpuParticlesLocal : 0u) | (e.collide == Collide::Floor ? mkrender::kGpuParticlesFloor : 0u) |
               (e.collide == Collide::World ? mkrender::kGpuParticlesDepth : 0u) | (e.frameBlend == YesNo::Yes ? mkrender::kGpuParticlesCellBlend : 0u) |
               (e.frameStart == FrameStart::Random ? mkrender::kGpuParticlesCellRandom : 0u) |
-              (e.upright == YesNo::Yes ? mkrender::kGpuParticlesUpright : 0u);
+              (e.upright == YesNo::Yes ? mkrender::kGpuParticlesUpright : 0u) | (g.graphLook ? mkrender::kGpuParticlesGraphLook : 0u);
     for (uint32_t i = 0; i < 16; ++i) {
         const float at = static_cast<float>(i) / 15.0f;
         const auto both = [at](const Curve& curve, float* to) { to[0] = sample(curve, at, 0.0f), to[1] = sample(curve, at, 1.0f); };
@@ -155,7 +155,9 @@ private:
     struct Buffer {
         uint64_t key = 0; // GpuEmitter::key of the emitter that has it
         uint32_t id = 0, capacity = 0;
+        bool graph = false;              // made for an emitter with a graph (one without can have it too)
         bool used = false, fresh = true; // fresh: another emitter had it
+        bool fits(const GpuEmitter& g) const { return capacity >= g.capacity && graph >= !g.graph.empty(); }
     };
 
     Look lookOf(const Emitter& e) const {
@@ -173,10 +175,10 @@ private:
         particles.takeGpu(m_gpu);
         for (Buffer& b : m_buffers) b.used = false;
         for (const GpuEmitter& g : m_gpu)
-            for (Buffer& b : m_buffers) b.used |= b.key == g.key;
+            for (Buffer& b : m_buffers) b.used |= b.key == g.key && b.fits(g);
         for (const GpuEmitter& g : m_gpu) {
-            auto b = std::find_if(m_buffers.begin(), m_buffers.end(), [&](const Buffer& x) { return x.key == g.key && x.capacity >= g.capacity; });
-            if (b == m_buffers.end()) b = std::find_if(m_buffers.begin(), m_buffers.end(), [&](const Buffer& x) { return !x.used && x.capacity >= g.capacity; });
+            auto b = std::find_if(m_buffers.begin(), m_buffers.end(), [&](const Buffer& x) { return x.key == g.key && x.fits(g); });
+            if (b == m_buffers.end()) b = std::find_if(m_buffers.begin(), m_buffers.end(), [&](const Buffer& x) { return !x.used && x.fits(g); });
             if (b == m_buffers.end() && m_buffers.size() >= kMost) { // a free one that is too small goes
                 b = std::find_if(m_buffers.begin(), m_buffers.end(), [](const Buffer& x) { return !x.used; });
                 if (b == m_buffers.end()) {
@@ -188,8 +190,8 @@ private:
             }
             if (b == m_buffers.end()) {
                 Buffer made;
-                made.capacity = g.capacity;
-                made.id = m_renderer->createGpuParticles(g.capacity);
+                made.capacity = g.capacity, made.graph = !g.graph.empty();
+                made.id = m_renderer->createGpuParticles(g.capacity, made.graph);
                 if (!made.id) continue;
                 b = m_buffers.insert(m_buffers.end(), made);
             }
@@ -200,6 +202,7 @@ private:
             draw.buffer = b->id;
             draw.shader = look.shader;
             draw.emitter = toGpu(g);
+            draw.graph = g.graph;
             draw.emitter.look = look.flags, draw.emitter.texture = look.texture;
             if (std::exchange(b->fresh, false)) draw.emitter.state |= mkrender::kGpuParticlesReset;
             out.addGpuParticles(draw);

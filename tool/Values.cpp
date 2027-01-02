@@ -375,6 +375,31 @@ bool gradientRows(Emitter& emitter, const Field& field, const std::string& of, P
     return changed;
 }
 
+bool freeCurve(Curve& curve, const std::string& of, Picked& picked) {
+    static const Field* const size = findField("size");
+    Field field = *size;
+    field.key = "graph", field.lo = -10.0f, field.hi = 10.0f;
+    Picked none, &mine = picked.of == of ? picked : none;
+    const int side = mine.side, point = mine.point;
+    bool changed = curveGraph(curve, field, mine);
+    if (&mine == &none && (none.point != point || none.side != side)) picked = {of, none.side, none.point};
+    if (picked.of != of || !holds(curve, picked)) return changed;
+    changed |= pointRows(curve.keys, picked.point);
+    form::label(tr("Value"));
+    return ImGui::DragFloat("##value", &curve.keys[static_cast<size_t>(picked.point)].value, 0.02f, 0.0f, 0.0f, "%.3g") || changed;
+}
+
+bool freeGradient(Gradient& gradient, const std::string& of, Picked& picked) {
+    Picked none, &mine = picked.of == of ? picked : none;
+    const int side = mine.side, point = mine.point;
+    bool changed = ramp(gradient.keys, 0, mine);
+    if (&mine == &none && (none.point != point || none.side != side)) picked = {of, none.side, none.point};
+    if (picked.of != of || !holds(gradient, picked)) return changed;
+    changed |= pointRows(gradient.keys, picked.point);
+    form::label(tr("Color"));
+    return colorField("##color", gradient.keys[static_cast<size_t>(picked.point)].value) || changed;
+}
+
 bool burstRows(Emitter& emitter, const Field& field, bool iconFont) {
     std::vector<Burst>& list = *static_cast<std::vector<Burst>*>(at(emitter, field));
     bool changed = false;

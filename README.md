@@ -22,6 +22,12 @@ build reread it on their own, so a save shows in the game at once.
   - Without a graphics card that can, or with **Drawn by: Simple**, it draws flat pictures instead: no fog, tone mapping, project shaders or distortion.
     The `...` button says why.
 - **Timeline**: a row per emitter, drag its start, end and bursts, hide or solo it; drag the ruler to see the effect at a moment.
+- **Graph** (beside the Timeline, or **Make a graph** in the Inspector): an emitter's own particle behavior as nodes, without C++. Three results: **Birth** (place,
+  velocity, lifetime, turn), **Step** (force, velocity, place, gone) and **Look** (size, color, alpha, turn). A pin that isn't connected keeps the
+  emitter's setting. Right-click adds a node; a formula node takes text such as `a * sin(b) + vec(0, 1, 0)`; eight examples start one.
+  The preview and a running game follow each edit. The graph is text in the `.fx` file (`include/mkfx/Graph.h` has every kind of node).
+  - The processor runs it, 64 particles at a time. With **gpu yes** a compute shader of `mkrender` runs the same program where the game can (not in a browser).
+  - It can't read textures, the camera or other particles, and a lifetime it gives can't be longer than the emitter's. Resize or retime leaves its numbers.
 - **Shown in the game** (Preview menu, on by default): unsaved edits show in a running dev build and the editor of the same project; **Play in the game** plays
   the effect there, in front of the camera. The game goes back to its files 5 seconds after MkFx is gone.
 - **Compare with A** (Preview menu): switches between your edits and the saved file, or the state **Keep this as A** kept; **Go back to A** is one undo step.
@@ -32,7 +38,7 @@ build reread it on their own, so a save shows in the game at once.
 - **Settings** (Ctrl+,): language, theme (dark, light, high contrast), size of everything and of text, for the whole suite. **View > Layouts** keeps panel
   arrangements under a name. **Manual** (Shift+F1) opens the manual's page about MkFx.
 - **New effect** starts from a preset or a finished **template**: muzzle flash, hit impact, fireball, campfire, torch, smoke column, steam vent, fountain,
-  rain, snow, confetti, heal, level up, pickup sparkle, portal, teleport, aura, debris, firework (`tool/Templates.cpp`).
+  rain, snow, confetti, heal, level up, pickup sparkle, portal, teleport, aura, debris, firework, tornado, energy charge (`tool/Templates.cpp`).
 - **Built-in pictures** (the button beside **Picture**): soft dot, glow, disc, ring, spark, star, flare, smoke, flame, shard, leaf, snowflake, drop,
   square and two flipbooks. MkFx draws them itself and puts the ones an effect uses into `assets/textures/mkfx/`; white, so the particle's color tints them.
 - **Resize or retime** (Edit): the whole effect larger or smaller, faster or slower, in one step.
