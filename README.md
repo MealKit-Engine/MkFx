@@ -102,3 +102,10 @@ SDL3 (zlib), Dear ImGui (MIT), Fluent UI System Icons (MIT), Pretendard (OFL-1.1
 libraries), volk, Vulkan Memory Allocator and D3D12 Memory Allocator (MIT), Vulkan-Headers (Apache-2.0 or MIT), cgltf (MIT), stb and miniaudio (public domain or MIT) in
 `third_party/`. `mkrender/VERSION.txt` and `mkaudio/VERSION.txt` say which release is there. Change MkKit
 in its own repository, tag, and copy the tag in with its `tools/vendor.ps1 -To third_party/mkkit`; don't edit the copy.
+
+## Third-party notices
+
+`THIRD_PARTY_NOTICES.txt` holds the licenses of everything the program links or ships; every package has it. It is written by
+`pwsh -NoProfile -File tools/gen_notices.ps1` from `third_party/<lib>/mealkit.txt` and the libraries' own license files, never by hand.
+A new library needs that `mealkit.txt`; the `mkfx_notices` test fails without it, or when the file is out of date (also after copying in
+another version of MkKit or another library of ours).

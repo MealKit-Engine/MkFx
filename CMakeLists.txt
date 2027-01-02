@@ -3,7 +3,7 @@
 #   cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/linux && ctest --test-dir build/linux   (build/<os>: windows, linux, macos)
 #   cmake --install build --prefix "%LOCALAPPDATA%\MealKit\tools\mkfx"   (the editor's [Tools] menu finds it there)
 cmake_minimum_required(VERSION 3.25)
-project(mkfx VERSION 0.19.0 LANGUAGES C CXX)
+project(mkfx VERSION 0.19.1 LANGUAGES C CXX)
 
 # Built on its own with clang or GCC: compiles through ccache and links with lld, where they are installed. A host project sets its own.
 # Objects fit any folder this repository is checked out to (a git worktree, another machine), so paths are hashed relative to it and no
@@ -198,3 +198,13 @@ foreach(target MkFx mkfx_strings_test mkfx_tests mkfx_fuzz)
         target_compile_options(${target} PRIVATE -Wall -Wextra)
     endif()
 endforeach()
+
+# Licenses of everything linked or bundled (tools/gen_notices.ps1 writes the file): beside the program, so every package has it
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt ${CMAKE_BINARY_DIR}/bin/THIRD_PARTY_NOTICES.txt COPYONLY)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt DESTINATION .)
+find_program(MK_POWERSHELL NAMES pwsh powershell)
+if(MK_POWERSHELL) # fails when a dependency has no license entry or the file is out of date
+    add_test(NAME mkfx_notices COMMAND ${MK_POWERSHELL} -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_notices.ps1 -Check)
+else()
+    message(STATUS "No PowerShell: the mkfx_notices test is left out")
+endif()
