@@ -11,6 +11,7 @@
 #include "Values.h"
 #include "View.h"
 #include "mkfx/Effect.h"
+#include "mkfx/Graph.h"
 #include "mkfx/Presets.h"
 #include "mkfx/Sim.h"
 
@@ -18,6 +19,7 @@
 #include <mkkit/ProjectIcons.h>
 #include <mkkit/AssetPicker.h>
 #include <mkkit/FileDialog.h>
+#include <mkkit/GraphView.h>
 #include <mkkit/Projects.h>
 #include <mkkit/Recovery.h>
 #include <mkkit/Shell.h>
@@ -76,6 +78,13 @@ private:
     void pickEmitter(const Effect& fx, int index, bool toggle, bool range); // a click in the list of emitters
     std::vector<size_t> selectedEmitters(const Effect& fx) const;           // the one in hand and the others, in their order
     bool drawFields(Effect& fx, const Effect* base, const std::string& effect);
+    // GraphPanel.cpp
+    void drawGraph();
+    bool drawGraphNode(Effect& fx, Graph& graph, int id);
+    void showGraph();             // the panel, with room for it
+    void startGraph(Graph graph); // in place of the selected emitter's. Empty: none
+    void copyGraphNodes();
+    void pasteGraphNodes(const std::string& text);
     void drawStart();
     void drawToasts();
     void drawStatusBar();
@@ -305,6 +314,16 @@ private:
     std::string m_naming;       // "<effect>.<emitter>": whose name m_emitterName holds
     std::map<int, SDL_Texture*> m_discs; // by softness step * 2 + additive
     std::map<std::pair<std::string, bool>, SDL_Texture*> m_files; // pictures of assets, for the simple preview; null: can't be read
+    // The node graph of the emitter in hand
+    mkkit::GraphView m_graph;
+    std::string m_graphOf; // "<effect>/<emitter>" that m_graph shows
+    Graph m_graphShown;    // and its graph, with the parameters the next two were made for
+    std::vector<Param> m_graphParams;
+    std::vector<GraphProblem> m_graphProblems;
+    int m_graphSteps = 0;
+    std::vector<int> m_graphPasted; // to be selected
+    char m_graphSearch[48] = {};
+    bool m_graphFocused = false; // Ctrl+C and Ctrl+V are about nodes
     // Resize or retime, and bake (Extras.cpp)
     bool m_transformOpen = false, m_bakeOpen = false;
     float m_size = 1.0f, m_speed = 1.0f;

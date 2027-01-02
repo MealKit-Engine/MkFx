@@ -58,6 +58,7 @@ void resetField(Emitter& e, const Emitter& from, const Field& f) {
     case Kind::Text: take(static_cast<std::string*>(nullptr)); break;
     case Kind::Bursts: take(static_cast<std::vector<Burst>*>(nullptr)); break;
     case Kind::Colliders: take(static_cast<std::vector<Collider>*>(nullptr)); break;
+    case Kind::Graph: take(static_cast<Graph*>(nullptr)); break;
     }
     const std::string* param = boundParam(from, f.key);
     bindParam(e, f.key, param ? std::string_view(*param) : std::string_view());
@@ -461,6 +462,10 @@ bool App::drawFields(Effect& fx, const Effect* base, const std::string& effect) 
         }
         case Kind::Bursts: one = burstRows(e, f, iconFont); break;
         case Kind::Colliders: one = colliderRows(e, f, iconFont); break;
+        case Kind::Graph:
+            form::label(tr(f.label), tr(f.tooltip));
+            if (ImGui::Button(e.graph.empty() ? tr("Make a graph") : trf("Open (%d nodes)", static_cast<int>(e.graph.nodes.size())).c_str())) showGraph();
+            break;
         case Kind::Choice: {
             form::label(tr(f.label), tr(f.tooltip));
             uint32_t& v = *static_cast<uint32_t*>(at(e, f));

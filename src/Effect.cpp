@@ -1,5 +1,6 @@
 #include "mkfx/Effect.h"
 
+#include "mkfx/Graph.h"
 #include "mkfx/Sim.h"
 
 #include <algorithm>
@@ -341,6 +342,7 @@ std::string rangeProblem(const Emitter& emitter, const Field& field, std::string
     case Kind::Text:
     case Kind::Bursts:
     case Kind::Colliders:
+    case Kind::Graph:
     case Kind::Choice: return {};
     }
     return rangeProblem(field.key, text, values, field.kind == Kind::UInt);
@@ -485,6 +487,7 @@ const std::vector<Field>& fields() {
         MKFX_FIELD_IF(friction, Float, "Friction", "Speed along the surface lost at a hit (0 to 1)", "Motion", 0, 1, false, "collide"),
         MKFX_FIELD_IF(hitLoss, Float, "Life lost at a hit", "Share of its lifetime a particle loses at a hit (1: it is gone)", "Motion", 0, 1, false, "collide"),
         MKFX_FIELD(colliders, Colliders, "Colliders", "Planes, spheres and boxes in the way, from the effect's place: particles bounce off them, or are gone where they touch one", "Motion", 0, 0, false),
+        MKFX_FIELD(graph, Graph, "Node graph", "Your own behavior for its particles, made of nodes: forces, paths, sizes and colors. It works on top of the settings", "Motion", 0, 0, false),
         MKFX_CHOICE(draw, "Draw as", "Sprite: faces the camera. Stretched: along its way. Ribbon: a band through the particles in the order they were born. Beam: a line to a point. Mesh: a model. Distortion: bends the picture behind it", "Look", "sprite", "stretched", "ribbon", "beam", "mesh", "distortion"),
         MKFX_CHOICE_IF(facing, "Facing", "Camera: it turns to the viewer. Flat: it lies across the main direction, on the ground for one that points up", "Look", nullptr, "camera", "flat"),
         MKFX_FIELD_IF(stretch, Float, "Stretch", "As long as the way of this time (s)", "Look", 0, 0.3f, false, "draw", "stretched"),
@@ -694,6 +697,7 @@ void bindParam(Emitter& emitter, std::string_view field, std::string_view param)
 Emitter resolved(const Emitter& emitter, const std::vector<Param>& params) {
     Emitter out = emitter;
     out.bindings.clear();
+    out.graph = {};
     for (const Binding& b : emitter.bindings) {
         const Field* field = findField(b.field);
         const auto param = std::find_if(params.begin(), params.end(), [&](const Param& p) { return p.name == b.param; });
@@ -719,6 +723,7 @@ Emitter resolved(const Emitter& emitter, const std::vector<Param>& params) {
         case Kind::Text:
         case Kind::Bursts:
         case Kind::Colliders:
+        case Kind::Graph:
         case Kind::Choice: break;
         }
     }
@@ -737,6 +742,11 @@ std::string formatValue(const Emitter& emitter, const Field& field) {
     case Kind::Text: out = static_cast<const std::string*>(p)->empty() ? "none" : *static_cast<const std::string*>(p); break;
     case Kind::Bursts: out = burstsText(*static_cast<const std::vector<Burst>*>(p)); break;
     case Kind::Colliders: out = collidersText(*static_cast<const std::vector<Collider>*>(p)); break;
+    case Kind::Graph: {
+        const std::string lines = writeGraph(*static_cast<const Graph*>(p));
+        out = lines.empty() ? "none" : lines.substr(0, lines.size() - 1);
+        break;
+    }
     case Kind::Choice: out = field.choices[std::min<size_t>(*static_cast<const uint32_t*>(p), field.choices.size() - 1)]; break;
     }
     if (const std::string* param = boundParam(emitter, field.key)) out += " * " + *param;
@@ -748,6 +758,12 @@ bool parseValue(Emitter& emitter, const Field& field, std::string_view text) {
         const std::string_view t = trim(text);
         *static_cast<std::string*>(at(emitter, field)) = t == "none" ? std::string() : std::string(t);
         return !t.empty();
+    }
+    if (field.kind == Kind::Graph) {
+        Graph graph;
+        const bool ok = trim(text) == "none" || readGraph(graph, text);
+        if (ok) *static_cast<Graph*>(at(emitter, field)) = std::move(graph);
+        return ok;
     }
     std::string_view param;
     const std::string_view value = cutParam(trim(text), param);
@@ -770,6 +786,7 @@ bool parseValue(Emitter& emitter, const Field& field, std::string_view text) {
     case Kind::Gradient: ok = parseTrack(value, *static_cast<Gradient*>(p)); break;
     case Kind::Bursts: ok = parseBursts(value, *static_cast<std::vector<Burst>*>(p)); break;
     case Kind::Colliders: ok = parseColliders(value, *static_cast<std::vector<Collider>*>(p)); break;
+    case Kind::Graph:
     case Kind::Text: break; // above
     case Kind::Choice:
         for (size_t i = 0; i < field.choices.size(); ++i)
@@ -779,6 +796,11 @@ bool parseValue(Emitter& emitter, const Field& field, std::string_view text) {
     if (ok) bindParam(emitter, field.key, param);
     return ok;
 }
+
+std::string formatCurve(const Curve& curve) { return trackText(curve); }
+std::string formatGradient(const Gradient& gradient) { return trackText(gradient); }
+bool parseCurve(std::string_view text, Curve& curve) { return parseTrack(text, curve); }
+bool parseGradient(std::string_view text, Gradient& gradient) { return parseTrack(text, gradient); }
 
 uint32_t versionOf(std::string_view text) {
     for (size_t start = 0; start < text.size();) {
@@ -839,6 +861,7 @@ bool parseAt(std::string_view text, Effect& effect, std::vector<Problem>* proble
     size_t current = 0;                  // the emitter whose block this is
     std::vector<std::string> own;        // emitters and parameters with a line of their own ("e " and "p " before the name)
     bool blocks = false; // an emitter line was there
+    bool inGraph = false; // and then a `graph` line
     const auto again = [&](const std::string& what) {
         const bool known = std::find(own.begin(), own.end(), what) != own.end();
         if (!known) own.push_back(what);
@@ -945,6 +968,7 @@ bool parseAt(std::string_view text, Effect& effect, std::vector<Problem>* proble
             continue;
         }
         if (version >= 2 && key == "emitter") {
+            inGraph = false;
             Emitter e;
             e.name = std::string(value);
             if (Emitter* known = findEmitter(effect, e.name); known && !again("e " + e.name)) { // the base's: the lines below change it
@@ -982,6 +1006,15 @@ bool parseAt(std::string_view text, Effect& effect, std::vector<Problem>* proble
                 else if (outOfRange && !range.empty()) outOfRange->push_back({lineNo, std::move(range)});
                 continue;
             }
+        }
+        if (key == "graph" && value.empty()) { // its lines follow. It is the whole graph, also where the base has one
+            emitter.graph = {};
+            inGraph = true;
+            continue;
+        }
+        if (inGraph && isGraphLine(line)) {
+            if (std::string why; !readGraphLine(emitter.graph, line, &why)) report(lineNo, "graph: " + why + " (line ignored)");
+            continue;
         }
         const Field* field = findField(key);
         if (!field) {
@@ -1033,6 +1066,9 @@ bool parseAt(std::string_view text, Effect& effect, std::vector<Problem>* proble
         const Emitter& e = effect.emitters[i];
         if (sourceMissing(effect, i)) report(lineOf[i], "emitter " + e.name + " is never played: no emitter '" + e.from + "' that the effect plays");
         if (!outOfRange) continue;
+        std::vector<GraphProblem> graph;
+        compile(e.graph, effect.params, &graph);
+        for (const GraphProblem& p : graph) outOfRange->push_back({lineOf[i], "graph of emitter " + e.name + (p.node ? ", node " + std::to_string(p.node) : std::string()) + ": " + p.message});
         const bool runs = e.rate > 0.0f || !e.bursts.empty() || e.distance > 0.0f;
         if (e.count == 0 && !runs) outOfRange->push_back({lineOf[i], "emitter " + e.name + " has no particles (count, rate, bursts and distance are all 0)"});
         if (e.shape == Shape::Mesh && e.shapeMesh.empty()) outOfRange->push_back({lineOf[i], "emitter " + e.name + " has the shape mesh but no shapeMesh"});
@@ -1112,7 +1148,17 @@ std::string write(const Effect& effect, const Effect* base) {
         std::string lines;
         for (const Field& f : fields()) {
             const std::string value = formatValue(e, f);
-            if (value != formatValue(same ? *same : defaults, f)) lines += std::string("  ") + f.key + " " + value + "\n";
+            if (value == formatValue(same ? *same : defaults, f)) continue;
+            lines += std::string("  ") + f.key;
+            if (f.kind != Kind::Graph || e.graph.empty()) lines += " " + value + "\n";
+            else { // a line for each of its lines
+                lines += "\n";
+                for (size_t start = 0; start < value.size();) {
+                    const size_t end = std::min(value.find('\n', start), value.size());
+                    lines += "    " + value.substr(start, end - start) + "\n";
+                    start = end + 1;
+                }
+            }
         }
         if (!same || !lines.empty() || !e.comment.empty()) out += "\n" + e.comment + "emitter " + e.name + "\n" + lines;
     }
@@ -1125,8 +1171,12 @@ std::string copyEmitters(const Effect& effect, const std::vector<size_t>& emitte
     for (const size_t i : emitters) {
         if (i >= effect.emitters.size()) continue;
         part.emitters.push_back(effect.emitters[i]);
-        for (const Binding& b : effect.emitters[i].bindings)
-            if (const Param* p = findParam(effect, b.param); p && !findParam(part, b.param)) part.params.push_back(*p);
+        std::vector<std::string> used = graphParams(effect.emitters[i].graph);
+        for (const Binding& b : effect.emitters[i].bindings) used.push_back(b.param);
+        for (const Param& p : effect.params) // a formula may name one too
+            if (std::any_of(effect.emitters[i].graph.nodes.begin(), effect.emitters[i].graph.nodes.end(), [&](const GraphNode& n) { return n.kind == "formula" && n.text.find(p.name) != std::string::npos; })) used.push_back(p.name);
+        for (const std::string& name : used)
+            if (const Param* p = findParam(effect, name); p && !findParam(part, name)) part.params.push_back(*p);
     }
     return write(part);
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 namespace mkfx {
 namespace {
@@ -26,6 +27,7 @@ Vec3 lerp(Vec3 a, Vec3 b, float t) { return a + (Vec3{b.x - a.x, b.y - a.y, b.z 
 // A curve's value for one particle; the mix is worked out only when there are two curves
 template <class V>
 V valueOf(const Track<V>& track, const Particle& p, float life, uint32_t what) {
+    if (track.keys.size() == 1 && !track.random()) return track.keys.front().value; // most fields of most emitters
     return sample(track, life, track.random() ? particleMix(p.seed, what) : 0.0f);
 }
 
@@ -53,7 +55,10 @@ float lattice(int32_t x, int32_t y, int32_t z, uint32_t what) {
 }
 
 // The curl of three value noises: a push that swirls and never gathers particles in one place
-Vec3 curlNoise(Vec3 p) {
+#if defined(__GNUC__)
+[[gnu::always_inline]] // as a call it makes every step 7% slower, also without noise: move() has to save its registers for it
+#endif
+inline Vec3 curlNoise(Vec3 p) {
     const Vec3 f{std::floor(p.x), std::floor(p.y), std::floor(p.z)};
     const Vec3 t = p - f;
     const auto cell = [](float v) { return static_cast<int32_t>(v > -1.0e9f ? std::min(v, 1.0e9f) : -1.0e9f); };
@@ -198,6 +203,17 @@ Touch touch(const Collider& c, Vec3 a, Vec3 b) {
     return out;
 }
 
+bool finite(float v) { return std::fabs(v) <= 1.0e15f; } // and not so big that its square is none
+bool finite(Vec3 v) { return finite(v.x) && finite(v.y) && finite(v.z); }
+
+void remember(Particle& p, const Machine& machine, uint32_t has, uint32_t i) {
+    for (uint32_t k = 0; k < 4; ++k) {
+        const GraphOutput what = static_cast<GraphOutput>(static_cast<uint32_t>(GraphOutput::MemoryA) + k);
+        if (!(has & bitOf(what))) continue;
+        if (const float v = machine.get(what, i); finite(v)) p.memory[k] = v;
+    }
+}
+
 // A file can hold any number, and one that is out of range has no conversion
 uint32_t times(uint32_t count, float by) {
     const float n = static_cast<float>(count) * by + 0.5f;
@@ -254,6 +270,8 @@ void Simulation::set(uint32_t index, const Effect& value) {
     for (const Emitter& e : value.emitters) slot.emitters.push_back(resolved(e, value.params));
     slot.played.assign(count, 0);
     slot.gpu.assign(count, 0);
+    slot.graphs.clear();
+    for (const Emitter& e : value.emitters) slot.graphs.push_back(compile(e.graph, value.params));
     for (auto& of : slot.children) of.assign(count, {});
     for (size_t i = 0; i < count; ++i) {
         const int source = sourceOf(value, i);
@@ -265,6 +283,7 @@ void Simulation::set(uint32_t index, const Effect& value) {
         if (!instance.used || instance.effect != index) continue;
         instance.rateDebt.resize(count);
         instance.distanceDebt.resize(count);
+        if (!instance.born.empty()) instance.born.resize(count);
         for (size_t i = count; i < instance.gpu.size(); ++i) instance.alive -= instance.gpu[i].left > 0.0f;
         if (!instance.gpu.empty()) instance.gpu.resize(count);
         if (!instance.params.empty()) { // its own values stay, by name
@@ -607,7 +626,8 @@ void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float la
     Instance& instance = m_instances[index];
     Slot& slot = m_effects[instance.effect];
     const Emitter& e = emittersOf(instance)[emitter];
-    const bool seeded = hasRandomTracks(e) || hasLook(e);
+    const Program& graph = slot.graphs[emitter];
+    const bool seeded = hasRandomTracks(e) || hasLook(e) || !graph.empty();
     const Vec3 dir = directionOf(e);
     const Mesh* mesh = e.shape == Shape::Mesh && meshes ? meshes(e.shapeMesh) : nullptr;
     Vec3 u, w;
@@ -621,6 +641,19 @@ void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float la
     }
     const bool local = e.space == Space::Local, turn = turned(origin.rotation);
     const bool births = !slot.children[static_cast<size_t>(When::Birth)][emitter].empty(), deaths = !slot.children[static_cast<size_t>(When::Death)][emitter].empty();
+    std::vector<Vec4> constants;
+    std::unique_ptr<Machine> machine;
+    if (!graph.empty()) {
+        constants = graphConstants(graph, instance);
+        machine = std::make_unique<Machine>(graph, constants, 1);
+        if (instance.born.empty()) instance.born.resize(slot.emitters.size());
+    }
+    const auto moveLate = [&](Particle& p, float dt) {
+        Push push;
+        if (!graph.has(GraphPhase::Step)) return move<false>(p, e, instance, dt, push);
+        pushes(*machine, graph, &p, 1, e, instance, dt, &push);
+        move<true>(p, e, instance, dt, push);
+    };
     for (uint32_t i = 0; i < count; ++i) {
         // Uniform point in a sphere (rejection sampling) and direction: mixes the main direction and a random direction by spread
         Vec3 ball;
@@ -698,11 +731,24 @@ void Simulation::emit(uint32_t index, uint32_t emitter, uint32_t count, float la
         p.id = ++m_born;
         p.link = link;
         p.order = (static_cast<uint64_t>(instance.play) << 32) | emitter;
+        if (machine) {
+            p.number = instance.born[emitter]++;
+            if (graph.has(GraphPhase::Birth)) {
+                const uint32_t has = graph.part(GraphPhase::Birth).outputs;
+                fillGraph(*machine, graph.part(GraphPhase::Birth), &p, 1, e, instance, 0.0f);
+                machine->run(GraphPhase::Birth, 1);
+                if (const Vec3 v = machine->get3(GraphOutput::Position, 0); (has & bitOf(GraphOutput::Position)) && finite(v)) p.position = local || !turned(instance.rotation) ? v : rotate(instance.rotation, v), p.position = local ? p.position : instance.position + p.position;
+                if (const Vec3 v = machine->get3(GraphOutput::Velocity, 0); (has & bitOf(GraphOutput::Velocity)) && finite(v)) p.velocity = local || !turned(instance.rotation) ? v : rotate(instance.rotation, v);
+                if (const float v = machine->get(GraphOutput::Lifetime, 0); (has & bitOf(GraphOutput::Lifetime)) && finite(v)) p.lifetime = std::clamp(v, 0.01f, std::max(e.lifetime, 0.01f)); // longer, and playLength and the graphics card's room would be wrong
+                if (const float v = machine->get(GraphOutput::Angle, 0); (has & bitOf(GraphOutput::Angle)) && finite(v)) p.rotation = v * (kTwoPi / 360.0f);
+                remember(p, *machine, has, 0);
+            }
+        }
         if (births) play(p, When::Birth, worldPosition(p), worldVelocity(p));
         if (late > 0.0f) {
-            if (late <= kLongLate) move(p, e, instance, late);
+            if (late <= kLongLate) moveLate(p, late);
             else
-                for (float left = late; left > 0.0f && p.age < p.lifetime; left -= kMaxLateStep) move(p, e, instance, std::min(left, kMaxLateStep));
+                for (float left = late; left > 0.0f && p.age < p.lifetime; left -= kMaxLateStep) moveLate(p, std::min(left, kMaxLateStep));
             if (births) playBirths(p, 0.0f);
         }
         if (p.age >= p.lifetime) {
@@ -791,6 +837,113 @@ void Simulation::runEvents(float dt) {
     }
 }
 
+// ---------------------------------------------------------------- Graphs
+
+const Program* Simulation::graphOf(const Instance& instance, uint32_t emitter, GraphPhase phase) const {
+    const Program& graph = m_effects[instance.effect].graphs[emitter];
+    return graph.has(phase) ? &graph : nullptr;
+}
+
+std::vector<Vec4> Simulation::graphConstants(const Program& program, const Instance& instance) const {
+    return constantsOf(program, instance.params.empty() ? m_effects[instance.effect].value.params : instance.params,
+                       {instance.position, instance.velocity, instance.rotation, static_cast<float>(std::fmod(instance.time, 4096.0))});
+}
+
+// Size and color by the emitter's fields
+Color Simulation::fieldLook(const Particle& p, const Emitter& e, float& size) const {
+    const float life = std::clamp(p.age / p.lifetime, 0.0f, 1.0f);
+    size = valueOf(e.size, p, life, kMixSize);
+    Color color = valueOf(e.color, p, life, kMixColor);
+    if (bySpeed(e)) {
+        const float fast = std::clamp(length(worldVelocity(p) * valueOf(e.speedScale, p, life, kMixSpeed)) / std::max(e.speedRange, 0.001f), 0.0f, 1.0f);
+        size *= valueOf(e.sizeBySpeed, p, fast, kMixSize);
+        color = times(color, valueOf(e.colorBySpeed, p, fast, kMixColor));
+    }
+    return color;
+}
+
+// What a program reads of particles of one play's emitter. dt: of the step to come, whose end their age is given for
+void Simulation::fillGraph(Machine& machine, const Program::Part& part, const Particle* particles, uint32_t count, const Emitter& e, const Instance& instance, float dt) const {
+    const auto reads = [&](GraphInput what) { return (part.inputs & bitOf(what)) != 0; };
+    const bool there = e.space == Space::Local, turn = !there && turned(instance.rotation);
+    const Quat back = conjugate(instance.rotation);
+    for (uint32_t i = 0; i < count; ++i) machine.seed[i] = particles[i].seed;
+    if (reads(GraphInput::Position))
+        for (uint32_t i = 0; i < count; ++i) {
+            const Vec3 at = there ? particles[i].position : particles[i].position - instance.position;
+            machine.set(GraphInput::Position, i, turn ? rotate(back, at) : at);
+        }
+    if (reads(GraphInput::Velocity))
+        for (uint32_t i = 0; i < count; ++i) machine.set(GraphInput::Velocity, i, turn ? rotate(back, particles[i].velocity) : particles[i].velocity);
+    for (uint32_t i = 0; i < count; ++i) {
+        const Particle& p = particles[i];
+        machine.set(GraphInput::Age, i, p.age + dt);
+        machine.set(GraphInput::Life, i, std::min((p.age + dt) / p.lifetime, 1.0f));
+        machine.set(GraphInput::Lifetime, i, p.lifetime);
+        machine.set(GraphInput::Number, i, static_cast<float>(p.number));
+        machine.set(GraphInput::Step, i, dt);
+    }
+    for (uint32_t k = 0; k < 4; ++k)
+        if (const GraphInput what = static_cast<GraphInput>(static_cast<uint32_t>(GraphInput::MemoryA) + k); reads(what))
+            for (uint32_t i = 0; i < count; ++i) machine.set(what, i, particles[i].memory[k]);
+    if (reads(GraphInput::Size) || reads(GraphInput::Color) || reads(GraphInput::Alpha))
+        for (uint32_t i = 0; i < count; ++i) {
+            float size = 0.0f;
+            const Color c = fieldLook(particles[i], e, size);
+            machine.set(GraphInput::Size, i, size);
+            machine.set(GraphInput::Color, i, Vec3{static_cast<float>(c.r()) / 255.0f, static_cast<float>(c.g()) / 255.0f, static_cast<float>(c.b()) / 255.0f});
+            machine.set(GraphInput::Alpha, i, static_cast<float>(c.a()) / 255.0f);
+        }
+}
+
+// Runs the step's part for up to Machine::kMost particles. What they remember and whether they are gone is theirs at once, the rest is for move()
+void Simulation::pushes(Machine& machine, const Program& program, Particle* particles, uint32_t count, const Emitter& e, const Instance& instance, float dt, Push* out) const {
+    const Program::Part& part = program.part(GraphPhase::Step);
+    fillGraph(machine, part, particles, count, e, instance, dt);
+    machine.run(GraphPhase::Step, count);
+    const bool there = e.space == Space::Local, turn = !there && turned(instance.rotation);
+    const auto take = [&](GraphOutput what, Vec3 Push::*to, bool place) {
+        if (!(part.outputs & bitOf(what))) return;
+        for (uint32_t i = 0; i < count; ++i) {
+            Vec3 v = machine.get3(what, i);
+            if (!finite(v)) continue;
+            if (turn) v = rotate(instance.rotation, v);
+            out[i].*to = place && !there ? instance.position + v : v;
+            out[i].has |= bitOf(what);
+        }
+    };
+    take(GraphOutput::Force, &Push::force, false);
+    take(GraphOutput::Velocity, &Push::velocity, false);
+    take(GraphOutput::Position, &Push::position, true);
+    for (uint32_t i = 0; i < count; ++i) {
+        remember(particles[i], machine, part.outputs, i);
+        if ((part.outputs & bitOf(GraphOutput::Kill)) && machine.get(GraphOutput::Kill, i) > 0.0f) out[i].has |= bitOf(GraphOutput::Kill);
+    }
+}
+
+// Of m_particles[from..to), all of one play's emitter
+void Simulation::graphLooks(const Program& program, size_t from, size_t to, const Emitter& e, const Instance& instance, std::vector<GraphLook>& out) const {
+    out.clear();
+    const std::vector<Vec4> constants = graphConstants(program, instance);
+    const auto machine = std::make_unique<Machine>(program, constants, static_cast<uint32_t>(std::min<size_t>(to - from, Machine::kMost)));
+    const Program::Part& part = program.part(GraphPhase::Look);
+    for (; from < to; from += Machine::kMost) {
+        const uint32_t count = static_cast<uint32_t>(std::min<size_t>(to - from, Machine::kMost));
+        fillGraph(*machine, part, &m_particles[from], count, e, instance, 0.0f);
+        machine->run(GraphPhase::Look, count);
+        for (uint32_t i = 0; i < count; ++i)
+            out.push_back({machine->get(GraphOutput::Size, i), machine->get(GraphOutput::Alpha, i), machine->get(GraphOutput::Angle, i) * (kTwoPi / 360.0f), machine->get3(GraphOutput::Color, i)});
+    }
+}
+
+// A particle's size and color with what its graph says instead
+void Simulation::applyLook(const GraphLook& look, uint32_t has, float& size, Color& color) {
+    const auto byte = [](float v) { return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); };
+    if ((has & bitOf(GraphOutput::Size)) && finite(look.size)) size = std::max(look.size, 0.0f);
+    if ((has & bitOf(GraphOutput::Color)) && finite(look.color)) color = Color::rgb(byte(look.color.x), byte(look.color.y), byte(look.color.z), color.a());
+    if ((has & bitOf(GraphOutput::Alpha)) && finite(look.alpha)) color = Color::rgb(color.r(), color.g(), color.b(), byte(look.alpha));
+}
+
 // ---------------------------------------------------------------- Motion
 
 Vec3 Simulation::worldPosition(const Particle& p) const {
@@ -805,7 +958,8 @@ Vec3 Simulation::worldVelocity(const Particle& p) const {
     return instance.velocity + rotate(instance.rotation, p.velocity);
 }
 
-void Simulation::move(Particle& p, const Emitter& e, const Instance& instance, float dt) {
+template <bool kPushed>
+void Simulation::move(Particle& p, const Emitter& e, const Instance& instance, float dt, const Push& push) {
     p.age += dt;
     const float life = std::min(p.age / p.lifetime, 1.0f);
     const bool local = e.space == Space::Local;
@@ -831,12 +985,15 @@ void Simulation::move(Particle& p, const Emitter& e, const Instance& instance, f
         const float drift = static_cast<float>(std::fmod(instance.time, 4096.0)) * e.noiseSpeed;
         p.velocity = p.velocity + curlNoise(p.position * (1.0f / std::max(e.noiseSize, 0.01f)) + Vec3{drift, drift * 0.71f, drift * 0.37f}) * (e.noise * dt);
     }
+    const auto given = [&push](GraphOutput what) { return kPushed && (push.has & bitOf(what)); };
+    if (given(GraphOutput::Force)) p.velocity = p.velocity + push.force * dt;
     const float keep = std::max(0.0f, 1.0f - valueOf(e.drag, p, life, kMixDrag) * dt);
     if (e.wind == Vec3{}) p.velocity = p.velocity * keep;
     else {
         const Vec3 wind = local ? rotate(back, e.wind) : e.wind;
         p.velocity = wind + (p.velocity - wind) * keep;
     }
+    if (given(GraphOutput::Velocity)) p.velocity = push.velocity;
     const Vec3 from = p.position;
     p.position = p.position + p.velocity * (valueOf(e.speedScale, p, life, kMixSpeed) * dt);
     if (const float turns = valueOf(e.orbit, p, life, kMixOrbit); turns != 0.0f) { // its velocity turns with it, so that drag and gravity stay right
@@ -850,7 +1007,15 @@ void Simulation::move(Particle& p, const Emitter& e, const Instance& instance, f
         const float len = length(way);
         if (len > 1e-4f) p.position = p.position + way * (std::max(out * dt, -len) / len);
     }
+    if (given(GraphOutput::Position)) {
+        p.position = push.position;
+        if (!given(GraphOutput::Velocity) && dt > 0.0f) p.velocity = (p.position - from) * (1.0f / dt); // for what is stretched along it, and a collision
+    }
     p.rotation += valueOf(e.spin, p, life, kMixSpin) * kTwoPi * p.turn * dt;
+    if (given(GraphOutput::Kill)) {
+        p.age = p.lifetime;
+        return;
+    }
     if (e.collide != Collide::None) collide(p, e, instance, from);
     if (!e.colliders.empty() && p.age < p.lifetime) hitColliders(p, e, instance, from);
 }
@@ -922,10 +1087,33 @@ void Simulation::step(float dt) {
     if (dt > 0.0f)
         for (Instance& instance : m_instances)
             if (instance.used) instance.velocity = (instance.position - instance.before) * (1.0f / dt), instance.time += dt;
-    for (Particle& p : m_particles) {
+    std::unique_ptr<Machine> machine;
+    std::vector<Vec4> constants;
+    Push push[Machine::kMost];
+    const Program* graph = nullptr; // of the particles of this order
+    uint64_t order = ~0ull;
+    size_t pushed = 0, pushedFrom = 0; // m_particles[pushedFrom..pushed) have theirs
+    for (size_t i = 0; i < m_particles.size(); ++i) {
+        Particle& p = m_particles[i];
         const Instance& instance = m_instances[p.instance];
         const float before = p.age;
-        move(p, emittersOf(instance)[p.emitter], instance, dt);
+        const Emitter& e = emittersOf(instance)[p.emitter];
+        if (p.order != order) order = p.order, graph = graphOf(instance, p.emitter, GraphPhase::Step);
+        if (graph) { // for the next ones of the same emitter at once
+            if (i >= pushed) {
+                const bool same = i && m_particles[i - 1].order == p.order && machine;
+                pushedFrom = i, pushed = i + 1;
+                while (pushed < m_particles.size() && pushed - i < Machine::kMost && m_particles[pushed].order == p.order) ++pushed;
+                if (!same) {
+                    machine.reset(); // it refers to the constants
+                    constants = graphConstants(*graph, instance);
+                    machine = std::make_unique<Machine>(*graph, constants);
+                }
+                std::fill_n(push, pushed - i, Push{});
+                pushes(*machine, *graph, &p, static_cast<uint32_t>(pushed - i), e, instance, dt, push);
+            }
+            move<true>(p, e, instance, dt, push[i - pushedFrom]);
+        } else move<false>(p, e, instance, dt, push[0]);
         if (!m_effects[instance.effect].children[static_cast<size_t>(When::Birth)][p.emitter].empty()) playBirths(p, before);
     }
     std::erase_if(m_particles, [this](const Particle& p) {
@@ -1045,18 +1233,18 @@ void Simulation::drawRun(std::vector<Drawn>& out, size_t from, size_t to, const 
 uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3, float)>& visible) const {
     out.reserve(out.size() + m_particles.size());
     uint32_t hidden = 0;
-    const auto drawOne = [&](const Particle& p, const Emitter& e, bool look) {
+    std::vector<GraphLook> graphed;
+    const auto drawOne = [&](const Particle& p, const Emitter& e, bool look, const GraphLook* given, uint32_t has) {
         const float life = std::clamp(p.age / p.lifetime, 0.0f, 1.0f);
         Drawn d;
         d.position = e.space == Space::Local ? worldPosition(p) : p.position;
-        d.size = valueOf(e.size, p, life, kMixSize);
-        d.color = valueOf(e.color, p, life, kMixColor);
-        if (bySpeed(e)) {
-            const float fast = std::clamp(length(worldVelocity(p) * valueOf(e.speedScale, p, life, kMixSpeed)) / std::max(e.speedRange, 0.001f), 0.0f, 1.0f);
-            d.size *= valueOf(e.sizeBySpeed, p, fast, kMixSize);
-            d.color = times(d.color, valueOf(e.colorBySpeed, p, fast, kMixColor));
+        d.color = fieldLook(p, e, d.size);
+        float rotation = p.rotation;
+        if (given) {
+            applyLook(*given, has, d.size, d.color);
+            if ((has & bitOf(GraphOutput::Angle)) && finite(given->angle)) rotation = given->angle;
         }
-        d.rotation = p.rotation;
+        d.rotation = rotation;
         d.softness = e.softness;
         d.softDepth = e.softDepth;
         d.blend = e.blend;
@@ -1079,12 +1267,12 @@ uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3
                 break;
             case Draw::Mesh: { // it tumbles about an axis of its own
                 const float z = particleMix(p.seed, kMixAxis) * 2.0f - 1.0f, a = particleMix(p.seed, kMixAxis + 16) * kTwoPi, r = std::sqrt(std::max(1.0f - z * z, 0.0f));
-                const float s = std::sin(p.rotation * 0.5f);
-                d.turn = {r * std::cos(a) * s, r * std::sin(a) * s, z * s, std::cos(p.rotation * 0.5f)};
-                if (e.orient == Orient::Fixed) d.turn = instance.rotation * axisAngle({0, 1, 0}, p.rotation);
+                const float s = std::sin(rotation * 0.5f);
+                d.turn = {r * std::cos(a) * s, r * std::sin(a) * s, z * s, std::cos(rotation * 0.5f)};
+                if (e.orient == Orient::Fixed) d.turn = instance.rotation * axisAngle({0, 1, 0}, rotation);
                 else if (e.orient == Orient::Velocity) {
                     const Vec3 way = normal(worldVelocity(p) * valueOf(e.speedScale, p, life, kMixSpeed));
-                    d.turn = (way == Vec3{} ? Quat{} : upTo(way)) * axisAngle({0, 1, 0}, p.rotation);
+                    d.turn = (way == Vec3{} ? Quat{} : upTo(way)) * axisAngle({0, 1, 0}, rotation);
                 }
                 if (!(e.meshAngle == Vec3{})) d.turn = d.turn * turnedBy(e.meshAngle);
                 break;
@@ -1122,7 +1310,12 @@ uint32_t Simulation::draw(std::vector<Drawn>& out, const std::function<bool(Vec3
             const Emitter& e = emitters[emitter];
             const bool look = hasLook(e);
             const size_t run = out.size();
-            for (; end < m_particles.size() && m_particles[end].instance == m_particles[i].instance && m_particles[end].emitter == emitter; ++end) drawOne(m_particles[end], e, look);
+            const size_t first = end;
+            size_t last = end;
+            while (last < m_particles.size() && m_particles[last].instance == m_particles[i].instance && m_particles[last].emitter == emitter) ++last;
+            const Program* const graph = graphOf(instance, emitter, GraphPhase::Look);
+            if (graph) graphLooks(*graph, first, last, e, instance, graphed);
+            for (; end < last; ++end) drawOne(m_particles[end], e, look, graph ? &graphed[end - first] : nullptr, graph ? graph->part(GraphPhase::Look).outputs : 0);
             if (look || e.sort == Sort::Distance) drawRun(out, run, out.size(), e);
         }
         i = end;
@@ -1148,11 +1341,23 @@ void Simulation::lights(std::vector<Light>& out, size_t most) const {
     const size_t start = out.size();
     const uint32_t* instance = nullptr;
     const std::vector<Emitter>* emitters = nullptr;
-    for (const Particle& p : m_particles) {
+    std::vector<GraphLook> graphed;
+    size_t graphedTo = 0, graphedFrom = 0;
+    for (size_t i = 0; i < m_particles.size(); ++i) {
+        const Particle& p = m_particles[i];
         if (!instance || *instance != p.instance) instance = &p.instance, emitters = &emittersOf(m_instances[p.instance]);
         const Emitter& e = (*emitters)[p.emitter];
         if (!(e.light > 0.0f) || !(e.lightRange > 0.0f)) continue;
-        const Color color = valueOf(e.color, p, std::clamp(p.age / p.lifetime, 0.0f, 1.0f), kMixColor);
+        Color color = valueOf(e.color, p, std::clamp(p.age / p.lifetime, 0.0f, 1.0f), kMixColor);
+        if (const Program* graph = graphOf(m_instances[p.instance], p.emitter, GraphPhase::Look)) {
+            if (i >= graphedTo) {
+                graphedFrom = i, graphedTo = i + 1;
+                while (graphedTo < m_particles.size() && m_particles[graphedTo].order == p.order) ++graphedTo;
+                graphLooks(*graph, graphedFrom, graphedTo, e, m_instances[p.instance], graphed);
+            }
+            float size = 0.0f;
+            applyLook(graphed[i - graphedFrom], graph->part(GraphPhase::Look).outputs, size, color);
+        }
         const float strength = e.light * static_cast<float>(color.a()) / 255.0f;
         if (strength > 0.0f) out.push_back({worldPosition(p), e.lightRange, strength, color});
     }
@@ -1179,6 +1384,10 @@ void Simulation::takeGpu(std::vector<GpuEmitter>& out) {
             g.time = static_cast<float>(std::fmod(instance.time, 4096.0));
             g.firstBirth = state.taken, g.births = state.births - state.taken;
             g.capacity = gpuCapacity(e);
+            if (const Program& graph = m_effects[instance.effect].graphs[i]; !graph.empty()) {
+                g.graph = packed(graph, graphConstants(graph, instance));
+                g.graphLook = graph.has(GraphPhase::Look);
+            }
             out.push_back(g);
             state.taken = state.births, state.dt = 0.0f, state.before = instance.position;
         }
